@@ -79,10 +79,11 @@
    `await-root-turn` reduces one until the root turn finishes. Plain
    `sessions-create` still refuses `stream: true`
    (`:tools.agents.openai/streaming-unsupported`): its JSON transport cannot
-   read an SSE body. Polling remains available: `sessions-retrieve`'s
-   \"status\", then the turn (`sessions-turns-list` + `latest-root-turn`) and
-   the output (`sessions-items-list`). Either way the session alone does not
-   carry the outcome: \"idle\" means ready for input, not success. See
+   read an SSE body. Polling remains available: `poll-root-turn` polls the
+   turn (`sessions-turns-list` + `latest-root-turn`) and throws what
+   `await-root-turn` throws, then read the output (`sessions-items-list`).
+   Either way the session alone does not carry the outcome: \"idle\" means
+   ready for input, not success. See
    docs/openai-agents.md's \"Streaming, or poll\" section.
 
    PORTABILITY: all network I/O goes through `tools.agents.openai/request!`
@@ -336,11 +337,12 @@
 (defn send-message
   "Send a follow-up `text` message to `session-id` — an
    `agent.session.input.message` event. Steers the active turn if one is
-   running; starts a new turn on an idle session. When polling, an idle
-   session can still read \"idle\" just after this returns, before the new
-   turn starts. Note `latest-root-turn`'s \"id\" before sending and wait for a
-   newer root turn to be `turn-finished?`, rather than trusting the
-   session's status."
+   running; starts a new turn on an idle session. To wait for the turn,
+   subscribe with `sessions-events-stream` before sending and
+   `await-root-turn`, or poll: note `latest-root-turn`'s \"id\" before
+   sending and pass it to `poll-root-turn` as `:after`. An idle session can
+   still read \"idle\" just after this returns, before the new turn starts,
+   so its status says nothing about this message's turn."
   [client session-id text]
   (sessions-events-create client session-id
                            {"events" [{"type" "agent.session.input.message"
@@ -476,6 +478,22 @@
   [turn]
   (contains? finished-turn-statuses (get turn "status")))
 
+(defn- turn-failure
+  "The ex-info for a root turn that ended `kind` (:failed or :cancelled),
+   shared by `await-root-turn` and `poll-root-turn` so both throw the same
+   :type and keys: {:type :status nil :body nil :turn}, plus :error (the
+   turn's \"error\") for :failed, merged with `extra` (the stream path adds
+   :event). `head` starts the message after `label`."
+  [label kind head turn extra]
+  (case kind
+    :failed    (ex-info (str label ": " head (some->> (get-in turn ["error" "message"]) (str ": ")))
+                        (merge {:type :tools.agents.openai/turn-failed :status nil :body nil
+                                :turn turn :error (get turn "error")}
+                               extra))
+    :cancelled (ex-info (str label ": the agent turn was cancelled")
+                        (merge {:type :tools.agents.openai/turn-cancelled :status nil :body nil :turn turn}
+                               extra))))
+
 (defn latest-root-turn
   "The newest root-agent turn (\"subagent_id\" nil) in a `sessions-turns-list`
    response's \"data\", or nil when there is none. Newest is the greatest
@@ -500,6 +518,82 @@
                   turn
                   best))
               nil data))))
+
+;; Turn statuses after which `poll-root-turn` keeps polling: anything not
+;; listed here or in finished-turn-statuses ("queued", "in_progress", a status
+;; this library does not know yet) is treated as still running.
+(def ^:private poll-return-statuses #{"completed" "waiting"})
+
+(defn poll-root-turn
+  "Poll `sessions-turns-list` until the session's root turn settles — the
+   polling counterpart of `await-root-turn`. Reads the turn, never the
+   session: a failed turn leaves the session \"idle\" with a nil \"error\".
+
+   Returns the root turn (`latest-root-turn`) when its \"status\" is
+   \"completed\", and returns it as it is when \"waiting\": the turn is
+   blocked on `required_actions` (read them with `sessions-retrieve`), so
+   answer with `send-tool-result` and call this again with the same
+   `:after`. The turn can still read \"waiting\" just after the answer, so
+   skip `call_id`s already answered. Reads one default page of turns
+   (subagent turns included). Throws the ex-info `await-root-turn` throws for the same turn,
+   without its :event key (polling has none):
+
+     \"failed\"      :tools.agents.openai/turn-failed    (:turn, :error = turn.error)
+     \"cancelled\"   :tools.agents.openai/turn-cancelled (:turn)
+     deadline passed :tools.agents.openai/poll-timeout   (:turn = the last root
+                                                         turn seen, nil when none
+                                                         newer than :after;
+                                                         :timeout-ms)
+
+   all with :status nil :body nil. HTTP errors from `sessions-turns-list`
+   propagate unchanged. No root turn yet, or one \"queued\"/\"in_progress\",
+   keeps polling.
+
+   opts:
+     :after        the root turn id noted before `send-message` (\"id\" of
+                   `latest-root-turn`); that turn does not count, so the poll
+                   waits for a newer one instead of returning the previous
+                   turn while the new one has not started. nil (default):
+                   any root turn counts — right for a session just created
+                   with \"input\".
+     :interval-ms  sleep between polls, default 500.
+     :timeout-ms   give up after this many ms; default the client's
+                   :timeout-ms; nil waits forever. Checked after each poll,
+                   so the turn is read at least once.
+     :sleep-fn     (fn [ms]), default Thread/sleep.
+     :now-fn       (fn [] epoch-ms), default System/currentTimeMillis.
+
+     (let [after (get (latest-root-turn (sessions-turns-list client sid)) \"id\")]
+       (send-message client sid \"Now add a --depth flag.\")
+       (poll-root-turn client sid {:after after}))"
+  ([client session-id] (poll-root-turn client session-id nil))
+  ([client session-id {:keys [after interval-ms sleep-fn now-fn]
+                       :or   {interval-ms 500
+                              sleep-fn    (fn [ms] (Thread/sleep (long ms)))
+                              now-fn      (fn [] (System/currentTimeMillis))}
+                       :as   opts}]
+   (let [label      "tools.agents.openai.agents/poll-root-turn"
+         ;; Same resolution as the transport (tools.agents.http/with-timeouts).
+         timeout-ms (cond (contains? opts :timeout-ms)   (:timeout-ms opts)
+                          (contains? client :timeout-ms) (:timeout-ms client)
+                          :else                          http/default-timeout-ms)
+         start      (now-fn)]
+     (loop []
+       (let [latest (latest-root-turn (sessions-turns-list client session-id))
+             turn   (when-not (and (some? after) (= after (get latest "id"))) latest)
+             status (get turn "status")]
+         (cond
+           (contains? poll-return-statuses status) turn
+           (= "failed" status)    (throw (turn-failure label :failed (str "root turn " (get turn "id") " failed") turn nil))
+           (= "cancelled" status) (throw (turn-failure label :cancelled nil turn nil))
+
+           (and (some? timeout-ms) (>= (- (now-fn) start) timeout-ms))
+           (throw (ex-info (str label ": session " session-id " has no settled root turn after " timeout-ms
+                                " ms (last seen " (pr-str (get latest "id")) " " (pr-str (get latest "status")) ")")
+                           {:type :tools.agents.openai/poll-timeout :status nil :body nil
+                            :turn turn :timeout-ms timeout-ms}))
+
+           :else (do (sleep-fn interval-ms) (recur))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — subagents
@@ -755,20 +849,17 @@
             {:error (get-in event ["environment" "error"])})
 
       (and (= "agent.session.turn.failed" t) (root-turn-finished? event))
-      (fail :tools.agents.openai/turn-failed
-            (str t (some->> (get-in event ["turn" "error" "message"]) (str ": ")))
-            {:turn (get event "turn") :error (get-in event ["turn" "error"])})
+      (turn-failure label :failed t (get event "turn") {:event event})
 
       (and (= "agent.session.turn.cancelled" t) (root-turn-finished? event))
-      (fail :tools.agents.openai/turn-cancelled "the agent turn was cancelled"
-            {:turn (get event "turn")}))))
+      (turn-failure label :cancelled t (get event "turn") {:event event}))))
 
 (defn await-root-turn
   "Reduce `events` (a `sessions-events-stream` / `sessions-create-stream`
    reducible, or any collection of decoded events) until the root turn ends,
    and return its `agent.session.turn.completed` event: \"turn\" (status,
    timestamps, error) and \"usage\". Stops reading at that event, which
-   closes a stream. The alternative to polling `sessions-turns-list`.
+   closes a stream. The streaming counterpart of `poll-root-turn`.
 
    Follows the events guide's helper: `agent.session.idle` and every other
    event continue; subagent turn events never end the wait. Throws ex-info
