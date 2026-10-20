@@ -68,6 +68,8 @@ does not send it.
 | TypeSafe (default) | `https://api.typesafe.ai` (`default-base-url`) | `TYPESAFE_API_KEY` | none |
 | Experiential Labs (`jev-latest`) | `https://api.experientiallabs.ai` (`experiential-base-url`) | `EXPERIENTIAL_API_KEY`, passed as `:api-key` | none |
 | llm-gateway.example, `experiential` pool | the router's URL | the router's key | `{"x-switchyard-provider" "experiential"}` |
+| Vercel AI Gateway (`typesafe-ai/jev`, `perplexity/pplx-decider-v1.2`, …) | `https://ai-gateway.vercel.sh/typesafe` | `AI_GATEWAY_API_KEY`, passed as `:api-key` | none |
+| llm-gateway.example, `vercel` pool | the router's URL (the router adds `/typesafe`, art/switchyard#103) | the router's key | `{"x-switchyard-provider" "vercel"}` |
 
 ```clojure
 (ts/client {:base-url ts/experiential-base-url
@@ -151,7 +153,22 @@ Live, 2026-10-20, on JVM Clojure through the gateway's `experiential` pool
 - `models-list` returns the router's own catalogue (`aion-2.0`, …), not
   Experiential's.
 
-Babashka does not trust the gateway's certificate, so that pass ran on the
+Live through Vercel AI Gateway's TypeSafe route, 2026-10-20, using
+the gateway's `vercel` pool (`{"x-switchyard-provider" "vercel"}`; the router
+adds Vercel's `/typesafe` prefix, art/switchyard#103):
+
+- **`perplexity/pplx-decider-v1.2`:** `decide` with a noul, a choice and a
+  score returned TypeSafe-shaped answers, which `answer`, `choice` and
+  `probabilities` read unchanged. Score levels came back keyed `"0"`, `"1"`
+  and `"2"`. The response also carries `provider_metadata.gateway.cost` (USD
+  string) and `provider_metadata.typesafe.confidence`.
+- **`typesafe-ai/jev`:** HTTP 403 "Free tier users do not have access to this
+  model", because the router's Vercel account is on the free tier. It is
+  typed `permission-denied-error`. The gateway's error comes as an OpenAI-style
+  `{"error" {"message" …}}`, not TypeSafe's `detail`, and the message is read
+  from it.
+
+Babashka does not trust the gateway's certificate, so these passes ran on the
 JVM only (`-J-Djavax.net.ssl.trustStoreType=KeychainStore
 -J-Djavax.net.ssl.trustStore=NONE`). No call has been made against
 `api.typesafe.ai` itself: there is no key.
