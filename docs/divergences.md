@@ -101,9 +101,41 @@ alias. The names stay unprefixed (`answer`, not `decision-answer`) for the
 same reason; in `tools.agents.openai` they are unrelated to Chat
 Completions `choices`.
 
+## Hosted agent harnesses: openai.agents vs anthropic.agents
+
+`tools.agents.openai.agents` ([openai-agents.md](openai-agents.md)) and
+`tools.agents.anthropic.agents` ([anthropic-agents.md](anthropic-agents.md))
+wrap two hosted harnesses with similar nouns but different models of where
+a run's outcome lives. OpenAI records each unit of work as a **turn** object
+with its own status and error; Anthropic has no turn resource, and a unit of
+work is the span of **events** between two `session.status_idle` events, the
+second of which says why it stopped. Each namespace is a sibling of its
+provider's client and keeps that client's transport and error typing, so the
+HTTP-level rows of the main table apply per provider.
+
+| contract | openai.agents | anthropic.agents |
+|---|---|---|
+| beta header | `OpenAI-Beta: agents=v1` | `anthropic-beta: managed-agents-2026-04-01`, joined into the client's `:betas` (so with `oauth-2025-04-20` on a Bearer client) |
+| path root | `{base-url}/agents/…` (vaults at `/vaults`) | `/v1/agents`, `/v1/environments`, `/v1/sessions` side by side; events endpoints add `?beta=true` as the guide's `curl` does |
+| saved agent | create/retrieve/update/list/**delete**; update replaces `metadata` | create/retrieve/update/list/**archive** (no delete), versioned: every change is a new `version`, `version` on update is optimistic concurrency (409), `metadata` merges per key |
+| environment | OpenAI-hosted status (`environments-retrieve`) plus reusable templates | a first-class resource: create/retrieve/update/list/delete/archive; a session names it by `environment_id` |
+| session config | `sessions-create` takes an inline `agent` or `agent_id`, `environment`, `input` | `sessions-create` takes `agent` (id, pinned `{"type" "agent" "version" n}`, or `agent_with_overrides`), `environment_id`, `initial_events`, `budget` |
+| paging | cursor `after` = `last_id` while `has_more` | `page` = previous `next_page` until null; this namespace's own `list-all` (not `tools.agents.anthropic/list-all`) |
+| unit of work | **session / turn**: `sessions-turns-list`, `latest-root-turn`, statuses `queued` … `completed`/`failed`/`cancelled` | **session / event**: no turn resource; a `session.status_idle` event ends each run with a `stop_reason` |
+| outcome API | `await-root-turn` (stream) and `poll-root-turn` (poll) return the completed turn | `await-idle` (stream) returns the idle event; no polling helper, since `sessions-retrieve`'s `status` does not say why it went idle |
+| waiting on the caller | turn `waiting`, session `required_actions` (`turn_id`, `call_id`); answered with `send-tool-result` | idle `stop_reason` `requires_action` with `event_ids` (`blocking-event-ids`); answered per id with `send-custom-tool-result` (custom tools) or `confirm-tool` (permission policy `ask`) |
+| stop the work | `cancel-turn` (`agent.session.input.cancel`): the turn ends `cancelled`, `await-root-turn` throws `turn-cancelled` | `interrupt` (`user.interrupt`, optionally with a redirecting `user.message`): queued, may wait for running tool calls, ends with idle `end_turn` like a normal finish; nothing throws |
+| where a failed run shows | only on the **turn**: `status` `failed` + `error`; the session goes back to `idle` with a nil `error` | on the **events**: `session.error` (with `retry_status` `retrying`/`exhausted`/`terminal`), then idle `retries_exhausted` or `session.status_terminated`; the session `status` reads `idle` or `terminated` |
+| failure keywords | `:tools.agents.openai/turn-failed` (`:turn :error`), `turn-cancelled` (`:turn`), `session-failed`, `poll-timeout` (`:turn :timeout-ms`), `stream-truncated`, `stream-error` | `:tools.agents.anthropic/turn-failed` (`:event :error :stop-reason`), `budget-reached`, `turn-refused` (`:stop-details`), `session-error` (`:error`), `session-terminated`, `stream-truncated`; all `:status nil :body nil` on both sides |
+| budget | none | `budget_reached` idle; resumed only by `sessions-update` of `"budget"` |
+| stream endpoint | `GET …/events?stream=true`, plus `sessions-create-stream` | `GET …/events/stream?beta=true`; no create-and-stream: create without `initial_events`, open the stream, then `send-message`; or create with `initial_events` (the session is already running when the call returns) and catch up with `resume-stream` |
+| reconnect | documented as reconcile from `sessions-retrieve` + `sessions-items-list`; no helper | `resume-stream`: new stream, full history, tail minus seen ids; `await-resumed` settles a session already paused or terminated from the history |
+| saved output | `sessions-items-list`, `items-output-text` | the event history itself (`sessions-events-list`, `agent.message` events) |
+
 ## In-stream error events
 
 One rule covers every `*-stream` function (`anthropic/messages-stream`,
+`anthropic.agents/sessions-events-stream`,
 `openai/responses-stream`, `openai/chat-completions-stream`,
 `openai.agents/sessions-events-stream` and `sessions-create-stream`,
 `gemini/generate-content-stream`): an error event is never handed to the

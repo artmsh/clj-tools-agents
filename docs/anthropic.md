@@ -647,7 +647,9 @@ over string-keyed maps, no macros, no new grammar).
 
 All six calls go through `tools.agents.anthropic/request!`, the general
 request function (method, path, query, body, extra headers, `:as
-:json|:response`), so they share `messages-create`'s credentials,
+:json|:response|:stream`; `:stream` returns the 2xx response with its
+InputStream body unread, for `tools.agents.stream/open-event-stream`'s
+`:send!`, as [anthropic.agents](anthropic-agents.md) uses it), so they share `messages-create`'s credentials,
 `anthropic-version`, `:betas`, retry policy (a 409 on a concurrent batch edit
 is retried like any 408/429/5xx) and error typing. Batches are GA: the SDK
 sends no `anthropic-beta` header for them, and neither does this namespace.
