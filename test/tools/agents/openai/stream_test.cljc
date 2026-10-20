@@ -124,6 +124,8 @@
           (is (oai/stream-complete? r))
           (is (= "Checking the weather." (oai/output-text r)))
           (is (= "{ \"arg\": 123 }" (get-in r ["output" 1 "arguments"])))
+          (is (= [{:id "call_abc" :name "get_weather" :arguments "{ \"arg\": 123 }" :input {"arg" 123}}]
+                 (oai/response-tool-calls r)))
           (testing "the same events without the terminal one assemble the same output"
             (let [partial (oai/accumulate-response-stream (pop events))]
               (is (false? (oai/stream-complete? partial)))
@@ -413,7 +415,10 @@
                                                      {"index" 1 "id" "call_oslo" "type" "function"
                                                       "function" {"name" "get_weather" "arguments" "{\"city\":\"Oslo\"}"}}]}}]}
                r))
-        (is (nil? (oai/completion-text r)))))))
+        (is (nil? (oai/completion-text r)))
+        (is (= [{:id "call_kyiv" :name "get_weather" :arguments "{\"city\":\"Kyiv\"}" :input {"city" "Kyiv"}}
+                {:id "call_oslo" :name "get_weather" :arguments "{\"city\":\"Oslo\"}" :input {"city" "Oslo"}}]
+               (oai/tool-calls r)))))))
 
 (deftest chat-openai-chat-text-fixture-matches-completion-text
   (with-server c-route

@@ -1360,6 +1360,73 @@
                            {:type :tools.agents.openai/invalid-content-shape :status nil :body nil})))
         content))))
 
+(defn- tool-call-entry
+  "One {:id :name :arguments :input} entry, `arguments` parsed with `codec`.
+   A parse failure, or a non-string `arguments`, yields :error in place of
+   :input rather than throwing."
+  [codec fn-name id name arguments]
+  (let [entry {:id id :name name :arguments arguments}]
+    (if (string? arguments)
+      (try
+        (assoc entry :input ((:read codec) arguments))
+        (catch Exception e
+          (assoc entry :error (or (ex-message e) (str e)))))
+      (assoc entry :error (str "tools.agents.openai/" fn-name ": \"arguments\" is not a string: "
+                               (pr-str arguments))))))
+
+(defn tool-calls
+  "Chat-Completions tool calls: the function entries of the first choice's
+   \"message\" \"tool_calls\" as a vector of {:id :name :arguments :input}
+   maps, for a (doseq [{:keys [id name input]} (tool-calls completion)] ...)
+   dispatch loop — the counterpart of tools.agents.anthropic/tool-calls. Not
+   an SDK method. Works on `accumulate-chat-completion-stream` output.
+
+   :arguments is the raw JSON string the model wrote; :input is that string
+   parsed with `codec` (default: the built-in one; pass `(client-codec
+   client)` to honor an injected :json), string-keyed like the Anthropic
+   :input. The model can write invalid JSON, so an unparseable \"arguments\"
+   never throws: the entry carries :error (the codec's message) and no
+   :input.
+
+   Returns [] (never throws) when there are no function tool calls,
+   including a missing \"choices\", \"message\" or \"tool_calls\", so []
+   means only that the model made no function call. Entries of another
+   \"type\" (\"custom\", free-text input) are skipped."
+  ([completion] (tool-calls json-codec completion))
+  ([codec completion]
+   (let [calls (get-in completion ["choices" 0 "message" "tool_calls"])]
+     (if (sequential? calls)
+       (into []
+             (keep (fn [tc]
+                     (let [f (when (map? tc) (get tc "function"))]
+                       (when (and (map? f) (contains? #{nil "function"} (get tc "type")))
+                         (tool-call-entry codec "tool-calls" (get tc "id") (get f "name")
+                                          (get f "arguments"))))))
+             calls)
+       []))))
+
+(defn response-tool-calls
+  "Responses-API tool calls: every \"function_call\" item of response's
+   \"output\" array as a vector of {:id :name :arguments :input} maps. :id is
+   the item's \"call_id\" (what a \"function_call_output\" input item echoes
+   back), not its \"id\". Same :arguments/:input/:error contract and codec
+   arity as `tool-calls`, split from it the way `output-text` is from
+   `completion-text`. Works on `accumulate-response-stream` output.
+
+   Returns [] (never throws) when \"output\" is missing or holds no
+   function_call items."
+  ([response] (response-tool-calls json-codec response))
+  ([codec response]
+   (let [output (get response "output")]
+     (if (sequential? output)
+       (into []
+             (keep (fn [item]
+                     (when (and (map? item) (= (get item "type") "function_call"))
+                       (tool-call-entry codec "response-tool-calls" (get item "call_id")
+                                        (get item "name") (get item "arguments")))))
+             output)
+       []))))
+
 ;; ---------------------------------------------------------------------------
 ;; Message-list helpers
 ;; ---------------------------------------------------------------------------
