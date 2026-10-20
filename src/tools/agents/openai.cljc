@@ -818,6 +818,48 @@
   (post-json! client "chat-completions-create" "/chat/completions" request))
 
 ;; ---------------------------------------------------------------------------
+;; Public API — Models (client.models.*, resources/models.py)
+;; ---------------------------------------------------------------------------
+
+(defn- model-path
+  "\"/models/{model}\", the id encoded as the SDK's `path_template`
+   (tools.agents.http/encode-path-segment), so a fine-tuned id such as
+   `ft:gpt-4o-mini:org::abc` keeps its `:`s while `/`, `?`, `#` and `%`
+   cannot reroute the request. An empty or nil id throws
+   :tools.agents.openai/invalid-request before any I/O, as the SDK raises
+   `ValueError(\"Expected a non-empty value for `model`\")`."
+  [fn-name model]
+  (when (or (nil? model) (= "" (str model)))
+    (throw (ex-info (str "tools.agents.openai/" fn-name ": expected a non-empty model, got " (pr-str model))
+                    {:type :tools.agents.openai/invalid-request})))
+  (str "/models/" (http/encode-path-segment model)))
+
+(defn models-list
+  "GET {base-url}/models — the analogue of `client.models.list()`. Not
+   paginated: returns the whole list {\"object\" \"list\" \"data\" [Model ...]},
+   each Model {\"id\" \"object\" \"model\" \"created\" \"owned_by\"}. The
+   base-url carries /v1, so against a router base such as
+   `https://router.example/v1` this is `https://router.example/v1/models`."
+  [client]
+  (request! client "models-list" {:method :get :path "/models"}))
+
+(defn models-retrieve
+  "GET {base-url}/models/{model} — the analogue of
+   `client.models.retrieve(model)`. Returns the Model map. An unknown model
+   throws :tools.agents.openai/not-found-error; an empty one
+   :tools.agents.openai/invalid-request before any I/O."
+  [client model]
+  (request! client "models-retrieve" {:method :get :path (model-path "models-retrieve" model)}))
+
+(defn models-delete
+  "DELETE {base-url}/models/{model} — the analogue of
+   `client.models.delete(model)`. Fine-tuned models only; needs the Owner
+   role in the model's organization. Returns
+   {\"id\" model \"object\" \"model\" \"deleted\" true}."
+  [client model]
+  (request! client "models-delete" {:method :delete :path (model-path "models-delete" model)}))
+
+;; ---------------------------------------------------------------------------
 ;; Public API — streaming
 ;; ---------------------------------------------------------------------------
 ;; Wire format: developers.openai.com/api/docs/guides/streaming-responses and

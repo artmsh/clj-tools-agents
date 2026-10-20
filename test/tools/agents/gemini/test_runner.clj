@@ -3,11 +3,13 @@
   (:require [clojure.test :as t]
             tools.agents.gemini-test
             tools.agents.gemini.live-test
+            tools.agents.gemini.models-test
             tools.agents.gemini.stream-test))
 
 (def suites
   ['tools.agents.gemini-test
    'tools.agents.gemini.live-test
+   'tools.agents.gemini.models-test
    'tools.agents.gemini.stream-test])
 
 (defn -main [& _]

@@ -87,8 +87,9 @@ model id) is used verbatim.
 | `HttpOptions(timeout=ms)`, default `None` (no timeout at all: httpx `timeout=None`, `_api_client.py`) | `:timeout-ms` (default 600000) and `:connect-timeout-ms` (default 5000) client opts; nil disables either; `(assoc client :timeout-ms n)` per call | **Diverges on purpose:** python-genai has no default timeout, so a stalled server hangs it forever; this library uses openai-python's and anthropic-sdk-python's 600 s / 5 s for every client. `generate-content`/`count-tokens`: a deadline on the whole response; `generate-content-stream`: on the response headers only, the body is never timed. The SDK's `X-Server-Timeout` header (sent only for a user-set timeout) is not sent. A timeout is `:api-connection-error` with `:timeout? true`, retried like any transport failure. |
 | *(no SDK equivalent)* | `:json` client opt | A `{:read :write}` codec for request bodies, responses, error bodies and stream chunks; its exceptions become `:json-parse-error`/`:json-encode-error` with the cause kept. See README, Bring your own HTTP client / JSON codec. |
 | `HttpOptions(httpx_client=...)` | `:http` client opt | A request fn with `tools.agents.http/request!`'s contract, used for every exchange, streaming included. See README, Bring your own HTTP client. |
+| `client.models.list(config={"page_size": n, "page_token": t})` / `client.models.get(model=...)` | `(models-list client params)` (+ `models-list-all`), `(models-get client model)` | `GET {api-version}/models` with `params` (`"pageSize"`, `"pageToken"`) as the query, verbatim; returns the page `{"models" [...] "nextPageToken" t}` verbatim. `models-list-all` is a lazy seq over every page (the SDK's `Pager`), following `nextPageToken` until it is absent or empty. Base models only: the SDK's `query_base=False` (`tunedModels` listing) is not ported. `GET {api-version}/models/{model}` normalizes `model` with the same `models/`/`tunedModels/` prefixing as `generate-content`, then path-encodes the rest (`tools.agents.http/encode-path-segment`). An empty or non-string model throws `:tools.agents.gemini/invalid-request` before any I/O. Same retries and error typing as `generate-content`. |
 | `client.chats.create(...)` (multi-turn chat session object) | *(not implemented)* | A stateful wrapper over `generate_content` with local history bookkeeping; `add-user-message`/`add-model-message` below give the same history-building ergonomics without the stateful object. |
-| `client.files.*` / `.caches.*` / `.tunings.*` / `.batches.*` / `.live.*` (Live API) / embeddings / image & video generation | *(not implemented)* | Only `generateContent`/`streamGenerateContent`/`countTokens` are in scope for this port. `post-json!` is the shared transport, so adding another POST resource is a small change. |
+| `client.files.*` / `.caches.*` / `.tunings.*` / `.batches.*` / `.live.*` (Live API) / embeddings / image & video generation | *(not implemented)* | Only `generateContent`/`streamGenerateContent`/`countTokens` and `models.list`/`models.get` are in scope for this port. `send-json!` is the shared transport (any method, `:query`, optional JSON body), so adding another resource is a small change. |
 | Vertex AI mode (`vertexai=True`, ADC/service-account credentials, `us-central1`-style locations) | *(not implemented)* | This library only targets the Gemini Developer API (API-key auth against `generativelanguage.googleapis.com`), not the separate Vertex AI code path python-genai also supports. |
 
 ### Credential resolution & headers (confirmed from python-genai source)
@@ -144,6 +145,7 @@ Non-status error types:
 | missing credentials (client construction or a hand-built client map) | `:tools.agents.gemini/missing-credentials` |
 | `:credential-source` not a `TokenSource`, or combined with `:api-key` | `:tools.agents.gemini/invalid-credentials` |
 | `:http` is not a fn, or `:json` not a `{:read :write}` codec map (client construction; `:option` in `ex-data`) | `:tools.agents.gemini/invalid-options` |
+| empty or non-string model name (`models-get`, before any I/O) | `:tools.agents.gemini/invalid-request` |
 
 Unlike the two siblings, `output-text` never throws — see the next section.
 
@@ -373,6 +375,13 @@ mid-stream (typed, not retried); a body cut off mid-chunk
 (`api-connection-error`); a stream that ends at `:eof` without
 `finishReason`; and early termination and `close!` releasing the
 connection. Its ports come from the OS (bind port 0), not a fixed band.
+
+`test/tools/agents/gemini/models_test.cljc` — `models-list`,
+`models-list-all` and `models-get` against the mock server: `GET` path,
+`pageSize` query and headers, the page map verbatim, a lazy walk over three
+pages ended by an empty `nextPageToken`, a page without a token, the
+`models/`/`tunedModels/` prefixing, a percent-encoded name, a typed 404 and
+the empty-name guard (no request sent).
 
 The mock server is `tools.agents.test-support/start-server!`, shared by all three provider suites: two leaves, Babashka
 `org.httpkit.server` and JVM Clojure `com.sun.net.httpserver.HttpServer`.
