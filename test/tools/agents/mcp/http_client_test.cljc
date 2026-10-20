@@ -7,6 +7,7 @@
 
    Ports are ephemeral (asked of the OS per test), not a fixed range."
   (:require [clojure.test :refer [deftest is testing]]
+            [tools.agents.http :as http-req]
             [tools.agents.mcp :as mcp]
             [tools.agents.mcp.client :as client]
             [tools.agents.mcp.http :as http]
@@ -308,17 +309,71 @@
              #(server/server {:name "s" :json {:read identity}})]]
     (is (= :tools.agents.mcp.error/invalid-options (:type (ex-data (try (f) nil (catch Exception e e))))))))
 
-#?(:bb nil ; serve! is JVM only
-   :clj
-   (deftest serve!-handler-threads-use-the-server-codec
-     (let [{:keys [json writes reads]} (recording-codec)
-           coded-srv (server/server {:name "wire" :json json
-                                     :tools [{:name "echo" :handler (fn [_ctx args] (get args "m"))}]})
-           {:keys [port stop!]} (http/serve! coded-srv {:port 0})]
-       (try
-         (is (= "hi" (mcp/output-text (client/call-tool! (a-client (http/connect! (url port))) "echo" {"m" "hi"}))))
-         (is (= [1 1] [@reads @writes]))
-         (finally (stop!))))))
+(deftest serve!-handler-threads-use-the-server-codec
+  (let [{:keys [json writes reads]} (recording-codec)
+        coded-srv (server/server {:name "wire" :json json
+                                  :tools [{:name "echo" :handler (fn [_ctx args] (get args "m"))}]})
+        {:keys [port stop!]} (http/serve! coded-srv {:port 0})]
+    (try
+      (is (= "hi" (mcp/output-text (client/call-tool! (a-client (http/connect! (url port))) "echo" {"m" "hi"}))))
+      (is (= [1 1] [@reads @writes]))
+      (finally (stop!)))))
+
+;; ---------------------------------------------------------------------------
+;; serve! — the host adapter, on both runtimes (JDK httpserver / bb httpkit)
+;; ---------------------------------------------------------------------------
+
+(def ^:private echo-srv
+  (server/server {:name "served" :tools [{:name "echo" :handler (fn [_ctx args] (get args "m"))}]}))
+
+(def ^:private tools-list
+  (mcp/request 1 "tools/list" {"_meta" (mcp/request-meta {:protocol-version mcp/latest-protocol-version
+                                                          :client-capabilities {}})}))
+
+(defn- raw-post [port path headers]
+  (http-req/request! {:method :post :url (str "http://127.0.0.1:" port path)
+                      :headers (merge (http/request-headers tools-list nil) headers)
+                      :body (mcp/write-json tools-list)}))
+
+(defn- port-free? [port]
+  (try (with-open [_ (java.net.ServerSocket. port 50 (java.net.InetAddress/getByName "127.0.0.1"))] true)
+       (catch java.io.IOException _ false)))
+
+(deftest serve!-round-trips-discover-and-tools-call-over-a-real-socket
+  (let [{:keys [port server stop!]} (http/serve! echo-srv {:port 0})]
+    (try
+      (is (pos? port) "port 0 is replaced by the OS-assigned one")
+      (is (some? server))
+      (let [c (a-client (http/connect! (url port)))]
+        (is (= "served" (get-in (client/discover! c) ["_meta" "io.modelcontextprotocol/serverInfo" "name"])))
+        (is (= ["echo"] (mapv #(get % "name") (client/list-all-tools! c))))
+        (is (= "hi" (mcp/output-text (client/call-tool! c "echo" {"m" "hi"})))))
+      (finally (stop!)))))
+
+(deftest serve!-answers-404-off-its-path
+  (let [{:keys [port stop!]} (http/serve! echo-srv {:port 0})]
+    (try
+      (is (= 200 (:status (raw-post port "/mcp" nil))))
+      (is (= 404 (:status (raw-post port "/other" nil))))
+      (finally (stop!)))))
+
+(deftest serve!-rejects-a-forbidden-origin
+  (let [{:keys [port stop!]} (http/serve! echo-srv {:port 0 :allowed-origins #{"http://localhost:3000"}})]
+    (try
+      (is (= 200 (:status (raw-post port "/mcp" {"Origin" "http://localhost:3000"}))))
+      (let [r (raw-post port "/mcp" {"Origin" "https://evil.example"})]
+        (is (= 403 (:status r)))
+        (is (= mcp/invalid-request (get-in (mcp/read-json (:body r)) ["error" "code"]))))
+      (testing "through connect!, the 403's JSON-RPC error is the response"
+        (is (contains? ((:send! (http/connect! (url port) {:headers {"Origin" "https://evil.example"}})) tools-list)
+                       "error")))
+      (finally (stop!)))))
+
+(deftest serve!-stop-frees-the-port
+  (let [{:keys [port stop!]} (http/serve! echo-srv {:port 0})]
+    (is (not (port-free? port)) "bound while serving")
+    (stop!)
+    (is (port-free? port) "released once :stop! returns")))
 
 ;; ---------------------------------------------------------------------------
 ;; Timeouts

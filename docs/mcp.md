@@ -80,18 +80,21 @@ map — `mcp/tool-result`, `mcp/tool-error` and `mcp/text`/`mcp/image`/
 ```clojure
 (require '[tools.agents.mcp.http :as http])
 
-(def endpoint (http/serve! srv {:port 8000}))          ;; JVM Clojure only
+(def endpoint (http/serve! srv {:port 8000}))          ;; {:port :server :stop!}
 (def c (client/client {:send! (:send! (http/connect! "http://127.0.0.1:8000/mcp"))}))
 (:stop! endpoint)
 ```
 
-`serve!` is JVM Clojure only, because it hosts on the JDK's
-`com.sun.net.httpserver` and Babashka does not ship that module. Hosting
-under bb would need a bb-only server dependency, which this namespace
-deliberately avoids: `http/handle-http` is a pure function from an HTTP
-request map to an HTTP response map, so plugging it into whatever server you
-already run is the whole integration. The HTTP *client* half works on both
-runtimes.
+`serve!` runs on both runtimes with zero external dependencies: JVM
+Clojure hosts on the JDK's `com.sun.net.httpserver`, Babashka on the
+`org.httpkit.server` compiled into the bb binary. Both bind `127.0.0.1` by
+default, take `:port` 0 for an OS-assigned port (read it back from `:port`),
+answer 404 off `:path` (default `/mcp`), and return once the port is free
+when `:stop!` is called. `:path` is prefix-matched on the JVM and matched
+exactly under bb. A `subscriptions/listen` answer is one buffered SSE body on
+both, so the stream ends after the acknowledgment. `http/handle-http` is a
+pure function from an HTTP request map to an HTTP response map, so plugging
+it into a server you already run instead is the whole integration.
 
 `http/connect!` returns `{:url :send! :close!}`. A JSON answer is returned
 as the response, whatever its HTTP status (a 4xx carrying a JSON-RPC error is
@@ -411,7 +414,6 @@ and, where the schema fixes one, `:data`.
 | `::error/mrtr-exhausted` / `::error/mrtr-unsupported-method` | The client's MRTR loop hit `:max-rounds`, or the server asked for MRTR on a method that may not use it |
 | `::error/undeclared-input-request` / `::error/no-input-handler` | The server asked for a capability the client never declared, or one it declared without wiring a handler |
 | `::error/transport` | The transport failed underneath a request; `:timeout? true` when `http/connect!`'s `:timeout-ms` expired before the response headers |
-| `::error/unsupported-runtime` | See Platform limitations |
 | `::error/invalid-options` | `http/connect!` got a non-fn `:http` or a `:timeout-ms`/`:connect-timeout-ms` that is neither nil nor a positive number; `server/server`, `http/connect!` or `stdio/connect!` got a `:json` that is not a `{:read :write}` codec map |
 
 `:type` values are flat keywords, not a `derive` hierarchy: flat keywords
@@ -540,7 +542,7 @@ Everything impure is injected — `:timestamp-fn`, `:sleep-fn`, `:notify!`,
 `:store` — so `everything-server` is a pure function of its inputs and the
 suite can assert byte-exact output rather than shapes.
 
-### Platform limitations
+### Platform support
 
 | | JVM Clojure | Babashka |
 |---|---|---|
@@ -548,13 +550,7 @@ suite can assert byte-exact output rather than shapes.
 | stdio `serve!` (be a server) | ✓ | ✓ |
 | stdio `connect!` (drive a subprocess server) | ✓ | ✓ |
 | HTTP `connect!` | ✓ | ✓ |
-| HTTP `serve!` | ✓ | ✗ no `com.sun.net.httpserver` |
-
-The `serve!` gap is a choice of implementation, not a capability limit — bb
-can bind a socket, just not through the JDK module this namespace uses, and
-adding a bb-only server dependency would cost more than it buys. It throws
-`::error/unsupported-runtime` with the workaround in the message: host
-`http/handle-http` in whatever server you already run, or use stdio.
+| HTTP `serve!` | ✓ `com.sun.net.httpserver` | ✓ built-in `org.httpkit.server` |
 
 ## Testing
 
@@ -564,7 +560,7 @@ bb test-mcp                                     # Babashka
 ./script/test-all.sh                            # every runtime, every library
 ```
 
-The MCP suite is green on both runtimes: 193 tests / 719 assertions. So is
+The MCP suite is green on both runtimes: 210 tests / 775 assertions. So is
 the rest of `test-all.sh` — core 75/464, anthropic 156/368, openai 154/536,
 gemini 38/97 and fusion 5/19.
 
@@ -608,9 +604,10 @@ subprocess is this repo's own weather server.
   the graceful-closure response; and `client/cancel!` and `:close!` each
   closing the connection, observed server-side as a disconnect.
 
-  Not covered: `http/serve!`, which binds `com.sun.net.httpserver` (JVM
-  only) and delegates every request to `handle-http`. The logic underneath
-  it is tested; its socket wiring has to be checked out of band.
+  `http/serve!` on both runtimes, port 0: `server/discover` →
+  `tools/list` → `tools/call` through `connect!`, the server codec on its
+  handler threads, 404 off `:path`, a 403 for a forbidden `Origin`, and
+  `:stop!` releasing the port.
 - **`stdio_test.cljc`** — framing (one message per line; tool output that
   contains newlines cannot break it), `-32700` with a null id, notification
   ordering, listen/notify/cancel/close, `log!` writing nothing to stdout, and

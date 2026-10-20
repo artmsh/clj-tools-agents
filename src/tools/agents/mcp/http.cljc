@@ -13,13 +13,12 @@
    THE SERVER MAPPING IS PURE AND PORTABLE; the HOST is not. `handle-http`
    turns {method, headers, body-string} into {status, headers, body} using
    nothing but clojure.core, so it runs on both runtimes and is tested as
-   plain data. Actually binding a socket needs a server: `serve!` below uses
-   the JDK's built-in `com.sun.net.httpserver` (still zero dependencies) and
-   is therefore JVM Clojure only, since Babashka does not ship that module.
-   That is a choice of implementation, not a capability limit — hosting under
-   bb would need a bb-only server dependency, which this namespace avoids. On
-   Babashka, host `handle-http` in whatever server you already have; that is
-   the whole integration.
+   plain data. Actually binding a socket needs a server, and each runtime
+   already ships one: `serve!` below hosts on the JDK's built-in
+   `com.sun.net.httpserver` under JVM Clojure and on `org.httpkit.server`,
+   which is compiled into the Babashka binary, under bb. Neither is an
+   external dependency. To host in a server you already run, call
+   `handle-http` from it; that is the whole integration.
 
    THE CLIENT SIDE runs on both runtimes through `tools.agents.http/request!`,
    the shared request function the provider clients use (or a caller's
@@ -41,7 +40,8 @@
             [tools.agents.http :as http]
             [tools.agents.mcp.server :as server]
             [tools.agents.sse :as sse]
-            [tools.agents.stream :as stream]))
+            [tools.agents.stream :as stream]
+            #?@(:bb [[org.httpkit.server :as hk]] :clj [])))
 
 ;; ---------------------------------------------------------------------------
 ;; UTF-8 + Base64, hand-rolled for portability
@@ -657,57 +657,73 @@
                                        :response (assoc resp :body body)})))))))})))
 
 ;; ---------------------------------------------------------------------------
-;; Host adapter — JVM Clojure only
+;; Host adapter — com.sun.net.httpserver on the JVM, httpkit under bb
 ;; ---------------------------------------------------------------------------
 
-(defn serve!
-  "Bind an HTTP endpoint and host `handle-http` on it, using the JDK's
-   built-in com.sun.net.httpserver — still zero external dependencies.
+(defn- host-request
+  "Run one request through `handle-http`, with the last-resort 500 for a
+   handler (or an injected codec) that threw. The 500 body uses the built-in
+   codec, since the server's own codec may be the thing that failed."
+  [srv method headers body opts]
+  (try
+    (handle-http srv {:request-method (str/lower-case method) :headers headers :body body} opts)
+    (catch Exception e
+      {:status 500 :headers {"Content-Type" "application/json"}
+       :body (mcp/write-json (mcp/error-response nil mcp/internal-error (str e)))})))
 
-   JVM CLOJURE ONLY: Babashka does not ship the jdk.httpserver module, and
-   this namespace will not take a bb-only server dependency to work around
-   that. Under bb, call `handle-http` from whatever server you already run —
-   that is the entire integration surface, a pure function from an HTTP
-   request map to an HTTP response map.
+(defn serve!
+  "Bind an HTTP endpoint and host `handle-http` on it. Zero external
+   dependencies on either runtime: JVM Clojure uses the JDK's built-in
+   com.sun.net.httpserver, Babashka the org.httpkit.server compiled into
+   the bb binary.
 
    Binds 127.0.0.1 by default: the spec SHOULDs localhost-only for a local
-   server, because binding 0.0.0.0 exposes it to the network. Returns a map
-   with :port and :stop!.
+   server, because binding 0.0.0.0 exposes it to the network. `:port` 0 (the
+   default) asks the OS for a free port. Returns {:port <bound port>
+   :server <the runtime's server object> :stop! (fn [])}; `:stop!` returns
+   once the port is released.
 
-   `:path` defaults to \"/mcp\". Options are otherwise `handle-http`'s."
+   `:path` defaults to \"/mcp\"; other paths answer 404. The JDK
+   prefix-matches it (\"/mcp/x\" is still served), httpkit is matched
+   exactly. A `subscriptions/listen` answer is sent as one buffered SSE body
+   on both runtimes, so the stream ends with the acknowledgment rather than
+   staying open. Options are otherwise `handle-http`'s."
   ([srv] (serve! srv nil))
   ([srv {:keys [port host path allowed-origins tools-by-name]
          :or {port 0 host "127.0.0.1" path "/mcp"}}]
-   #?(:bb
-      (throw (ex-info "tools.agents.mcp.http/serve!: Babashka does not ship com.sun.net.httpserver — host handle-http in your own server, or use tools.agents.mcp.stdio/serve!"
-                      {:type :tools.agents.mcp.error/unsupported-runtime}))
-      :clj
-      (let [server (com.sun.net.httpserver.HttpServer/create
-                    (java.net.InetSocketAddress. ^String host (int port)) 0)]
-        (.createContext
-         server ^String path
-         (reify com.sun.net.httpserver.HttpHandler
-           (handle [_ exchange]
-             (let [hs (into {} (map (fn [[k v]] [k (first v)])
-                                    (.getRequestHeaders exchange)))
-                   body (slurp (.getRequestBody exchange))
-                   {:keys [status headers body]}
-                   (try
-                     (handle-http srv {:request-method (str/lower-case (.getRequestMethod exchange))
-                                       :headers hs :body body}
-                                  {:allowed-origins allowed-origins
-                                   :tools-by-name tools-by-name})
-                     (catch Exception e
-                       {:status 500 :headers {"Content-Type" "application/json"}
-                        ;; the built-in codec: this is the fallback for a
-                        ;; handler (or an injected codec) that threw
-                        :body (mcp/write-json
-                               (mcp/error-response nil mcp/internal-error (str e)))}))
-                   out (.getBytes ^String (or body "") "UTF-8")]
-               (doseq [[k v] headers] (.set (.getResponseHeaders exchange) (str k) (str v)))
-               (.sendResponseHeaders exchange (int status) (long (alength out)))
-               (with-open [os (.getResponseBody exchange)] (.write os out))))))
-        (.start server)
-        {:port (.getPort (.getAddress server))
-         :server server
-         :stop! (fn [] (.stop server 0))}))))
+   (let [opts {:allowed-origins allowed-origins :tools-by-name tools-by-name}]
+     #?(:bb
+        (let [server (hk/run-server
+                      (fn [req]
+                        (if (not= path (:uri req))
+                          {:status 404 :headers {"Content-Type" "text/plain"} :body "Not Found"}
+                          (let [{:keys [status headers body]}
+                                (host-request srv (name (:request-method req)) (:headers req)
+                                              (if-let [b (:body req)] (slurp b) "") opts)]
+                            {:status status
+                             :headers (into {} (map (fn [[k v]] [(str k) (str v)])) headers)
+                             :body (or body "")})))
+                      {:ip host :port port :legacy-return-value? false})]
+          {:port (hk/server-port server)
+           :server server
+           :stop! (fn [] @(hk/server-stop! server) nil)})
+        :clj
+        (let [server (com.sun.net.httpserver.HttpServer/create
+                      (java.net.InetSocketAddress. ^String host (int port)) 0)]
+          (.createContext
+           server ^String path
+           (reify com.sun.net.httpserver.HttpHandler
+             (handle [_ exchange]
+               (let [hs (into {} (map (fn [[k v]] [k (first v)])
+                                      (.getRequestHeaders exchange)))
+                     {:keys [status headers body]}
+                     (host-request srv (.getRequestMethod exchange) hs
+                                   (slurp (.getRequestBody exchange)) opts)
+                     out (.getBytes ^String (or body "") "UTF-8")]
+                 (doseq [[k v] headers] (.set (.getResponseHeaders exchange) (str k) (str v)))
+                 (.sendResponseHeaders exchange (int status) (long (alength out)))
+                 (with-open [os (.getResponseBody exchange)] (.write os out))))))
+          (.start server)
+          {:port (.getPort (.getAddress server))
+           :server server
+           :stop! (fn [] (.stop server 0))})))))
