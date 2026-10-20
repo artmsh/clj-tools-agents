@@ -1,0 +1,269 @@
+# tools.agents.anthropic.agents
+
+A pure-Clojure client for [Claude Managed Agents](https://platform.claude.com/docs/en/managed-agents/overview)
+(beta, header `managed-agents-2026-04-01`), Anthropic's hosted agent
+harness: agents, environments, sessions and the session event stream,
+named after anthropic-sdk-python's `client.beta.{agents,environments,sessions}`
+tree.
+
+**Sibling of [tools.agents.anthropic](anthropic.md), not a peer library.**
+It takes the `AnthropicClient` that `tools.agents.anthropic/client` builds and
+sends every request through `tools.agents.anthropic/request!`, so
+credentials (`:api-key`, `:auth-token`, `:credential-source`), `:base-url`,
+`:max-retries`, timeouts, the retry policy and the
+`:tools.agents.anthropic.error/*` error typing are the Messages API's. The
+one addition is the beta flag, which is appended to the client's own
+`:betas`. `request!` joins `:betas` into the `anthropic-beta` header, so the
+flag is comma-joined with the caller's flags and, on a Bearer client, with
+`oauth-2025-04-20` rather than replacing either. Build one client and use it
+with both namespaces.
+
+It is the Anthropic counterpart of [tools.agents.openai.agents](openai-agents.md);
+the helper names (`send-message`, `sessions-events-stream`, an `await-*`
+over the stream) follow that namespace where the two APIs have the same
+concept, and [divergences.md](divergences.md#hosted-agent-harnesses-openaiagents-vs-anthropicagents)
+compares them row by row.
+
+## Where this came from — a primary-source note
+
+Managed Agents shipped after this repo's knowledge cutoff, so every path,
+header and JSON shape here was read from Anthropic's raw Markdown pages,
+fetched directly with `curl` on **2026-10-20**:
+
+- Guides, `https://platform.claude.com/docs/en/managed-agents/<page>.md`:
+  `overview`, `quickstart`, `agent-setup`, `environments`, `sessions`,
+  `session-operations`, `events-and-streaming`, `tools`, `reference` (the
+  event catalog, rate limits).
+- API reference, `https://platform.claude.com/docs/en/api/beta/<resource>/<method>.md`:
+  `agents/{create,retrieve,update,list,archive}`, `agents/versions/list`,
+  `environments/{create,retrieve,update,list,delete,archive}`,
+  `sessions/{create,retrieve,update,list,archive,delete}`,
+  `sessions/events/{send,list,stream}`. `agents/delete.md` returns 404: there
+  is no documented agent delete.
+
+Every endpoint implemented is one that appears as literal endpoint text on a
+reference page (`**POST** /v1/agents`) or in a guide's `curl` example;
+nothing is inferred from an SDK method name. The guides' `curl` examples add
+`?beta=true` to the three events endpoints and the reference's examples do
+not; this client sends it on those three, as the guides do. Two behaviours
+are inferred and marked as such in the code: the SSE frame layout of
+`/events/stream` (no page shows a raw frame; the reference shows only the
+decoded event JSON) and an in-stream error frame, which is assumed to follow
+the Messages API's `event: error` / `{"type":"error","error":{...}}` shape.
+
+**Live read-only check, 2026-10-20**, through the gateway's Managed Agents
+door (art/switchyard#99; `x-switchyard-provider: anthropic`, Bearer, so the
+request carried `anthropic-beta: oauth-2025-04-20,managed-agents-2026-04-01`),
+JVM only, GETs only: `agents-list`, `environments-list`, `sessions-list`
+returned 200 with the documented shapes. Ids are `agent_011…`, `env_01…`,
+`sesn_011…`, matching the fixtures' prefixes (events are `sevt_…` per the
+reference; not seen live). An agent carries `"type" "agent"`, `"version"`,
+`"model"` as an object (`id`, `effort`, `speed`), `"tools"` with
+`default_config.permission_policy`, plus `execution_identity`, which the
+pages read do not mention; an environment `"type" "environment"`,
+`"state" "active"`, `"scope"`, `"config"` (`cloud`, `packages`,
+`networking`); a session `"type" "session"`, `"status" "idle"`, `"usage"`
+(with `list_cost` as `{"amount" "0" "currency" "USD"}`), `"stats"`, the
+resolved `"agent"` snapshot, `"environment_id"`, `"budget" nil`. The agents
+and sessions pages had **no `next_page` key at all** (environments sent
+`"next_page" nil`); `list-all` treats a missing key as the end, and the
+tests cover both. Retrieve, versions and events list of those objects
+returned 404 (`not-found`, correctly typed) because the router serves only
+objects created through it, so the event stream, event shapes and the
+writes remain mock-only. The pages on
+budgets, webhooks, outcomes, vaults, memory stores, files, skills,
+multiagent orchestration, workflow runs and event deltas were not read for
+this pass beyond the fields the pages above cite.
+
+## Endpoints
+
+| Function | Method | Path | Source |
+|---|---|---|---|
+| `agents-create` | POST | `/v1/agents` | agent-setup, quickstart, tools; reference |
+| `agents-retrieve` | GET | `/v1/agents/{agent_id}` (`?version=`) | reference |
+| `agents-update` | POST | `/v1/agents/{agent_id}` | agent-setup; reference |
+| `agents-list` / `-list-all` | GET | `/v1/agents` | reference |
+| `agents-versions-list` / `-list-all` | GET | `/v1/agents/{agent_id}/versions` | agent-setup; reference |
+| `agents-archive` | POST | `/v1/agents/{agent_id}/archive` | agent-setup; reference |
+| `environments-create` | POST | `/v1/environments` | environments; reference |
+| `environments-retrieve` | GET | `/v1/environments/{environment_id}` | environments; reference |
+| `environments-update` | POST | `/v1/environments/{environment_id}` | reference |
+| `environments-list` / `-list-all` | GET | `/v1/environments` | environments; reference |
+| `environments-delete` | DELETE | `/v1/environments/{environment_id}` | environments; reference |
+| `environments-archive` | POST | `/v1/environments/{environment_id}/archive` | environments; reference |
+| `sessions-create` | POST | `/v1/sessions` | sessions; reference |
+| `sessions-retrieve` | GET | `/v1/sessions/{session_id}` | session-operations; reference |
+| `sessions-update` | POST | `/v1/sessions/{session_id}` | session-operations; reference |
+| `sessions-list` / `-list-all` | GET | `/v1/sessions` | session-operations; reference |
+| `sessions-archive` | POST | `/v1/sessions/{session_id}/archive` | session-operations; reference |
+| `sessions-delete` | DELETE | `/v1/sessions/{session_id}` | session-operations; reference |
+| `sessions-events-send` | POST | `/v1/sessions/{session_id}/events?beta=true` | events-and-streaming, sessions; reference |
+| `sessions-events-list` / `-list-all` | GET | `/v1/sessions/{session_id}/events?beta=true` | events-and-streaming; reference |
+| `sessions-events-stream` | GET | `/v1/sessions/{session_id}/events/stream?beta=true` | events-and-streaming; reference |
+
+Documented but not implemented: none of the endpoints on the pages read.
+Agents have no delete (the reference page 404s; archive is the documented
+end of an agent's life). Pages not read (scheduled deployments, memory
+stores, vaults, files, skills, webhooks, session threads, workflow runs)
+document further endpoints; they are out of scope until someone reads them.
+
+Request maps pass through to JSON verbatim, string keys, snake_case. Ids are
+URL-encoded into one path segment, and an empty or non-string id throws
+`:tools.agents.anthropic.error/invalid-argument` before any request, as
+`tools.agents.anthropic.batches` does.
+
+**Paging.** Every list returns `{"data" [...] "next_page" cursor-or-null}`,
+and the cursor goes back as the `page` query parameter.
+`tools.agents.anthropic/list-all` does not apply, because it follows
+`has_more`/`last_id`, which these endpoints never return; this namespace has
+its own `list-all` and a `*-list-all` per list, each a lazy seq that fetches
+the next page only when realized that far and stops at a null cursor or an
+empty page. Array query parameters (`types`, `statuses`, `event_deltas`) are
+vectors and go out as `types[]=a&types[]=b`, the form the guide's `curl`
+uses.
+
+**Event helpers** over `sessions-events-send`, each one request:
+
+| Helper | Event(s) sent |
+|---|---|
+| `send-message` | `user.message`; a string becomes one text block, a vector passes as content blocks |
+| `interrupt` | `user.interrupt`, optionally followed by a redirecting `user.message` in the same request |
+| `send-custom-tool-result` | `user.custom_tool_result` (`:custom-tool-use-id`, `:content`, `:is-error`) |
+| `confirm-tool` | `user.tool_confirmation` (`:tool-use-id`, `:result` `"allow"`/`"deny"`, `:deny-message`) |
+
+## Usage
+
+```clojure
+(require '[tools.agents.anthropic :as a]
+         '[tools.agents.anthropic.agents :as ma])
+
+(def client (a/client {}))   ; ANTHROPIC_API_KEY, as for messages-create
+
+(def agent (ma/agents-create client {"name" "Coding Assistant"
+                                     "model" "claude-opus-5-5"
+                                     "system" "You are a helpful coding agent."
+                                     "tools" [{"type" "agent_toolset_20260401"}]}))
+(def env (ma/environments-create client {"name" "py" "config" {"type" "cloud"}}))
+(def sid (get (ma/sessions-create client {"agent" (get agent "id")
+                                          "environment_id" (get env "id")})
+              "id"))
+
+;; Subscribe first: a stream delivers only events emitted after it opens.
+(let [s (ma/sessions-events-stream client sid)]
+  (ma/send-message client sid "List the files in the working directory.")
+  (ma/await-idle s {:on-event #(when (= "agent.message" (get % "type"))
+                                 (run! (comp print (fn [b] (get b "text"))) (get % "content")))}))
+```
+
+A turn with custom tools pauses at `requires_action`. `await-idle` has
+closed its stream by then, and the session resumes on the last answer and
+may finish before a later stream connects, so open the next stream before
+answering:
+
+```clojure
+(let [idle (ma/await-idle (ma/sessions-events-stream client sid))
+      next (ma/sessions-events-stream client sid)]   ; subscribe first
+  (doseq [id (ma/blocking-event-ids idle)]
+    (ma/send-custom-tool-result client sid {:custom-tool-use-id id :content (run-tool id)}))
+  (ma/await-idle next))
+```
+
+## Streaming, await-idle and reconnect
+
+`sessions-events-stream` opens through `request!` with `:as :stream` (added
+to `tools.agents.anthropic/request!` for this namespace: a 2xx returns its
+unread InputStream body; a non-2xx body is read and typed as usual), and
+returns the same single-use reducible as every other `*-stream` in this
+repo: retries and HTTP errors happen inside the call, nothing is retried
+once reading starts, the reduce closes the connection, a stream never
+reduced must be `tools.agents.stream/close!`d, a second reduce throws
+`:tools.agents.stream/consumed`, and a mid-stream connection failure throws
+`:tools.agents.anthropic.error/api-connection`. Events are the decoded JSON
+maps, dispatched on `"type"`, with the SSE frame's name and id in metadata
+(`:tools.agents.sse/event`, `:tools.agents.sse/id`); a blank keep-alive frame
+is dropped. An `error` frame throws as `messages-stream`'s does (see
+[divergences.md](divergences.md#in-stream-error-events)). A body that just
+ends reduces like a complete one, with `(tools.agents.stream/outcome s)`
+`:eof`.
+
+`await-idle` reduces a stream (or any collection of events) to the next
+`session.status_idle` and stops there. `session.thread_status_idle`, one
+thread of a multiagent session, never ends the wait. The events guide is
+explicit that idle means "waiting for input", so each stop reason is
+surfaced by whether the caller can continue by sending an event:
+
+| `stop_reason.type` | `await-idle` |
+|---|---|
+| `end_turn` | returns the event. An `interrupt`ed turn ends with the same value; the `user.interrupt` event precedes it on the stream. |
+| `requires_action` | returns the event; `(blocking-event-ids ev)` is `stop_reason.event_ids`. Answer every id, then await again; answering only some re-emits an idle with the rest. Open the next stream before answering. |
+| `retries_exhausted` | throws `:tools.agents.anthropic/turn-failed`, `:error` the last `session.error`'s error |
+| `budget_reached` | throws `:tools.agents.anthropic/budget-reached`; no event resumes it, only `sessions-update` of `"budget"` |
+| `refusal` | throws `:tools.agents.anthropic/turn-refused`, `:stop-details` the event's `stop_details` |
+| anything else | returns the event (a reason added later) |
+
+Before any idle, a `session.error` whose `retry_status.type` is `"terminal"`
+throws `:tools.agents.anthropic/session-error` (`:error`), and
+`session.status_terminated` or `session.deleted` throws
+`:tools.agents.anthropic/session-terminated` (`:error` the last
+`session.error`'s error, or nil). `retrying` (the server is retrying) and
+`exhausted` (an idle with `retries_exhausted` follows) do not end the wait.
+Events ending with no idle throw `:tools.agents.anthropic/stream-truncated`
+(`:outcome`: `:eof`, `:cancelled`, or nil for a collection). Every throw
+carries `:status nil :body nil` and the triggering `:event` (not
+stream-truncated), the same shape as openai.agents' `turn-failed`,
+`turn-cancelled` and `poll-timeout`. `:on-event` sees every event first.
+`:stop-reasons #{"end_turn"}` keeps waiting past `requires_action` for a
+caller that answers from `:on-event`, which the docs require when a workflow
+run is open, because those calls arrive while the session stays running.
+
+`resume-stream` is the guide's "Reconnect without missing events": it opens a
+new stream first, lists the whole history (`sessions-events-list-all`), and
+returns `{:history [...] :stream reducible}` where the stream skips every id
+already in the history and every repeated id. Events without an id pass,
+and so do the stream-only `event_start`/`event_delta` previews, which carry
+the id of the upcoming persisted event and would otherwise drop the
+`agent.message` they announce. If listing fails, the stream is closed and the
+error rethrown. A session already paused or terminated shows that only in
+the history, so `await-idle` on the tail would wait for an idle that is not
+coming. `await-resumed` settles from the history first: when the history's
+last session status event is an idle, `session.status_terminated` or
+`session.deleted`, it closes the stream and runs `await-idle` over the
+history since the previous status event, so a `retries_exhausted` idle
+throws `turn-failed` with the `session.error` before it, a termination
+throws `session-terminated`, and a paused `requires_action` is returned with
+the `event_ids` the guide names as the calls still to answer. Otherwise it
+awaits the stream. `current-idle` is the bare locator (the last status event
+when it is an idle, whatever its stop reason).
+
+```clojure
+(ma/await-resumed (ma/resume-stream client sid))
+```
+
+There is no polling counterpart (`poll-root-turn` on the OpenAI side):
+`sessions-retrieve` gives the status (`idle`, `running`, `rescheduling`,
+`terminated`) but not why a session went idle, which lives only on the
+`session.status_idle` event; poll `sessions-events-list` with
+`{"types" ["session.status_idle"] "order" "desc" "limit" 1}` if a stream is
+not an option.
+
+## Errors
+
+HTTP errors are `tools.agents.anthropic`'s: `:tools.agents.anthropic.error/*`
+from `status->type`, `{:type :status :body :headers}`, messages prefixed
+`tools.agents.anthropic.agents/<fn>: `. A 409 (an `agents-update` whose
+`"version"` no longer matches) is retried under the SDK's policy like every
+409 and then throws `:tools.agents.anthropic.error/api-status`. Session and
+turn outcomes are `:tools.agents.anthropic/<name>` keywords, listed above.
+
+## Testing
+
+`test/tools/agents/anthropic/agents_test.cljc` (resources, headers, paging,
+helpers) and `agents_stream_test.cljc` (stream, `await-idle`, the
+`requires_action` round trip with two blocking ids, `resume-stream`
+dropping duplicates) run against `tools.agents.test-support/start-server!`
+in the anthropic suite on both runtimes:
+
+```sh
+clojure -M:test-anthropic
+bb test-anthropic
+```
