@@ -20,14 +20,16 @@ one `tools.agents.*` namespace root instead of two `corevector.*` ones.
 | OpenAI Responses & Chat Completions APIs | `tools.agents.openai` | [docs/openai.md](docs/openai.md) |
 | OpenAI Agents API (beta) — managed sessions, turns, subagents, OpenAI-hosted & self-hosted sandboxes, environment templates, vaults & credentials | `tools.agents.openai.agents` | [docs/openai-agents.md](docs/openai-agents.md) |
 | Gemini Developer API | `tools.agents.gemini` | [docs/gemini.md](docs/gemini.md) |
+| TypeSafe System One — typed questions answered with probabilities (also Experiential Labs' `jev-latest`) | `tools.agents.typesafe` | [docs/typesafe.md](docs/typesafe.md) |
 | Model Context Protocol, revision 2026-07-28 — server, client, stdio & Streamable HTTP | `tools.agents.mcp` (+ `.server`, `.client`, `.stdio`, `.http`) | [docs/mcp.md](docs/mcp.md) |
 | Multi-provider orchestration — call providers concurrently, fuse successful texts | `tools.agents.fusion` | [docs/fusion.md](docs/fusion.md) |
 
 Each doc covers that library's usage, full API parity table against its
 vendor SDK, error hierarchy, retries, and platform notes (streaming, HTTP
 server hosting). [docs/divergences.md](docs/divergences.md) tabulates every
-contract where the four provider clients deliberately behave differently —
-each follows its own vendor SDK rather than the others. docs/mcp.md's
+contract where the four SDK-backed provider clients deliberately behave
+differently — each follows its own vendor SDK rather than the others — plus
+a TypeSafe section for the one client with no vendor SDK. docs/mcp.md's
 "The everything server, row by row" does the same for the MCP library
 against the reference `everything` server.
 
@@ -88,7 +90,7 @@ Every client takes `:http` and `:json`. `:http` is a request fn that replaces
 `tools.agents.http/request!` for all of its network I/O: anthropic (with
 batches and the profile / workload-identity token exchanges `client`
 resolves), openai (every resource namespace, openai.agents included), gemini,
-fusion provider specs, and `tools.agents.mcp.http/connect!`. Streaming goes
+typesafe, fusion provider specs, and `tools.agents.mcp.http/connect!`. Streaming goes
 through it too.
 
 The fn has exactly `request!`'s contract:
@@ -160,7 +162,7 @@ has none, and the gemini client uses the same values:
 | `:timeout-ms` | 600000 | non-streaming calls: deadline for the whole response; streams: deadline for the response **headers** only |
 
 Both are client options on `anthropic/client`, `openai/client` (every openai
-resource namespace and openai.agents), `gemini/client`,
+resource namespace and openai.agents), `gemini/client`, `typesafe/client`,
 `mcp.http/connect!` and fusion provider specs. nil disables either. Override
 per call with `(assoc client :timeout-ms n)`; `anthropic/request!` and
 `openai/request!` also take both keys per request.
@@ -307,9 +309,10 @@ list.
 ./script/test-all.sh
 ```
 
-Runs all six suites (core + anthropic + openai + gemini + mcp + fusion) on JVM
-Clojure (`clojure -M:test-core` / `-M:test-anthropic` / `-M:test-openai` / `-M:test-gemini` /
-`-M:test-mcp` / `-M:test-fusion`) and Babashka (`bb test`), and fails
+Runs all seven suites (core + anthropic + openai + gemini + mcp + fusion +
+typesafe) on JVM Clojure (`clojure -M:test-core` / `-M:test-anthropic` /
+`-M:test-openai` / `-M:test-gemini` / `-M:test-mcp` / `-M:test-fusion` /
+`-M:test-typesafe`) and Babashka (`bb test`), and fails
 loudly if either runtime is red for any suite. Hermetic — mock servers and
 in-process loopbacks only, no outbound network. Independent of the shell's
 environment: tests that exercise env fallback inject the lookup, so an

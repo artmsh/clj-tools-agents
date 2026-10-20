@@ -1,0 +1,140 @@
+# tools.agents.typesafe
+
+A pure-Clojure client for TypeSafe's [System One API](https://docs.typesafe.ai/api).
+Instead of returning text, System One answers typed questions about a `state`
+and gives a probability for every option. Runs unmodified on **JVM Clojure**
+and **Babashka**.
+
+The namespace has the same per-provider shape as
+[tools.agents.gemini](gemini.md): a `TypeSafeClient` record built by `client`,
+I/O through `tools.agents.http`, the shared `tools.agents.retry` loop, the
+hand-rolled JSON codec, and `ex-info` errors keyed by `:type`. TypeSafe has
+no vendor SDK, so the wire documentation is the only spec. Where this client
+differs from the others is listed in [divergences.md](divergences.md#typesafe).
+
+## Usage
+
+```clojure
+(require '[tools.agents.typesafe :as ts])
+
+(def client (ts/client {}))            ; key from TYPESAFE_API_KEY
+
+(def r (ts/decide client
+         {"model"     "jev-latest"
+          "state"     {"email" "PAY NOW or your account closes"}
+          "questions" {"is_spam" {"type" "noul"
+                                  "criteria" {"true" "unsolicited or fraudulent"
+                                              "false" "legitimate"}}
+                       "tone"    {"type" "choice"
+                                  "criteria" {"angry" "hostile" "calm" "neutral"}}
+                       "urgency" {"type" "score"
+                                  "criteria" ["none" "some" "high"]}}}))
+
+(get (ts/answer r "is_spam") "noul") ;; => 0.93   probability of true
+(ts/choice r "tone")                 ;; => "angry"
+(ts/probabilities r "tone")          ;; => {"angry" 0.8 "calm" 0.2}
+(ts/probabilities r "urgency")       ;; => {"0" 0.1 "1" 0.1 "2" 0.8}
+(get (ts/answer r :urgency) "score") ;; => 1.7    probability-weighted level
+
+(ts/models-list client)              ;; => decoded GET /v1/models body
+```
+
+## Endpoints
+
+| Function | HTTP | Notes |
+|---|---|---|
+| `(decide client request)` / `(decide client request opts)` | `POST /v1/systemone` | `request` is passed through to JSON unchanged: `model` (required), `state` (string, map or vector), `questions` (a map keyed by question name) and optional `assets`. Returns the decoded `{"model" "answers" "usage"}`. |
+| `(models-list client)` | `GET /v1/models` | Returns the decoded body unchanged, because its shape is not documented. Named to match `models-list` on the other providers. |
+| `(request! client fn-name {:method :path :body :headers})` | any | The shared transport the two functions above use. It retries and types errors. |
+
+`decide` takes these opts:
+
+| opt | effect |
+|---|---|
+| `:images? true` | sends `TypeSafe-Danger-Zone-Images: true`, which `box` questions and image `assets` require |
+| `:long-context? true` | sends `TypeSafe-Danger-Zone-Long-Context: true` |
+| `:headers {..}` | extra headers for this call only |
+
+Question types are `noul` (`criteria` `{"true" .. "false" ..}`), `choice`
+(1 to 255 named `criteria`), `score` (1 to 10 ordered `criteria`, where level
+*i* is the *i*-th entry) and `box` (images only). Images go in `assets` as
+`data_base64`. The API also accepts `multipart/form-data`, but this client
+does not send it.
+
+## Base URLs
+
+| Target | `:base-url` | Key | Extra `:headers` |
+|---|---|---|---|
+| TypeSafe (default) | `https://api.typesafe.ai` (`default-base-url`) | `TYPESAFE_API_KEY` | none |
+| Experiential Labs (`jev-latest`) | `https://api.experientiallabs.ai` (`experiential-base-url`) | `EXPERIENTIAL_API_KEY`, passed as `:api-key` | none |
+| llm-gateway.example, `experiential` pool | the router's URL | the router's key | `{"x-switchyard-provider" "experiential"}` |
+
+```clojure
+(ts/client {:base-url ts/experiential-base-url
+            :api-key  (System/getenv "EXPERIENTIAL_API_KEY")})
+```
+
+`:base-url` is the host only, and the library appends `/v1/...` itself. It
+also resolves from `TYPESAFE_BASE_URL`, a name this library made up. The
+client never falls back to `EXPERIENTIAL_API_KEY` on its own. If it did, a
+missing `:base-url` would send that key to `api.typesafe.ai`.
+
+Experiential's gateway accepts at most about 32K input tokens, 32 questions,
+64 options per choice, and 2 to 10 score levels.
+
+## Accessors
+
+Each accessor takes a `decide` response and a question name, given as a
+string or a keyword and matched by its JSON key. All of them return nil, and
+never throw, when the question is missing or the value has the wrong shape.
+
+| Function | Returns |
+|---|---|
+| `(answer response question)` | the raw answer map, e.g. `{"type" "noul" "noul" 0.93}` |
+| `(choice response question)` | the top option name of a `choice` answer, nil for any other type |
+| `(probabilities response question)` | the `probabilities` map of a `choice` (option to p) or `score` (level to p) answer, with keys as the wire sends them (score levels are the strings `"0"`, `"1"`, ...). nil for `noul`, whose own value already is p(true), and for `box` |
+
+TypeSafe returns `answers` as an object keyed by question name. OpenAI
+Decisions returns an array of `{type, name, ...}`. A Decisions client can
+offer the same three names over its own shape.
+
+## Errors and retries
+
+Every error is an `ex-info` whose message starts with
+`tools.agents.typesafe/<fn>: `. Its `ex-data` is
+`{:type :status :body :headers :retries-taken}`. A 422 also carries
+`:detail`, FastAPI's decoded `[{"loc" "msg" "type"}]` vector, and its message
+reads `HTTP 422 body.questions.x.criteria: Field required`.
+
+| Condition | `:type` |
+|---|---|
+| 400 | `:tools.agents.typesafe/bad-request-error` |
+| 401 | `:tools.agents.typesafe/authentication-error` |
+| 403 | `:tools.agents.typesafe/permission-denied-error` |
+| 404 | `:tools.agents.typesafe/not-found-error` |
+| 422 | `:tools.agents.typesafe/unprocessable-entity-error` (with `:detail`) |
+| 429 | `:tools.agents.typesafe/rate-limit-error` |
+| 529 | `:tools.agents.typesafe/overloaded-error` |
+| other 5xx | `:tools.agents.typesafe/internal-server-error` |
+| other non-2xx | `:tools.agents.typesafe/api-status-error` |
+| no response (a timeout adds `:timeout? true`) | `:tools.agents.typesafe/api-connection-error` |
+| malformed JSON | `:tools.agents.typesafe/json-parse-error` / `json-encode-error` |
+| no key | `:tools.agents.typesafe/missing-credentials` |
+| bad `:http`, `:json` or timeout option | `:tools.agents.typesafe/invalid-options` |
+
+The client retries 429, 529 and transport failures up to `:max-retries`
+times (default 2). The backoff is `min(8 s, 0.5 s × 2^n) × (1 − 0.25·rand)`.
+It does not honor `Retry-After`, because none is documented. Tests rebind
+`*sleep-fn*`.
+
+Only the 422 shape is documented. The 401, 429 and 529 bodies are
+unverified, so the message extraction accepts either a string `detail` or
+an array of them.
+
+## Status
+
+The suite runs against a mock server on both runtimes:
+`clojure -M:test-typesafe` and `bb test-typesafe`. No live call has been
+made yet. llm-gateway.example answers `POST /v1/systemone` with 404 until
+art/switchyard#100 is fixed. Once it is, the first live `decide` against
+`jev-latest` will be recorded here.

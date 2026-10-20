@@ -1,0 +1,379 @@
+(ns tools.agents.typesafe
+  "A pure-Clojure client for TypeSafe's System One API
+   (https://docs.typesafe.ai/api): typed questions about a `state`, answered
+   with a probability per option instead of text. `decide` is
+   `POST /v1/systemone`, `models-list` is `GET /v1/models`.
+
+   There is no vendor SDK to follow, so the shape is the per-provider one of
+   tools.agents.gemini: a `TypeSafeClient` record built by `client`, a typed
+   ex-info error hierarchy, the shared retry loop, both runtimes. See
+   docs/typesafe.md for the endpoint table and accessors, and
+   docs/divergences.md for where it differs from the other clients.
+
+   PORTABILITY: all network I/O goes through `tools.agents.http/request!`
+   (or the client's injected :http). Everything else is plain clojure.core,
+   run identically by both test runners; `getenv` and `*sleep-fn*` are
+   testability seams, not runtime-specific leaves.
+
+   AUTH: `Authorization: Bearer <key>`. Precedence: explicit :api-key ->
+   TYPESAFE_API_KEY -> throw. The same wire shape is served by Experiential
+   Labs (`https://api.experientiallabs.ai`, key EXPERIENTIAL_API_KEY) and by
+   the gateway's `experiential` pool (header `x-switchyard-provider:
+   experiential`); point the client there with :base-url, :api-key and
+   :headers. EXPERIENTIAL_API_KEY is deliberately NOT a fallback: it would
+   send that key to api.typesafe.ai whenever :base-url was forgotten.
+
+   RETRIES: 429, 529 and transport failures (no response at all), up to
+   :max-retries (default 2) retries, backoff `0.5s * 2^n` capped at 8 s with
+   `1 - 0.25 * rand` jitter, integer ms. No server retry header is
+   documented, so none is honored.
+
+   ERRORS: ex-info with ex-data {:type :status :body :headers
+   :retries-taken}; a FastAPI 422 adds :detail, the decoded
+   `[{\"loc\" .. \"msg\" .. \"type\" ..}]` vector.
+
+   ACCESSORS: `answer`, `choice` and `probabilities` take a response and a
+   question name (string or keyword) and never throw. They read TypeSafe's
+   object-keyed `answers`; a provider returning answers as an array of
+   {type,name,...} (OpenAI Decisions) can offer the same three names over
+   its own shape."
+  (:require [clojure.string :as str]
+            [tools.agents.http :as http]
+            [tools.agents.json :as json]
+            [tools.agents.retry :as retry]))
+
+(def default-base-url "https://api.typesafe.ai")
+
+(def experiential-base-url
+  "Experiential Labs' System One endpoint: same wire shape, key from
+   EXPERIENTIAL_API_KEY (pass it as :api-key)."
+  "https://api.experientiallabs.ai")
+
+(def default-max-retries 2)
+
+(defrecord TypeSafeClient [api-key base-url headers max-retries])
+
+;; ---------------------------------------------------------------------------
+;; JSON codec — tools.agents.json, bound to this namespace's error contract.
+;; ---------------------------------------------------------------------------
+
+(def ^:private json-opts
+  {:prefix      "tools.agents.typesafe"
+   :encode-type :tools.agents.typesafe/json-encode-error
+   :parse-type  :tools.agents.typesafe/json-parse-error})
+
+(def ^:private json-codec (json/codec json-opts))
+
+(defn client-codec
+  "The JSON codec `client` uses for its wire traffic: the built-in one, or
+   the client's injected :json bound to this namespace's error contract."
+  [client]
+  (if-let [j (:json client)]
+    (json/wrap-codec j json-opts)
+    json-codec))
+
+(defn write-json
+  "Encode a Clojure value as a JSON string (tools.agents.json/write-json).
+   Throws ex-info {:type :tools.agents.typesafe/json-encode-error}."
+  [v]
+  ((:write json-codec) v))
+
+(defn read-json
+  "Decode a JSON string (string-keyed maps, vectors). Throws ex-info
+   {:type :tools.agents.typesafe/json-parse-error} on malformed input."
+  [s]
+  ((:read json-codec) s))
+
+;; ---------------------------------------------------------------------------
+;; Process boundary — testability seams.
+;; ---------------------------------------------------------------------------
+
+(defn- getenv [name]
+  (System/getenv name))
+
+(defn- sleep! [millis]
+  (let [ms (long millis)]
+    (when (pos? ms)
+      (Thread/sleep ms)
+      nil)))
+
+;; Rebindable retry sleep; tests bind it to a no-op.
+(def ^:dynamic *sleep-fn* sleep!)
+
+;; ---------------------------------------------------------------------------
+;; Credentials / client construction
+;; ---------------------------------------------------------------------------
+
+(defn resolve-credentials
+  "Explicit :api-key -> TYPESAFE_API_KEY (via getenv-fn) -> throw
+   {:type :tools.agents.typesafe/missing-credentials}. Returns {:api-key s}."
+  [{:keys [api-key]} getenv-fn]
+  (if api-key
+    {:api-key api-key}
+    (let [k (getenv-fn "TYPESAFE_API_KEY")]
+      (if (seq k)
+        {:api-key k}
+        (throw (ex-info (str "tools.agents.typesafe/client: no credentials found — pass :api-key, "
+                             "or set the TYPESAFE_API_KEY environment variable")
+                        {:type :tools.agents.typesafe/missing-credentials}))))))
+
+(defn- lower-case-headers [m]
+  (into {} (map (fn [[k v]] [(str/lower-case (name k)) (str v)])) m))
+
+(defn client
+  "Build a TypeSafeClient. Resolves the key eagerly: no key throws a
+   catchable ex-info BEFORE any network request.
+
+   opts:
+     :api-key      Bearer key (falls back to TYPESAFE_API_KEY)
+     :base-url     API root, host only, default `https://api.typesafe.ai`
+                   (also TYPESAFE_BASE_URL). `experiential-base-url` for
+                   Experiential Labs, or a llm-gateway.example URL.
+     :headers      extra headers sent on every request, e.g.
+                   {\"x-switchyard-provider\" \"experiential\"}; names are
+                   lower-cased, values stringified
+     :max-retries  retries after the first attempt, default 2; negatives
+                   clamp to 0, a non-number falls back to the default
+     :timeout-ms / :connect-timeout-ms
+                   as every client here (600000 / 5000; nil disables)
+     :http         request fn with tools.agents.http/request!'s contract
+     :json         codec {:read :write}
+
+   A non-fn :http, non-codec :json or bad timeout throws
+   {:type :tools.agents.typesafe/invalid-options :option k}."
+  ([] (client {}))
+  ([opts]
+   (when (and (contains? opts :json) (not (json/codec-map? (:json opts))))
+     (throw (ex-info (str "tools.agents.typesafe/client: :json must be a map {:read (fn [s]) :write (fn [v])}, got: "
+                          (pr-str (:json opts)))
+                     {:type :tools.agents.typesafe/invalid-options :option :json})))
+   (when (and (contains? opts :http) (not (http/request-fn? (:http opts))))
+     (throw (ex-info (str "tools.agents.typesafe/client: :http must be a request fn with "
+                          "tools.agents.http/request!'s contract, got: " (pr-str (type (:http opts))))
+                     {:type :tools.agents.typesafe/invalid-options :option :http})))
+   (doseq [k [:timeout-ms :connect-timeout-ms]
+           :when (and (contains? opts k) (not (http/timeout-option? (get opts k))))]
+     (throw (ex-info (str "tools.agents.typesafe/client: " k " must be nil or a positive number of milliseconds, got: "
+                          (pr-str (get opts k)))
+                     {:type :tools.agents.typesafe/invalid-options :option k})))
+   (let [creds (resolve-credentials opts getenv)]
+     (map->TypeSafeClient
+      (cond-> (merge {:base-url    (or (:base-url opts) (getenv "TYPESAFE_BASE_URL") default-base-url)
+                      :headers     (lower-case-headers (:headers opts))
+                      :max-retries (if (number? (:max-retries opts))
+                                     (max 0 (long (:max-retries opts)))
+                                     default-max-retries)}
+                     (http/timeout-opts opts)
+                     creds)
+        (:http opts) (assoc :http (:http opts))
+        (:json opts) (assoc :json (:json opts)))))))
+
+;; ---------------------------------------------------------------------------
+;; Error typing and retry policy
+;; ---------------------------------------------------------------------------
+
+(defn- status->type [status]
+  (cond
+    (= status 400) :tools.agents.typesafe/bad-request-error
+    (= status 401) :tools.agents.typesafe/authentication-error
+    (= status 403) :tools.agents.typesafe/permission-denied-error
+    (= status 404) :tools.agents.typesafe/not-found-error
+    (= status 422) :tools.agents.typesafe/unprocessable-entity-error
+    (= status 429) :tools.agents.typesafe/rate-limit-error
+    (= status 529) :tools.agents.typesafe/overloaded-error
+    (and status (>= status 500)) :tools.agents.typesafe/internal-server-error
+    :else :tools.agents.typesafe/api-status-error))
+
+(defn retryable-status?
+  "True for 429 (rate limit) and 529 (overloaded)."
+  [status]
+  (boolean (#{429 529} status)))
+
+(def ^:private retry-initial-delay-ms 500)
+(def ^:private retry-max-delay-ms 8000)
+
+(defn retry-delay-ms
+  "Backoff before attempt (retries-taken + 1), in ms: `min(8000, 500 *
+   2^n)` scaled by `1 - 0.25 * rand`. rand-fn returns a double in [0, 1)."
+  ([retries-taken] (retry-delay-ms retries-taken rand))
+  ([retries-taken rand-fn]
+   (let [base (min retry-max-delay-ms
+                   (loop [i 0 v retry-initial-delay-ms]
+                     (if (or (>= i retries-taken) (>= v retry-max-delay-ms)) v (recur (inc i) (* v 2)))))]
+     (quot (* base (- 1000 (long (* 250 (rand-fn))))) 1000))))
+
+(defn- parse-body
+  "The decoded error body, or nil when it is empty or not JSON."
+  [codec body]
+  (when (seq body)
+    (try ((:read codec) body) (catch Exception _ nil))))
+
+(defn- error-detail
+  "FastAPI's `detail`: a [{loc msg type}] vector on a 422, usually a string
+   otherwise. Returns [message detail-vector-or-nil]."
+  [parsed]
+  (let [d (when (map? parsed) (get parsed "detail"))]
+    (cond
+      (string? d)     [d nil]
+      (sequential? d) [(str/join "; " (keep (fn [e]
+                                              (when (map? e)
+                                                (let [loc (get e "loc") msg (get e "msg")]
+                                                  (str (when (sequential? loc) (str (str/join "." loc) ": ")) msg))))
+                                            d))
+                       (vec d)]
+      :else           [nil nil])))
+
+(defn- http-status-error [codec label status body headers retries-taken]
+  (let [[msg detail] (error-detail (parse-body codec body))
+        shown        (cond (seq msg) msg (seq body) body :else nil)]
+    (ex-info (str label ": HTTP " status (when shown (str " " shown)))
+             (cond-> {:type (status->type status) :status status :body body :headers headers
+                      :retries-taken retries-taken}
+               detail (assoc :detail detail)))))
+
+(defn- connection-error [label ^Throwable e retries-taken]
+  (let [timeout? (http/timeout-exception? e)]
+    (ex-info (str label ": " (if timeout? "request timed out" "connection failed") ": " e)
+             (cond-> {:type :tools.agents.typesafe/api-connection-error :status nil :body nil :headers nil
+                      :retries-taken retries-taken}
+               timeout? (assoc :timeout? true))
+             e)))
+
+(defn- own-error? [e]
+  (let [t (:type (ex-data e))]
+    (boolean (and (keyword? t) (= "tools.agents.typesafe" (namespace t))))))
+
+(defn- two-xx? [status]
+  (boolean (and status (>= status 200) (< status 300))))
+
+;; ---------------------------------------------------------------------------
+;; Transport
+;; ---------------------------------------------------------------------------
+
+(defn- endpoint-url [base-url path]
+  (str (if (str/ends-with? base-url "/") (subs base-url 0 (dec (count base-url))) base-url) path))
+
+(defn request!
+  "One logical request: encode :body once, then attempt through the client's
+   :http (default tools.agents.http/request!), retrying 429/529 and transport
+   failures (`retryable-status?`, `retry-delay-ms`, :max-retries). Returns
+   the decoded 2xx body (nil when empty).
+
+   fn-name labels error messages (\"decide\" -> \"tools.agents.typesafe/decide: \").
+
+   req:
+     :method   :get | :post | ... (default :post)
+     :path     appended to :base-url, e.g. \"/v1/systemone\"
+     :body     JSON value; content-type application/json is sent only with one
+     :headers  extra headers, merged over the client's :headers
+
+   Throws ex-info {:type (status->type) :status :body :headers
+   :retries-taken} on a final non-2xx (a 422 adds :detail),
+   :tools.agents.typesafe/api-connection-error when no response arrived,
+   :tools.agents.typesafe/json-parse-error on a malformed 2xx body (not
+   retried), :tools.agents.typesafe/missing-credentials for a client map
+   without :api-key."
+  ([client req] (request! client "request!" req))
+  ([client fn-name {:keys [method path body headers] :or {method :post}}]
+   (let [label    (str "tools.agents.typesafe/" fn-name)
+         _        (when-not (:api-key client)
+                    (throw (ex-info (str label ": client has no :api-key — build it via tools.agents.typesafe/client")
+                                    {:type :tools.agents.typesafe/missing-credentials})))
+         codec    (client-codec client)
+         body-str (when (some? body) ((:write codec) body))
+         hdrs     (merge (cond-> {"authorization" (str "Bearer " (:api-key client))
+                                  "accept"        "application/json"}
+                           body-str (assoc "content-type" "application/json"))
+                         (:headers client)
+                         (lower-case-headers headers))
+         n        (:max-retries client)]
+     (retry/with-retries
+      {:max-retries (if (number? n) (max 0 (long n)) default-max-retries)
+       :attempt     (fn [_]
+                      ((or (:http client) http/request!)
+                       (cond-> (http/with-timeouts {:method method
+                                                    :url (endpoint-url (:base-url client) path)
+                                                    :headers hdrs}
+                                                   client)
+                         body-str (assoc :body body-str))))
+       :rethrow?    own-error?
+       :retryable?  (fn [{:keys [error response]}]
+                      (or (some? error) (retryable-status? (:status response))))
+       :delay       (fn [{:keys [retries-taken]}] (retry-delay-ms retries-taken))
+       :sleep!      #(*sleep-fn* %)
+       :finish      (fn [{:keys [retries-taken error response]}]
+                      (if error
+                        (throw (connection-error label error retries-taken))
+                        (let [{:keys [status headers] resp-body :body} response]
+                          (if (two-xx? status)
+                            (when (seq resp-body) ((:read codec) resp-body))
+                            (throw (http-status-error codec label status resp-body headers retries-taken))))))}))))
+
+;; ---------------------------------------------------------------------------
+;; Public API — endpoints
+;; ---------------------------------------------------------------------------
+
+(defn- danger-zone-headers [{:keys [images? long-context? headers]}]
+  (cond-> (or headers {})
+    images?       (assoc "typesafe-danger-zone-images" "true")
+    long-context? (assoc "typesafe-danger-zone-long-context" "true")))
+
+(defn decide
+  "POST request to {base-url}/v1/systemone and return the decoded response
+   {\"model\" .. \"answers\" {<name> {\"type\" ..}} \"usage\" {..}}.
+
+   request is passed through to JSON verbatim: \"model\" (required),
+   \"state\" (string, map or vector), \"questions\" (a map keyed by question
+   name; types noul, choice, score, box) and optional \"assets\" (images as
+   data_base64; multipart is not supported).
+
+   opts:
+     :images?        true -> `TypeSafe-Danger-Zone-Images: true` (assets, box)
+     :long-context?  true -> `TypeSafe-Danger-Zone-Long-Context: true`
+     :headers        extra headers for this call
+
+   Errors as `request!`."
+  ([client request] (decide client request nil))
+  ([client request opts]
+   (request! client "decide" {:method :post :path "/v1/systemone" :body request
+                              :headers (danger-zone-headers opts)})))
+
+(defn models-list
+  "GET {base-url}/v1/models. Returns the decoded body unchanged (its shape is
+   not documented). Errors as `request!`."
+  [client]
+  (request! client "models-list" {:method :get :path "/v1/models"}))
+
+;; ---------------------------------------------------------------------------
+;; Public API — response accessors
+;; ---------------------------------------------------------------------------
+;; Shared names across decision providers: (answer r q), (choice r q),
+;; (probabilities r q). Each returns nil, never throws, on a missing
+;; question or a value of the wrong shape.
+
+(defn answer
+  "The answer map for question `question` (string or keyword, matched by
+   its JSON key) in a `decide` response, e.g. {\"type\" \"noul\" \"noul\"
+   0.93}; nil when absent."
+  [response question]
+  (let [answers (when (map? response) (get response "answers"))
+        a       (when (map? answers) (get answers (json/json-key->str question)))]
+    (when (map? a) a)))
+
+(defn choice
+  "The top option name of a `choice` answer; nil for any other type or when
+   absent."
+  [response question]
+  (let [a (answer response question)
+        c (get a "choice")]
+    (when (and (= "choice" (get a "type")) (string? c)) c)))
+
+(defn probabilities
+  "The `probabilities` map of a `choice` (option name -> p) or `score`
+   (level -> p) answer, keys verbatim as the wire sends them (score levels
+   are the strings \"0\", \"1\", ...). nil for noul and box answers, which
+   carry none (noul's own value is the probability of true), and when
+   absent."
+  [response question]
+  (let [p (get (answer response question) "probabilities")]
+    (when (map? p) p)))

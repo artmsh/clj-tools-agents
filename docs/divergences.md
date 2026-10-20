@@ -6,6 +6,8 @@ own vendor SDK (anthropic-sdk-python, openai-python, python-genai), so a
 number of caller-visible contracts differ on purpose. If you use more than
 one client, these are the places not to assume symmetry. This table is the
 only place these differences are recorded; the per-client docs link here.
+`tools.agents.typesafe` has no vendor SDK and answers no text, so it gets
+its own section, [TypeSafe](#typesafe), instead of a column.
 
 `openai.agents` is built on a `tools.agents.openai/client` value and reuses
 that namespace's `request!` (codec, retry loop and error typing), so "as
@@ -40,6 +42,32 @@ openai" in its column means the same code path, not a copy.
 | server retry headers | `retry-after` as seconds only (no `-ms`, no HTTP-date), clamped to `[0, 60]`s, wins outright; `retry-after: 0` retries immediately | `retry-after-ms` > `retry-after` seconds > `retry-after` HTTP-date; honored within `(0, 120]`s, a value `≤ 0` falls back to computed backoff, **> 120s vetoes the retry**; `x-should-retry: true`/`false` overrides the status | as openai | **none**: python-genai's retry predicate inspects no headers |
 | retry-policy visibility | decision functions private; `request-with-retries!` and `*sleep-fn*` public | `should-retry?`, `retryable-status?`, `retry-delay-ms`, `parse-retry-after-ms` public and pure; the loop itself is public as `request!`; no `*sleep-fn*` | none of its own; every request goes through openai's `request!`; no `*sleep-fn*` | `retryable-status?`, `retry-delay-ms` and `*sleep-fn*` public; no `should-retry?` |
 | streaming | **`messages-stream`** POSTs `/v1/messages` with `"stream": true` and returns a single-use reducible of event maps; `accumulate-stream` rebuilds the Message as the SDK's `accumulate_event`. **Terminal event** `message_stop`, but `stream/outcome` is still `:eof` for complete and truncated streams: `stream-complete?` is true iff `message_stop` was seen; truncation never throws. An in-stream `error` event throws, typed from `error.type` (streaming-only `:overloaded`; see [In-stream error events](#in-stream-error-events)). `:stream true` on `messages-create` still throws `:tools.agents.anthropic.error/streaming-unsupported`; see [anthropic.md](anthropic.md#streaming) | **`responses-stream`** returns a single-use reducible of decoded event maps, opened and retried at call time through `request!`; `accumulate-response-stream` returns the terminal event's Response (`failed`/`incomplete` returned, not thrown) or one assembled from deltas; `stream/outcome` is `:eof` either way, so check `stream-complete?`; **`chat-completions-stream`** ends at `data: [DONE]` (`stream/outcome` `:done`) and `accumulate-chat-completion-stream` returns a ChatCompletion-shaped map (`completion-text` works; `stream-complete?` = `[DONE]` seen, when given the stream); `error` events / error chunks throw `:tools.agents.openai/stream-error` ([In-stream error events](#in-stream-error-events)); `:stream true` on `responses-create` / `chat-completions-create` still throws `:tools.agents.openai/streaming-unsupported`; see [openai.md](openai.md#streaming) | `sessions-events-stream` (GET `.../events?stream=true`) and `sessions-create-stream` return a single-use reducible of decoded event maps, opened and retried at call time; an `error` event throws `:tools.agents.openai/stream-error` from the reduce, as on openai; `await-root-turn` also raises on root turn failure and on truncation (`:tools.agents.openai/stream-truncated`); a `stream` true body on any other method still throws `:tools.agents.openai/streaming-unsupported` | no flag to refuse: **`generate-content-stream`** hits the separate `:streamGenerateContent?alt=sse` endpoint and returns a single-use reducible of chunk maps; `accumulate-stream` joins them; an error chunk throws, typed from `error.code` ([In-stream error events](#in-stream-error-events)). **No terminal event**: `stream/outcome` is `:eof` for complete and truncated streams alike, so check `stream-complete?` (`finishReason`/`blockReason`); see [gemini.md](gemini.md#streaming) |
+
+## TypeSafe
+
+`tools.agents.typesafe` (System One, `POST /v1/systemone`) has the shape of
+the other provider clients, but it follows only the wire docs. Where it
+departs from them:
+
+| contract | typesafe |
+|---|---|
+| model location | request body `"model"`, as anthropic/openai |
+| `:base-url` shape | host only, default `https://api.typesafe.ai`; library appends `/v1/systemone`, `/v1/models`. Experiential Labs (`https://api.experientiallabs.ai`) is a second base URL with the same wire shape |
+| base-url env var | `TYPESAFE_BASE_URL`, this library's own name |
+| credential env vars | `TYPESAFE_API_KEY` only; `EXPERIENTIAL_API_KEY` is **not** a fallback (pass it as `:api-key`) |
+| auth header | `Authorization: Bearer` |
+| extra headers | `:headers` client opt on every request (e.g. `x-switchyard-provider`), plus per-call `:headers`, `:images?`, `:long-context?` on `decide` |
+| `:credential-source` | not supported |
+| request-key casing | snake_case verbatim |
+| HTTP methods | GET (`models-list`), POST (`decide`); `request!` takes any method |
+| no text in the response | no `output-text`; accessors `answer`, `choice`, `probabilities` take `(response question)` and return nil, never throw |
+| error `:type` keywords | `:tools.agents.typesafe/<name>-error`; 422 `unprocessable-entity-error`, 429 `rate-limit-error`, **529 `overloaded-error`** |
+| error `ex-data` | `{:type :status :body :headers :retries-taken}`; a 422 adds `:detail` (FastAPI's decoded `[{loc msg type}]`) |
+| default `:max-retries` | 2; invalid values normalized as openai |
+| retryable statuses | **429 and 529 only**, plus connection failures |
+| backoff curve | `0.5s × 2^n`, cap 8s, `× (1 − 0.25·rand)`, integer ms (openai's curve) |
+| server retry headers | none honored (none documented) |
+| streaming | none |
 
 ## In-stream error events
 

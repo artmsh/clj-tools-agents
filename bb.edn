@@ -1,7 +1,7 @@
 {:min-bb-version "1.12.206"
  :paths ["src" "test" "."]
  :tasks
- {test {:doc "Run all six suites (core + anthropic + openai + gemini + mcp + fusion) on
+ {test {:doc "Run all seven suites (core + anthropic + openai + gemini + mcp + fusion + typesafe) on
              Babashka — each in its own bb subprocess, since -main calls
              System/exit unconditionally and would otherwise kill the
              process before the next suite ran"
@@ -10,8 +10,9 @@
                     o (shell {:continue true} "bb" "test-openai")
                     g (shell {:continue true} "bb" "test-gemini")
                     m (shell {:continue true} "bb" "test-mcp")
-                    f (shell {:continue true} "bb" "test-fusion")]
-                (System/exit (if (every? zero? [(:exit c) (:exit a) (:exit o) (:exit g) (:exit m) (:exit f)]) 0 1)))}
+                    f (shell {:continue true} "bb" "test-fusion")
+                    t (shell {:continue true} "bb" "test-typesafe")]
+                (System/exit (if (every? zero? [(:exit c) (:exit a) (:exit o) (:exit g) (:exit m) (:exit f) (:exit t)]) 0 1)))}
   test-core      {:doc  "Run the core suite (http, sse, ...) on Babashka"
                   :task (exec 'tools.agents.core.test-runner/-main)}
   test-anthropic {:doc  "Run the anthropic suite on Babashka"
@@ -23,4 +24,6 @@
   test-mcp       {:doc  "Run the mcp suite on Babashka"
                   :task (exec 'tools.agents.mcp.test-runner/-main)}
   test-fusion    {:doc  "Run the fusion suite on Babashka"
-                  :task (exec 'tools.agents.fusion.test-runner/-main)}}}
+                  :task (exec 'tools.agents.fusion.test-runner/-main)}
+  test-typesafe  {:doc  "Run the typesafe suite on Babashka"
+                  :task (exec 'tools.agents.typesafe.test-runner/-main)}}}
