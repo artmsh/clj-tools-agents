@@ -88,7 +88,7 @@ shape.
 | ordered levels | `score` with `levels: [{label, description}]`, indexed from 0 | `score` with ordered `criteria` (1–10), level *i* the *i*-th entry |
 | answers | array, in question order | object keyed by name |
 | refusal | `{"type" "refusal" "name" ...}` answer for any question; others still answered | not documented |
-| `(answer r q)` | finds the map by `"name"` in the array; `q` may also be an **integer index** (for unnamed questions); a refusal is returned as data | map lookup by key |
+| `(answer r q)` | finds the map by `"name"` in the array; `q` may also be an **integer index** (for unnamed questions); a refusal is returned as data | map lookup by key; an integer or nil `q` returns nil |
 | `(choice r q)` | `choice` answers only; a string **or a boolean**, so `false` is an answer | `choice` answers only; a string |
 | `(probabilities r q)` | the wire array `[{value, probability[, label]}]` **normalized to a map** `value → p`: choice keys verbatim (strings or booleans), score keys the level index **as a string** (`"0"`, `"1"`, ...), TypeSafe's key shape; score `label`s are dropped from the map and stay on `(get (answer r q) "probabilities")`. nil for predicate and refusal | the wire map verbatim; nil for `noul` and `box` |
 | extra answer fields | `confidence` on choice and score; `score` the probability-weighted index | `score` on score answers |

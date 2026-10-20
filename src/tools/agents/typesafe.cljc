@@ -354,10 +354,13 @@
 (defn answer
   "The answer map for question `question` (string or keyword, matched by
    its JSON key) in a `decide` response, e.g. {\"type\" \"noul\" \"noul\"
-   0.93}; nil when absent."
+   0.93}; nil when absent, and for a `question` that is neither (answers
+   are keyed by name, so there is no positional lookup as in openai's)."
   [response question]
   (let [answers (when (map? response) (get response "answers"))
-        a       (when (map? answers) (get answers (json/json-key->str question)))]
+        k       (when (or (string? question) (keyword? question) (symbol? question))
+                  (json/json-key->str question))
+        a       (when (and k (map? answers)) (get answers k))]
     (when (map? a) a)))
 
 (defn choice
