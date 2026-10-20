@@ -230,7 +230,53 @@
     (is (some? e))
     (is (= :tools.agents.openai/api-connection-error (:type (ex-data e))))
     (is (nil? (:status (ex-data e))))
+    (is (not (contains? (ex-data e) :headers)) "no response, no headers")
+    (is (not (contains? (ex-data e) :request-id)))
     (is (= 0 (:retries-taken (ex-data e))))))
+
+(deftest non-2xx-keeps-response-headers-and-request-id
+  ;; A gateway that answers an error status and puts the useful part in a
+  ;; header (#54): the header must be reachable from the ex-data.
+  (let [{:keys [port stop!]} (start-server! 0 "/v1/chat/completions"
+                                (fn [_] {:status  400
+                                         :headers {"X-Request-ID"        "req_abc"
+                                                   "x-switchyard-log-id" "row-7"}
+                                         :body    "{\"error\":{\"message\":\"captured\"}}"}))]
+    (try
+      (let [client (oai/client {:api-key "k" :base-url (base-url port) :max-retries 0})
+            data   (ex-data (try (oai/chat-completions-create client {"model" "m" "messages" []})
+                                 nil (catch Exception e e)))]
+        (is (= :tools.agents.openai/bad-request-error (:type data)))
+        (is (= "row-7" (get-in data [:headers "x-switchyard-log-id"])))
+        (is (= "req_abc" (get-in data [:headers "x-request-id"])) "names lower-cased on both runtimes")
+        (is (= "req_abc" (:request-id data))))
+      (finally (stop!)))))
+
+(deftest non-2xx-without-x-request-id-has-headers-but-no-request-id
+  (let [{:keys [port stop!]} (start-server! 0 "/v1/files"
+                                (fn [_] {:status 404 :body "{\"error\":{\"message\":\"no such file\"}}"}))]
+    (try
+      (let [client (oai/client {:api-key "k" :base-url (base-url port) :max-retries 0})
+            data   (ex-data (try (oai/request! client "files-content" {:method :get :path "/files/nope" :as :bytes})
+                                 nil (catch Exception e e)))]
+        (is (= 404 (:status data)))
+        (is (map? (:headers data)))
+        (is (not (contains? data :request-id))))
+      (finally (stop!)))))
+
+(deftest final-429-keeps-the-last-responses-retry-after
+  (let [hits (atom 0)
+        {:keys [port stop!]} (start-server! 0 "/v1/responses"
+                                (fn [_] {:status  429
+                                         :headers {"retry-after-ms" "1" "x-request-id" (str "req_" (swap! hits inc))}
+                                         :body    "{\"error\":{\"message\":\"slow down\"}}"}))]
+    (try
+      (let [client (oai/client {:api-key "k" :base-url (base-url port) :max-retries 1})
+            data   (ex-data (try (oai/responses-create client {"model" "m"}) nil (catch Exception e e)))]
+        (is (= 1 (:retries-taken data)))
+        (is (= "1" (get-in data [:headers "retry-after-ms"])))
+        (is (= "req_2" (:request-id data)) "the final attempt's response, not the first"))
+      (finally (stop!)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Retry loop (openai-python's _base_client policy) against the mock server.

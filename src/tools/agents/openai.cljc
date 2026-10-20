@@ -523,6 +523,23 @@
                  (when (string? msg) msg))))))
        (catch Exception _ nil)))))
 
+(defn status-error
+  "The typed ex-info for a non-2xx `response` ({:status :headers :body},
+   :body a String): message `<label>: HTTP <status> <detail>`, ex-data
+   {:type (status->type status) :status :body :headers}, plus :request-id
+   when the response carries `x-request-id` (openai-python's
+   `APIStatusError.request_id`), plus `extra`. :headers is the response's
+   map as returned, lower-cased by tools.agents.http/request!. Public (not
+   ^:private) so tools.agents.openai.agents' stream opener throws the same
+   shape as `request!`."
+  [codec label {:keys [status headers body]} extra]
+  (let [msg    (extract-error-message codec body)
+        detail (cond msg msg (seq body) body :else nil)
+        rid    (header-value headers "x-request-id")]
+    (ex-info (str label ": HTTP " status (when detail (str " " detail)))
+             (cond-> (merge {:type (status->type status) :status status :body body :headers headers} extra)
+               rid (assoc :request-id rid)))))
+
 ;; ---------------------------------------------------------------------------
 ;; Request plumbing
 ;; ---------------------------------------------------------------------------
@@ -692,7 +709,8 @@
 
    Throws ex-info:
      - non-2xx (not retryable, or budget spent): {:type (status->type status)
-       :status :body <String> :retries-taken}
+       :status :body <String> :headers <the response's> :retries-taken}, plus
+       :request-id from `x-request-id` when present (`status-error`)
      - no response after the budget: :tools.agents.openai/api-connection-error
      - malformed 2xx JSON: :tools.agents.openai/json-parse-error, not retried
        (the SDK decodes after its retry loop)
@@ -755,12 +773,8 @@
                                     (let [{:keys [status] resp-body :body} response]
                                       (if (and status (>= status 200) (< status 300))
                                         (if (= as :stream) response (decode-success codec as resp-body))
-                                        (let [body-s  (body->string resp-body)
-                                              err-msg (extract-error-message codec body-s)
-                                              detail  (cond err-msg err-msg (seq body-s) body-s :else nil)]
-                                          (throw (ex-info (str label ": HTTP " status (when detail (str " " detail)))
-                                                          {:type (status->type status) :status status :body body-s
-                                                           :retries-taken retries-taken})))))))})))))
+                                        (throw (status-error codec label (assoc response :body (body->string resp-body))
+                                                             {:retries-taken retries-taken}))))))})))))
 
 (defn post-json!
   "POST a JSON request map to path and decode the JSON response: a thin
@@ -786,7 +800,8 @@
    Throws ex-info on any failure, message prefixed
    \"tools.agents.openai/responses-create: \", ex-data
    {:type <keyword — see docs/openai.md 'Error hierarchy'> :status
-   <http-status-or-nil> :body <raw-response-body-or-nil>}."
+   <http-status-or-nil> :body <raw-response-body-or-nil>}; a non-2xx adds
+   :headers, :retries-taken and, when sent, :request-id."
   [client request]
   (post-json! client "responses-create" "/responses" request))
 
@@ -862,10 +877,7 @@
                       :body   (-> (or request {}) (dissoc :stream) (assoc "stream" true))}
       :send!         (fn [req] (request! client fn-name req))
       ;; request! already throws the typed error for a final non-2xx.
-      :on-error      (fn [{:keys [status body]}]
-                       (let [msg (extract-error-message codec body)]
-                         (throw (ex-info (str label ": HTTP " status (when (or msg (seq body)) (str " " (or msg body))))
-                                         {:type (status->type status) :status status :body body}))))
+      :on-error      (fn [resp] (throw (status-error codec label resp nil)))
       :on-read-error (fn [e]
                        (ex-info (str label ": connection failed mid-stream: " e)
                                 {:type :tools.agents.openai/api-connection-error :status nil :body nil}

@@ -632,10 +632,7 @@
       :send!         (fn [r] (oai/request! client label r))
       ;; request! already throws a typed error for a final non-2xx; this is
       ;; the same typing in case a response ever reaches open-event-stream.
-      :on-error      (fn [{:keys [status body]}]
-                       (let [msg (oai/extract-error-message codec body)]
-                         (throw (ex-info (str label ": HTTP " status (when (or msg (seq body)) (str " " (or msg body))))
-                                         {:type (oai/status->type status) :status status :body body}))))
+      :on-error      (fn [resp] (throw (oai/status-error codec label resp nil)))
       :on-read-error (fn [e]
                        (ex-info (str label ": stream read failed: " e)
                                 {:type :tools.agents.openai/api-connection-error :status nil :body nil}

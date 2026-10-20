@@ -531,8 +531,8 @@ sessions/items need GET and session deletion needs DELETE; it uses one
 process-wide `HttpClient`, so a process using both namespaces still opens
 one connection pool. Query strings are built by
 `tools.agents.http/encode-params` (nil values are dropped; nested maps and
-vectors use bracket syntax). `endpoint-url`, `status->type` and `extract-error-message`
-are likewise called directly rather than duplicated — those four are public
+vectors use bracket syntax). `endpoint-url`, `status->type`, `extract-error-message`
+and `status-error` are likewise called directly rather than duplicated — those are public
 (not `^:private`) in `tools.agents.openai` specifically so this namespace
 never carries a second, driftable copy of any of them.
 

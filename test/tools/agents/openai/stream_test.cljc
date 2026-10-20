@@ -186,11 +186,14 @@
   (let [hits (atom 0)]
     (with-server r-route
       (fn [_] (swap! hits inc)
-        {:status 400 :body "{\"error\":{\"message\":\"bad model\",\"type\":\"invalid_request_error\"}}"})
+        {:status 400 :headers {"x-request-id" "req_s1" "X-Gateway-Id" "g1"}
+         :body "{\"error\":{\"message\":\"bad model\",\"type\":\"invalid_request_error\"}}"})
       (fn [client]
         (let [e (thrown #(oai/responses-stream client {"model" "nope"}))]
           (is (= :tools.agents.openai/bad-request-error (:type (ex-data e))))
           (is (= 400 (:status (ex-data e))))
+          (is (= "g1" (get-in (ex-data e) [:headers "x-gateway-id"])) "lower-cased response headers")
+          (is (= "req_s1" (:request-id (ex-data e))))
           (is (str/includes? (:body (ex-data e)) "bad model"))
           (is (= 0 (:retries-taken (ex-data e))))
           (is (str/starts-with? (ex-message e) "tools.agents.openai/responses-stream: HTTP 400 bad model"))

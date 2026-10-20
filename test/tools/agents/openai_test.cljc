@@ -736,10 +736,12 @@
           (is (= "https://fake.example/v1/chat/completions" (:url (first @calls)))))))))
 
 (deftest injected-http-stream-error-status-is-typed
-  (let [{:keys [http]} (recording-http (fn [_] {:status 400 :headers {}
+  (let [{:keys [http]} (recording-http (fn [_] {:status 400 :headers {"X-Request-Id" "req_1"}
                                                 :body (input-stream "{\"error\":{\"message\":\"bad\"}}")}))
         e (try (oai/responses-stream (fake-client http) {"model" "m"}) nil (catch Exception e e))]
-    (is (= :tools.agents.openai/bad-request-error (:type (ex-data e))))))
+    (is (= :tools.agents.openai/bad-request-error (:type (ex-data e))))
+    (is (= {"X-Request-Id" "req_1"} (:headers (ex-data e))) "an injected :http fn's headers, as returned")
+    (is (= "req_1" (:request-id (ex-data e))) "x-request-id looked up case-insensitively")))
 
 (deftest injected-http-transport-failure-is-retried-then-typed
   (let [{:keys [http calls]} (recording-http (fn [_] (throw (java.io.IOException. "reset"))))
