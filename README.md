@@ -17,7 +17,7 @@ one `tools.agents.*` namespace root instead of two `corevector.*` ones.
 | Library | Namespace | Docs |
 |---|---|---|
 | Anthropic Messages API | `tools.agents.anthropic` (+ `.batches`, `.visualize`, `.spec`) | [docs/anthropic.md](docs/anthropic.md) |
-| OpenAI Responses & Chat Completions APIs | `tools.agents.openai` | [docs/openai.md](docs/openai.md) |
+| OpenAI Responses, Chat Completions & Decisions APIs | `tools.agents.openai` | [docs/openai.md](docs/openai.md) |
 | OpenAI Agents API (beta) — managed sessions, turns, subagents, OpenAI-hosted & self-hosted sandboxes, environment templates, vaults & credentials | `tools.agents.openai.agents` | [docs/openai-agents.md](docs/openai-agents.md) |
 | Gemini Developer API | `tools.agents.gemini` | [docs/gemini.md](docs/gemini.md) |
 | TypeSafe System One — typed questions answered with probabilities (also Experiential Labs' `jev-latest`) | `tools.agents.typesafe` | [docs/typesafe.md](docs/typesafe.md) |

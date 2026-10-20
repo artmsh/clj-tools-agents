@@ -1,6 +1,6 @@
 (ns tools.agents.openai
-  "A pure-Clojure client for OpenAI's Responses and Chat Completions APIs,
-   ergonomically modeled on the official openai-python client (OpenAI(...)
+  "A pure-Clojure client for OpenAI's Responses, Chat Completions and
+   Decisions APIs, ergonomically modeled on the official openai-python client (OpenAI(...)
    constructor, client.responses.create(**params) /
    client.chat.completions.create(**params) resource methods, typed error
    hierarchy).
@@ -817,6 +817,19 @@
   [client request]
   (post-json! client "chat-completions-create" "/chat/completions" request))
 
+(defn decisions-create
+  "POST request to {base-url}/decisions — the analogue of
+   client.decisions.create(**params) (Decisions API, model gpt-6-luna).
+   request passes through verbatim: \"model\", \"input\" (a string or
+   messages with input_text / input_image parts; image_url a data URL or an
+   http(s) URL) and \"questions\" (a vector of {\"type\" \"name\"
+   \"instructions\" ...}, types predicate, choice, score). Returns the
+   decoded {\"model\" \"answers\" [...] \"usage\" {...}}; read it with
+   `answer`, `choice`, `probabilities`. Same error contract as
+   `responses-create`, prefix \"tools.agents.openai/decisions-create: \"."
+  [client request]
+  (post-json! client "decisions-create" "/decisions" request))
+
 ;; ---------------------------------------------------------------------------
 ;; Public API — Models (client.models.*, resources/models.py)
 ;; ---------------------------------------------------------------------------
@@ -1480,6 +1493,65 @@
                                         (get item "name") (get item "arguments")))))
              output)
        []))))
+
+;; ---------------------------------------------------------------------------
+;; Public API — Decisions API answer accessors
+;; ---------------------------------------------------------------------------
+;; Same names and contract as tools.agents.typesafe's (answer r q),
+;; (choice r q), (probabilities r q), so swapping providers is a change of ns
+;; alias. Each returns nil, never throws, on a missing question or a value of
+;; the wrong shape. Unrelated to Chat Completions "choices".
+
+(defn answer
+  "Decisions API: the answer map for `question` in a `decisions-create`
+   response, e.g. {\"type\" \"predicate\" \"name\" \"damaged\" \"probability\"
+   0.95}. question is the question's \"name\" (string or keyword), or an
+   integer index into \"answers\" (answers come back in question order, and
+   \"name\" is optional on the wire). A refusal comes back as data,
+   {\"type\" \"refusal\" \"name\" ...}. nil when absent."
+  [response question]
+  (let [answers (when (map? response) (get response "answers"))]
+    (when (sequential? answers)
+      (cond
+        (integer? question)
+        (let [a (when (< -1 question (count answers)) (nth answers question))]
+          (when (map? a) a))
+
+        (or (string? question) (keyword? question))
+        (let [n (json/json-key->str question)]
+          (some (fn [a] (when (and (map? a) (= n (get a "name"))) a)) answers))))))
+
+(defn choice
+  "Decisions API: the selected value of a `choice` answer: a string, or a
+   boolean when the question's choices are booleans (so `false` is an
+   answer, not absence). nil for any other type, refusals included, or when
+   absent."
+  [response question]
+  (let [a (answer response question)
+        c (get a "choice")]
+    (when (and (= "choice" (get a "type")) (or (string? c) (boolean? c))) c)))
+
+(defn probabilities
+  "Decisions API: a `choice` or `score` answer's probabilities as a map
+   value -> p, the shape tools.agents.typesafe/probabilities returns. Choice
+   keys are the wire values verbatim (strings, or booleans: \"true\" and true
+   are distinct). Score keys are the level indices as strings \"0\", \"1\",
+   ..., as TypeSafe keys them. The wire array (with score `label`s) stays
+   available as (get (answer r q) \"probabilities\"). nil for predicate
+   answers (their \"probability\" already is p(true)), refusals, and when
+   absent."
+  [response question]
+  (let [a (answer response question)
+        t (get a "type")
+        p (get a "probabilities")]
+    (when (and (contains? #{"choice" "score"} t) (sequential? p))
+      (into {}
+            (keep (fn [e]
+                    (when (map? e)
+                      (let [v (get e "value")]
+                        (when (some? v)
+                          [(if (= "score" t) (str v) v) (get e "probability")])))))
+            p))))
 
 ;; ---------------------------------------------------------------------------
 ;; Message-list helpers
