@@ -210,11 +210,16 @@
 
 (defn- error-detail
   "FastAPI's `detail`: a [{loc msg type}] vector on a 422, usually a string
-   otherwise. Returns [message detail-vector-or-nil]."
+   otherwise. A gateway in front of the API (Vercel AI Gateway's /typesafe
+   route) answers with an OpenAI-style {\"error\" {\"message\" ...}} instead,
+   read as the message. Returns [message detail-vector-or-nil]."
   [parsed]
-  (let [d (when (map? parsed) (get parsed "detail"))]
+  (let [d (when (map? parsed) (get parsed "detail"))
+        e (when (map? parsed) (get parsed "error"))]
     (cond
       (string? d)     [d nil]
+      (and (map? e) (string? (get e "message")))
+                      [(get e "message") nil]
       (sequential? d) [(str/join "; " (keep (fn [e]
                                               (when (map? e)
                                                 (let [loc (get e "loc") msg (get e "msg")]

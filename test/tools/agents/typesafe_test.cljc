@@ -190,6 +190,20 @@
         (is (str/starts-with? (ex-message e) "tools.agents.typesafe/decide: HTTP 422 body.questions.tone.criteria: Field required"))
         (is (= 1 (count @calls)) "422 is not retried")))))
 
+(deftest gateway-error-envelope-gives-the-message
+  ;; Vercel AI Gateway's /typesafe route, a free-tier key on a gated model
+  (let [body "{\"error\":{\"message\":\"Free tier users do not have access to this model.\",\"type\":\"no_providers_available\"}}"]
+    (with-server
+      (fn [_ _] {:status 403 :body body})
+      (fn [port _]
+        (let [c (ts/client {:api-key "k" :base-url (base-url port)})
+              e (try (ts/decide c decide-request) nil (catch Exception e e))]
+          (is (= :tools.agents.typesafe/permission-denied-error (:type (ex-data e))))
+          (is (= body (:body (ex-data e))))
+          (is (nil? (:detail (ex-data e))))
+          (is (= "tools.agents.typesafe/decide: HTTP 403 Free tier users do not have access to this model."
+                 (ex-message e))))))))
+
 (deftest status-types
   (doseq [[status body t] [[401 "{\"detail\":\"Not authenticated\"}" :tools.agents.typesafe/authentication-error]
                            [404 "" :tools.agents.typesafe/not-found-error]
