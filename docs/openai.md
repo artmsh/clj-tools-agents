@@ -45,6 +45,40 @@ built here as-is.
     (oai/completion-text))
 ```
 
+Decisions API (`POST /decisions`, `gpt-6-luna`): typed answers instead of
+text. The accessors share their names and contract with
+`tools.agents.typesafe` (see [divergences.md](divergences.md#openai-decisions-vs-typesafe)):
+
+```clojure
+(def r (oai/decisions-create client
+         {"model" "gpt-6-luna"
+          "input" "I was charged twice for my order."   ;; or user messages with input_text / input_image parts
+          "questions" [{"type" "predicate" "name" "damaged" "instructions" "Does the customer report damage?"}
+                       {"type" "choice" "name" "department" "instructions" "Which department?"
+                        "choices" [{"value" "billing"} {"value" "shipping"} {"value" "other"}]}
+                       {"type" "score" "name" "severity" "instructions" "How severe?"
+                        "levels" [{"label" "Cosmetic"} {"label" "Workaround"} {"label" "Blocked"}]}]}))
+
+(get (oai/answer r "damaged") "probability") ;; => 0.03
+(oai/choice r :department)                   ;; => "billing"
+(oai/probabilities r "department")           ;; => {"billing" 0.95 "shipping" 0.02 "other" 0.03}
+(oai/probabilities r "severity")             ;; => {"0" 0.1 "1" 0.7 "2" 0.2}   level indices as strings
+(oai/answer r "department")                  ;; a refusal is data: {"type" "refusal" "name" "department"}
+```
+
+`question` is the question's `name` (string or keyword) or an integer index
+into `answers` (answers come back in question order; `name` is optional on
+the wire). Every accessor returns nil, never throws, on a missing question
+or a wrong shape. `choice` returns the wire value, a string or a boolean
+(`false` is an answer); it and `probabilities` return nil for predicate and
+refusal answers. The wire's `probabilities` array, score `label`s included,
+stays on `(get (answer r q) "probabilities")`. The names are unrelated to
+Chat Completions `choices`.
+
+Live status: llm-gateway.example (`https://llm-gateway.example/v1`, `x-switchyard-provider:
+openai`) answered `POST /v1/decisions` with `404 not found` on 2026-10-20,
+so no live call has succeeded yet; the suite runs against the mock server.
+
 Files (`tools.agents.openai.files`, openai-python's `client.files.*`):
 
 ```clojure
@@ -257,6 +291,8 @@ header, no query string) plus Microsoft's documentation.
 | `OpenAI(api_key=..., organization=..., project=..., base_url=...)` | `(client {:api-key ... :organization ... :project ... :base-url ...})` | Returns an `OpenAIClient` record with map-style keyword access. |
 | `client.responses.create(**params)` | `(responses-create client params)` | `params` is a plain map passed through to JSON almost verbatim. |
 | `client.chat.completions.create(**params)` | `(chat-completions-create client params)` | Same contract, `/chat/completions` path. |
+| `client.decisions.create(**params)` | `(decisions-create client params)` | Same contract, `/decisions` path (openai-python 3.26.0). `model` `gpt-6-luna`; `input` a string or messages (`input_image` `image_url` a data URL or http(s) URL, no `file_id`); `questions` a vector of `predicate` / `choice` / `score`. |
+| `decision.answers` matched by `name` | `(answer r q)` / `(choice r q)` / `(probabilities r q)` | Not SDK methods. Same names and contract as `tools.agents.typesafe`; `probabilities` folds the wire array into a `value → p` map (score levels keyed `"0"`, `"1"`, ...). A `refusal` answer is data. Never throw. See Usage. |
 | `response.output_text` | `(output-text response)` | Direct port of the SDK property, **including its empty-string-when-absent contract** — see below. |
 | `completion.choices[0].message.content` | `(completion-text completion)` | Not an SDK method (Python spells it as attribute access) — just the shortest portable spelling of the same traversal. Returns `nil` when `content` is JSON `null` (tool-call / refusal responses), matching `.content` being `None` there. |
 | `completion.choices[0].message.tool_calls` + `json.loads(tc.function.arguments)` / `response.output` items of type `function_call` | `(tool-calls completion)` / `(response-tool-calls response)`, optional leading `codec` arg (`(client-codec client)`) | Not SDK methods. A vector of `{:id :name :arguments :input}`: `:arguments` the raw string, `:input` it parsed (string-keyed); Responses' `:id` is `call_id`. Unparseable `arguments` never throws: `:error` (the codec's message) replaces `:input`. `[]` when there are no function calls (custom-tool calls are skipped); never throws. Both work on accumulated streams. |

@@ -95,8 +95,10 @@ never throw, when the question is missing or the value has the wrong shape.
 | `(probabilities response question)` | the `probabilities` map of a `choice` (option to p) or `score` (level to p) answer, with keys as the wire sends them (score levels are the strings `"0"`, `"1"`, ...). nil for `noul`, whose own value already is p(true), and for `box` |
 
 TypeSafe returns `answers` as an object keyed by question name. OpenAI
-Decisions returns an array of `{type, name, ...}`. A Decisions client can
-offer the same three names over its own shape.
+Decisions returns an array of `{type, name, ...}`. `tools.agents.openai`
+offers `answer`, `choice` and `probabilities` with the same contract over
+that shape, so swapping providers is a change of ns alias for the reading
+side; see [divergences.md](divergences.md#openai-decisions-vs-typesafe).
 
 ## Errors and retries
 

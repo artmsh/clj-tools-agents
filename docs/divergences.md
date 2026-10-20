@@ -69,6 +69,38 @@ departs from them:
 | server retry headers | none honored (none documented) |
 | streaming | none |
 
+### OpenAI Decisions vs TypeSafe
+
+`tools.agents.openai/decisions-create` (`POST /v1/decisions`,
+`gpt-6-luna`) is the OpenAI counterpart of `typesafe/decide`. Requests
+differ and are passed through verbatim, so building one is per provider.
+Reading one is not: both namespaces export `answer`, `choice` and
+`probabilities` with the same `(response question)` signature, question as
+string or keyword, nil and never a throw on a missing question or a bad
+shape.
+
+| | openai `decisions-create` | typesafe `decide` |
+|---|---|---|
+| content field | `input`: a string, or messages (`input_text` / `input_image` parts; tool calls and outputs also accepted); images as a data URL or an http(s) URL, at most 128 | `state`: string, object or array; images in `assets` as `data_base64`, behind `TypeSafe-Danger-Zone-Images` |
+| questions | array of `{type, name, instructions, ...}`, 1–400; `name` optional | object keyed by name |
+| yes/no type | `predicate` → `probability` | `noul` → `noul` |
+| options | `choices: [{value, description}]`, 2–255; `value` a string **or a boolean** (`"true"` ≠ `true`) | `criteria: {name: description}` |
+| ordered levels | `score` with `levels: [{label, description}]`, indexed from 0 | `score` with ordered `criteria` (1–10), level *i* the *i*-th entry |
+| answers | array, in question order | object keyed by name |
+| refusal | `{"type" "refusal" "name" ...}` answer for any question; others still answered | not documented |
+| `(answer r q)` | finds the map by `"name"` in the array; `q` may also be an **integer index** (for unnamed questions); a refusal is returned as data | map lookup by key |
+| `(choice r q)` | `choice` answers only; a string **or a boolean**, so `false` is an answer | `choice` answers only; a string |
+| `(probabilities r q)` | the wire array `[{value, probability[, label]}]` **normalized to a map** `value → p`: choice keys verbatim (strings or booleans), score keys the level index **as a string** (`"0"`, `"1"`, ...), TypeSafe's key shape; score `label`s are dropped from the map and stay on `(get (answer r q) "probabilities")`. nil for predicate and refusal | the wire map verbatim; nil for `noul` and `box` |
+| extra answer fields | `confidence` on choice and score; `score` the probability-weighted index | `score` on score answers |
+| errors | openai's: `:tools.agents.openai/<name>-error`, a non-2xx carries `:headers` and `:request-id`; retries as openai | typesafe's, see above |
+
+`probabilities` returns a map rather than OpenAI's array so that code
+reading `(get (p/probabilities r "tone") "angry")` or
+`(get (p/probabilities r "urgency") "2")` runs unchanged against either
+alias. The names stay unprefixed (`answer`, not `decision-answer`) for the
+same reason; in `tools.agents.openai` they are unrelated to Chat
+Completions `choices`.
+
 ## In-stream error events
 
 One rule covers every `*-stream` function (`anthropic/messages-stream`,
