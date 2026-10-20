@@ -1,0 +1,273 @@
+(ns tools.agents.anthropic.agents-test
+  "tools.agents.anthropic.agents against the shared mock server: method,
+   path, query, body and beta header of every resource function, paging,
+   the event-send helpers and error typing. Identical assertions on both
+   runtimes; no live calls (no Managed Agents access exists yet)."
+  (:require [clojure.test :refer [deftest is testing]]
+            [clojure.string :as str]
+            [tools.agents.anthropic :as a]
+            [tools.agents.anthropic.agents :as ma]
+            [tools.agents.test-support :refer [closed-port start-server!]]))
+
+(defn- with-mock
+  "Start the mock (route \"/v1\": the JDK server prefix-matches) with
+   handler, call (f client captured), stop. captured holds every request."
+  ([handler f] (with-mock {} handler f))
+  ([client-opts handler f]
+   (let [captured (atom [])
+         {:keys [port stop!]} (start-server! 0 "/v1" (fn [req] (swap! captured conj req) (handler req)))]
+     (try
+       (f (a/client (merge {:api-key "test-key" :base-url (str "http://127.0.0.1:" port) :max-retries 0}
+                           client-opts))
+          captured)
+       (finally (stop!))))))
+
+(defn- ok [body] (fn [_] {:status 200 :body body}))
+
+(defn- query-pairs
+  "Raw query string -> vector of decoded [k v] pairs, in wire order."
+  [q]
+  (vec (for [kv (when (seq q) (str/split q #"&"))]
+         (mapv #(java.net.URLDecoder/decode ^String % "UTF-8") (str/split kv #"=" 2)))))
+
+(defn- query-map [q] (into {} (query-pairs q)))
+
+(defn- ex-of [thunk] (try (thunk) nil (catch Exception e e)))
+
+(defn- body-of [req] (when (seq (:body req)) (a/read-json (:body req))))
+
+;; ---------------------------------------------------------------------------
+;; Headers: the beta flag joins the client's own flags
+;; ---------------------------------------------------------------------------
+
+(deftest every-request-carries-the-managed-agents-beta-and-version
+  (with-mock (ok "{\"id\":\"agent_1\",\"type\":\"agent\",\"version\":1}")
+    (fn [client captured]
+      (is (= "agent_1" (get (ma/agents-create client {"name" "n" "model" "claude-opus-5-5"}) "id")))
+      (let [h (:headers (first @captured))]
+        (is (= "managed-agents-2026-04-01" (get h "anthropic-beta")))
+        (is (= "2023-06-01" (get h "anthropic-version")))
+        (is (= "test-key" (get h "x-api-key")))))))
+
+(deftest beta-is-comma-joined-with-client-betas-and-the-oauth-flag
+  (testing "api key client with its own :betas"
+    (with-mock {:betas ["files-api-2025-04-14"]} (ok "{}")
+      (fn [client captured]
+        (ma/sessions-retrieve client "sesn_1")
+        (is (= "files-api-2025-04-14,managed-agents-2026-04-01"
+               (get-in (first @captured) [:headers "anthropic-beta"]))))))
+  (testing "bearer client keeps oauth-2025-04-20"
+    (with-mock {:api-key nil :auth-token "tok"} (ok "{}")
+      (fn [client captured]
+        (ma/sessions-retrieve client "sesn_1")
+        (let [h (:headers (first @captured))]
+          (is (= "Bearer tok" (get h "authorization")))
+          (is (= "oauth-2025-04-20,managed-agents-2026-04-01" (get h "anthropic-beta")))))))
+  (testing "a client that already lists the flag sends it once"
+    (with-mock {:betas ["managed-agents-2026-04-01"]} (ok "{}")
+      (fn [client captured]
+        (ma/agents-list client)
+        (is (= "managed-agents-2026-04-01" (get-in (first @captured) [:headers "anthropic-beta"])))))))
+
+;; ---------------------------------------------------------------------------
+;; Resources: method, path, query, body
+;; ---------------------------------------------------------------------------
+
+(deftest resource-functions-hit-the-documented-endpoints
+  (let [cases
+        [["agents-create"        #(ma/agents-create % {"name" "n" "model" "claude-opus-5-5"})
+          "POST" "/v1/agents" nil {"name" "n" "model" "claude-opus-5-5"}]
+         ["agents-retrieve"      #(ma/agents-retrieve % "agent_1")
+          "GET" "/v1/agents/agent_1" nil nil]
+         ["agents-retrieve v"    #(ma/agents-retrieve % "agent_1" {"version" 2})
+          "GET" "/v1/agents/agent_1" {"version" "2"} nil]
+         ["agents-update"        #(ma/agents-update % "agent_1" {"version" 1 "system" "s"})
+          "POST" "/v1/agents/agent_1" nil {"version" 1 "system" "s"}]
+         ["agents-list"          #(ma/agents-list % {"limit" 5 "include_archived" true})
+          "GET" "/v1/agents" {"limit" "5" "include_archived" "true"} nil]
+         ["agents-versions-list" #(ma/agents-versions-list % "agent_1")
+          "GET" "/v1/agents/agent_1/versions" nil nil]
+         ["agents-archive"       #(ma/agents-archive % "agent_1")
+          "POST" "/v1/agents/agent_1/archive" nil nil]
+         ["environments-create"  #(ma/environments-create % {"name" "e" "config" {"type" "cloud"}})
+          "POST" "/v1/environments" nil {"name" "e" "config" {"type" "cloud"}}]
+         ["environments-retrieve" #(ma/environments-retrieve % "env_1")
+          "GET" "/v1/environments/env_1" nil nil]
+         ["environments-update"  #(ma/environments-update % "env_1" {"name" "e2"})
+          "POST" "/v1/environments/env_1" nil {"name" "e2"}]
+         ["environments-list"    #(ma/environments-list % {"limit" 1})
+          "GET" "/v1/environments" {"limit" "1"} nil]
+         ["environments-delete"  #(ma/environments-delete % "env_1")
+          "DELETE" "/v1/environments/env_1" nil nil]
+         ["environments-archive" #(ma/environments-archive % "env_1")
+          "POST" "/v1/environments/env_1/archive" nil nil]
+         ["sessions-create"      #(ma/sessions-create % {"agent" "agent_1" "environment_id" "env_1"})
+          "POST" "/v1/sessions" nil {"agent" "agent_1" "environment_id" "env_1"}]
+         ["sessions-retrieve"    #(ma/sessions-retrieve % "sesn_1")
+          "GET" "/v1/sessions/sesn_1" nil nil]
+         ["sessions-update"      #(ma/sessions-update % "sesn_1" {"budget" nil})
+          "POST" "/v1/sessions/sesn_1" nil {"budget" nil}]
+         ["sessions-list"        #(ma/sessions-list % {"agent_id" "agent_1" "limit" 1})
+          "GET" "/v1/sessions" {"agent_id" "agent_1" "limit" "1"} nil]
+         ["sessions-archive"     #(ma/sessions-archive % "sesn_1")
+          "POST" "/v1/sessions/sesn_1/archive" nil nil]
+         ["sessions-delete"      #(ma/sessions-delete % "sesn_1")
+          "DELETE" "/v1/sessions/sesn_1" nil nil]
+         ["sessions-events-list" #(ma/sessions-events-list % "sesn_1")
+          "GET" "/v1/sessions/sesn_1/events" {"beta" "true"} nil]
+         ["sessions-events-send" #(ma/sessions-events-send % "sesn_1" {"events" [{"type" "user.interrupt"}]})
+          "POST" "/v1/sessions/sesn_1/events" {"beta" "true"} {"events" [{"type" "user.interrupt"}]}]]]
+    (doseq [[label f method path query body] cases]
+      (testing label
+        (with-mock (ok "{\"id\":\"x\"}")
+          (fn [client captured]
+            (is (= {"id" "x"} (f client)))
+            (let [req (first @captured)]
+              (is (= 1 (count @captured)))
+              (is (= method (:method req)))
+              (is (= path (:path req)))
+              (is (= query (when (:query req) (query-map (:query req)))))
+              (is (= body (body-of req)))
+              (is (= "managed-agents-2026-04-01" (get-in req [:headers "anthropic-beta"]))))))))))
+
+(deftest events-list-sends-types-as-bracket-array
+  (with-mock (ok "{\"data\":[],\"next_page\":null}")
+    (fn [client captured]
+      (ma/sessions-events-list client "sesn_1" {"types" ["agent.tool_use" "agent.tool_result"] "order" "desc"})
+      (let [pairs (query-pairs (:query (first @captured)))]
+        (is (= [["types[]" "agent.tool_use"] ["types[]" "agent.tool_result"]]
+               (filterv #(= "types[]" (first %)) pairs)))
+        (is (= {"order" "desc" "beta" "true"} (dissoc (into {} pairs) "types[]")))))))
+
+(deftest sessions-list-sends-statuses-as-bracket-array
+  (with-mock (ok "{\"data\":[],\"next_page\":null}")
+    (fn [client captured]
+      (ma/sessions-list client {"statuses" ["idle" "running"]})
+      (is (= [["statuses[]" "idle"] ["statuses[]" "running"]] (query-pairs (:query (first @captured))))))))
+
+(deftest ids-are-url-encoded-into-one-path-segment
+  (with-mock (ok "{}")
+    (fn [client captured]
+      (ma/sessions-retrieve client "a/b?c d")
+      (let [req (first @captured)]
+        ;; httpkit reports the raw path, the JDK server the decoded one
+        (is (contains? #{"/v1/sessions/a%2Fb%3Fc%20d" "/v1/sessions/a/b?c d"} (:path req)))
+        (is (nil? (:query req)) "a ? in the id never starts a query string")))))
+
+(deftest empty-or-non-string-id-throws-before-any-request
+  (let [client (a/client {:api-key "k" :base-url (str "http://127.0.0.1:" (closed-port))})]
+    (doseq [[label thunk] [["agents-retrieve ''"     #(ma/agents-retrieve client "")]
+                           ["environments-delete nil" #(ma/environments-delete client nil)]
+                           ["sessions-delete 42"     #(ma/sessions-delete client 42)]
+                           ["send-message ''"        #(ma/send-message client "" "hi")]]]
+      (testing label
+        (let [e (ex-of thunk)]
+          (is (= :tools.agents.anthropic.error/invalid-argument (:type (ex-data e))))
+          (is (str/starts-with? (ex-message e) "tools.agents.anthropic.agents/")))))))
+
+(deftest http-errors-are-typed-by-the-anthropic-transport
+  (with-mock (fn [_] {:status 404 :body "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"no such session\"}}"})
+    (fn [client _]
+      (let [e (ex-of #(ma/sessions-retrieve client "sesn_x"))]
+        (is (= :tools.agents.anthropic.error/not-found (:type (ex-data e))))
+        (is (= 404 (:status (ex-data e))))
+        (is (str/starts-with? (ex-message e) "tools.agents.anthropic.agents/sessions-retrieve: HTTP 404"))
+        (is (str/includes? (ex-message e) "no such session"))))))
+
+;; ---------------------------------------------------------------------------
+;; Paging: next_page -> page
+;; ---------------------------------------------------------------------------
+
+(deftest list-all-follows-next-page-lazily
+  (with-mock
+    (fn [req]
+      (case (get (query-map (:query req)) "page")
+        nil      {:status 200 :body "{\"data\":[{\"id\":\"s1\"},{\"id\":\"s2\"}],\"next_page\":\"p2\"}"}
+        "p2"     {:status 200 :body "{\"data\":[{\"id\":\"s3\"}],\"next_page\":null}"}))
+    (fn [client captured]
+      (let [s (ma/sessions-list-all client {"limit" 2})]
+        (is (empty? @captured) "nothing is fetched until realized")
+        (is (= ["s1"] (map #(get % "id") (take 1 s))))
+        (is (= 1 (count @captured)))
+        (is (= ["s1" "s2" "s3"] (map #(get % "id") s)))
+        (is (= 2 (count @captured)))
+        (is (= {"limit" "2" "page" "p2"} (query-map (:query (second @captured)))))))))
+
+(deftest events-list-all-keeps-beta-and-filters-on-every-page
+  (with-mock
+    (fn [req]
+      (if (= "c1" (get (query-map (:query req)) "page"))
+        {:status 200 :body "{\"data\":[{\"id\":\"e2\"}]}"}
+        {:status 200 :body "{\"data\":[{\"id\":\"e1\"}],\"next_page\":\"c1\"}"}))
+    (fn [client captured]
+      (is (= ["e1" "e2"] (map #(get % "id") (ma/sessions-events-list-all client "sesn_1" {"order" "asc"}))))
+      (is (= {"order" "asc" "page" "c1" "beta" "true"} (query-map (:query (second @captured))))))))
+
+(deftest list-all-stops-on-an-empty-page-even-with-a-cursor
+  (with-mock (ok "{\"data\":[],\"next_page\":\"again\"}")
+    (fn [client captured]
+      (is (empty? (ma/agents-list-all client)))
+      (is (= 1 (count @captured))))))
+
+(deftest list-all-ends-on-a-page-without-a-next-page-key
+  ;; Seen live (llm-gateway.example, 2026-10-20): agents and sessions pages carry no
+  ;; "next_page" key at all, environments send "next_page" null.
+  (with-mock (ok "{\"data\":[{\"id\":\"agent_011CZz4CXTFNuadzTau7z2qn\",\"type\":\"agent\",\"version\":2}]}")
+    (fn [client captured]
+      (is (= ["agent_011CZz4CXTFNuadzTau7z2qn"] (map #(get % "id") (ma/agents-list-all client {"limit" 2}))))
+      (is (= 1 (count @captured))))))
+
+(deftest every-list-all-pages-its-own-endpoint
+  (doseq [[label f path] [["agents"       #(ma/agents-list-all %)                    "/v1/agents"]
+                          ["versions"     #(ma/agents-versions-list-all % "agent_1") "/v1/agents/agent_1/versions"]
+                          ["environments" #(ma/environments-list-all %)              "/v1/environments"]]]
+    (testing label
+      (with-mock (ok "{\"data\":[{\"id\":\"x\"}],\"next_page\":null}")
+        (fn [client captured]
+          (is (= [{"id" "x"}] (f client)))
+          (is (= path (:path (first @captured)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Event-send helpers
+;; ---------------------------------------------------------------------------
+
+(defn- sent-events [helper]
+  (let [out (atom nil)]
+    (with-mock (ok "{\"data\":[]}")
+      (fn [client captured]
+        (helper client)
+        (let [req (first @captured)]
+          (is (= "/v1/sessions/sesn_1/events" (:path req)))
+          (is (= {"beta" "true"} (query-map (:query req))))
+          (reset! out (get (body-of req) "events")))))
+    @out))
+
+(deftest send-message-wraps-text-in-a-text-block
+  (is (= [{"type" "user.message" "content" [{"type" "text" "text" "hi"}]}]
+         (sent-events #(ma/send-message % "sesn_1" "hi"))))
+  (is (= [{"type" "user.message" "content" [{"type" "image" "source" {"type" "url" "url" "u"}}]}]
+         (sent-events #(ma/send-message % "sesn_1" [{"type" "image" "source" {"type" "url" "url" "u"}}])))
+      "content blocks pass through"))
+
+(deftest interrupt-alone-or-with-a-redirect
+  (is (= [{"type" "user.interrupt"}] (sent-events #(ma/interrupt % "sesn_1"))))
+  (is (= [{"type" "user.interrupt"}
+          {"type" "user.message" "content" [{"type" "text" "text" "Instead, fix line 42."}]}]
+         (sent-events #(ma/interrupt % "sesn_1" "Instead, fix line 42.")))))
+
+(deftest send-custom-tool-result-shapes
+  (is (= [{"type" "user.custom_tool_result" "custom_tool_use_id" "sevt_1"
+           "content" [{"type" "text" "text" "42"}]}]
+         (sent-events #(ma/send-custom-tool-result % "sesn_1" {:custom-tool-use-id "sevt_1" :content "42"}))))
+  (is (= [{"type" "user.custom_tool_result" "custom_tool_use_id" "sevt_2"
+           "content" [{"type" "text" "text" "boom"}] "is_error" true}]
+         (sent-events #(ma/send-custom-tool-result % "sesn_1" {:custom-tool-use-id "sevt_2" :content "boom"
+                                                               :is-error true}))))
+  (is (= [{"type" "user.custom_tool_result" "custom_tool_use_id" "sevt_3"}]
+         (sent-events #(ma/send-custom-tool-result % "sesn_1" {:custom-tool-use-id "sevt_3"})))))
+
+(deftest confirm-tool-allow-by-default-and-deny-with-message
+  (is (= [{"type" "user.tool_confirmation" "tool_use_id" "sevt_1" "result" "allow"}]
+         (sent-events #(ma/confirm-tool % "sesn_1" {:tool-use-id "sevt_1"}))))
+  (is (= [{"type" "user.tool_confirmation" "tool_use_id" "sevt_2" "result" "deny" "deny_message" "not in prod"}]
+         (sent-events #(ma/confirm-tool % "sesn_1" {:tool-use-id "sevt_2" :result :deny :deny-message "not in prod"})))))
