@@ -113,7 +113,12 @@
     (is (nil? (ts/answer r "q")) (pr-str r))
     (is (nil? (ts/choice r "q")))
     (is (nil? (ts/probabilities r "q"))))
-  (is (nil? (ts/choice {"answers" {"q" {"type" "choice" "choice" 3}}} "q"))))
+  (is (nil? (ts/choice {"answers" {"q" {"type" "choice" "choice" 3}}} "q")))
+  (let [r {"answers" {"q" {"type" "choice" "choice" "a" "probabilities" {"a" 1.0}}}}]
+    (doseq [q [nil 0 1.5 {}]]
+      (is (nil? (ts/answer r q)) (pr-str q))
+      (is (nil? (ts/choice r q)))
+      (is (nil? (ts/probabilities r q))))))
 
 (deftest danger-zone-headers-and-per-call-headers
   (with-server
