@@ -344,7 +344,13 @@ prefixed by the calling function (`"tools.agents.openai/responses-create: "` /
 `"tools.agents.openai/chat-completions-create: "`, and
 `"tools.agents.openai/output-text: "` / `"tools.agents.openai/completion-text: "`
 for accessor failures) and `ex-data`
-`{:type <keyword> :status <http-status-or-nil> :body <raw-body-or-nil>}`:
+`{:type <keyword> :status <http-status-or-nil> :body <raw-body-or-nil>}`.
+Errors from the request loop add `:retries-taken`. A non-2xx response (every
+row below but the last) also carries `:headers`, the response's header map
+with lower-cased names (`retry-after` on a final 429, a gateway's own
+headers), and `:request-id` from `x-request-id` when the response has one
+(openai-python's `e.response.headers` / `e.request_id`). A connection error
+has no response: `:status nil :body nil`, no `:headers`.
 
 | HTTP status | `:type` | openai-python class |
 |---|---|---|
