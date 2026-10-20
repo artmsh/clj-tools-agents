@@ -136,7 +136,22 @@ an array of them.
 ## Status
 
 The suite runs against a mock server on both runtimes:
-`clojure -M:test-typesafe` and `bb test-typesafe`. No live call has been
-made yet. llm-gateway.example answers `POST /v1/systemone` with 404 until
-art/switchyard#100 is fixed. Once it is, the first live `decide` against
-`jev-latest` will be recorded here.
+`clojure -M:test-typesafe` and `bb test-typesafe`.
+
+Live, 2026-10-20, on JVM Clojure through the gateway's `experiential` pool
+(art/switchyard#100), with `:base-url "https://llm-gateway.example"` and
+`:headers {"x-switchyard-provider" "experiential"}`:
+
+- `decide` against `jev-latest`, with a `noul` and a two-option `choice`,
+  returned `{"type" "noul" "noul" 0.98}`, and `choice` returned `"logistics"`
+  with `probabilities` `{"logistics" 0.69 "quality" 0.31}`. The response also
+  carries `id` (`decision_…`), `provider` (`"typesafe"`) and
+  `usage.cost`/`usage.is_byok`, none of which TypeSafe's API page documents.
+  Repeated calls are not deterministic: 0.66/0.34 on the first call.
+- `models-list` returns the router's own catalogue (`aion-2.0`, …), not
+  Experiential's.
+
+Babashka does not trust the gateway's certificate, so that pass ran on the
+JVM only (`-J-Djavax.net.ssl.trustStoreType=KeychainStore
+-J-Djavax.net.ssl.trustStore=NONE`). No call has been made against
+`api.typesafe.ai` itself: there is no key.
