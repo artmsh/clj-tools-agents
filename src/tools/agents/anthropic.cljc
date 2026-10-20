@@ -665,7 +665,12 @@
      :as       :json (default) -> the decoded 2xx body with response headers
                as metadata (request-id works on it);
                :response -> the 2xx response map {:status :headers :body} with
-               :body an undecoded String
+               :body an undecoded String;
+               :stream -> the 2xx response map with :body an unread
+               java.io.InputStream the caller owns and must close (a
+               non-2xx body is read to a String and closed here, then typed
+               as usual). For tools.agents.stream/open-event-stream's :send!,
+               so opening a stream gets this retry loop and error typing
      :timeout-ms / :connect-timeout-ms
                per-request override of the client's values (nil disables)
                a distinct :connect-timeout-ms selects a cached shared
@@ -682,14 +687,21 @@
     (request-with-retries!
      (or (:max-retries client) default-max-retries)
      (fn []
-       (let [auth (auth-headers client (fn [tok] (vreset! used-token tok)))]
-         (decode-or-throw! codec caller-name
-                           (send-http! client caller-name
-                                       (merge (select-keys opts [:timeout-ms :connect-timeout-ms])
-                                              {:method method :url url :query query
-                                               :headers (merge auth headers)
-                                               :body body-str}))
-                           as)))
+       (let [auth (auth-headers client (fn [tok] (vreset! used-token tok)))
+             resp (send-http! client caller-name
+                              (cond-> (merge (select-keys opts [:timeout-ms :connect-timeout-ms])
+                                             {:method method :url url :query query
+                                              :headers (merge auth headers)
+                                              :body body-str})
+                                (= as :stream) (assoc :as :stream)))]
+         (if (= as :stream)
+           (let [in (http/stream-body (:body resp))]
+             (if (and (:status resp) (<= 200 (:status resp) 299))
+               (assoc resp :body in)
+               (decode-or-throw! codec caller-name
+                                 (assoc resp :body (with-open [^java.io.InputStream in in]
+                                                     (String. (.readAllBytes in) "UTF-8"))))))
+           (decode-or-throw! codec caller-name resp as))))
      (when src
        {:on-unauthorized #(boolean (token/invalidate! src @used-token))}))))
 
@@ -832,11 +844,12 @@
 (defn- error-event? [ev]
   (and (map? ev) (= "error" (get ev "type"))))
 
-(defn- stream-error
+(defn stream-error
   "Typed ex-info for a decoded `error` event
    {\"type\" \"error\" \"error\" {\"type\" t \"message\" m}}: ex-data
    :error the error object, :event the decoded event (nil when its data
-   was not JSON)."
+   was not JSON). Public for sibling namespaces' streams
+   (tools.agents.anthropic.agents/sessions-events-stream)."
   [caller-name ev body headers]
   (let [err  (get ev "error")
         et   (when (map? err) (get err "type"))

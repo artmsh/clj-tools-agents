@@ -34,9 +34,20 @@
        (No delete: the reference has no agents delete page.)
      - Environments: create, retrieve, update, list, delete, archive.
      - Sessions: create, retrieve, update, list, archive, delete.
-     - Session events: send, list (history).
+     - Session events: send, list (history), stream (SSE).
      - Helpers over events send: `send-message`, `interrupt`,
        `send-custom-tool-result`, `confirm-tool`.
+     - Over the stream: `await-idle` (the next `session.status_idle`, with
+       each stop_reason surfaced as documented there) and `resume-stream`
+       (the docs' reconnect: new stream, history, tail minus seen ids),
+       settled with `await-resumed`.
+
+   STREAMING: `sessions-events-stream` opens through request! with
+   `:as :stream` and returns a single-use reducible (tools.agents.stream),
+   as tools.agents.openai.agents/sessions-events-stream does. The SSE frame
+   layout is not shown on any page (the reference shows only the decoded
+   event JSON); see that function. \"idle\" means waiting for input, not
+   success: `await-idle` throws for the stop reasons that end the work.
 
    PAGING: every list endpoint here returns {\"data\" [...] \"next_page\"
    cursor-or-null}; pass the cursor back as the \"page\" query parameter.
@@ -47,7 +58,8 @@
    Runs unmodified on JVM Clojure and Babashka."
   (:require [clojure.string :as str]
             [tools.agents.anthropic :as a]
-            [tools.agents.http :as http]))
+            [tools.agents.http :as http]
+            [tools.agents.stream :as stream]))
 
 (def beta
   "The `anthropic-beta` flag every Managed Agents endpoint requires."
@@ -413,3 +425,342 @@
                                             "tool_use_id" tool-use-id
                                             "result" (name result)}
                                      (some? deny-message) (assoc "deny_message" deny-message))]}))
+
+;; ---------------------------------------------------------------------------
+;; Session event stream
+;; Source: events-and-streaming.md (curl -N ".../events/stream?beta=true"
+;; -H "accept: text/event-stream"; "Reconnect without missing events");
+;; api/beta/sessions/events/stream.md (event union, event_deltas param);
+;; reference.md#event-types.
+;; The SSE frame layout is not shown on any page: the reference shows only
+;; the decoded event JSON. This reads each frame's data as one event and
+;; dispatches on its "type"; an `event:` line is kept as metadata, a blank
+;; data line (keep-alive) is dropped, and an `error` frame or a data "type"
+;; "error" (the Messages API's in-stream error shape, ASSUMED here, not
+;; documented for this endpoint) throws as messages-stream does.
+;; ---------------------------------------------------------------------------
+
+(defn- decode-event
+  "One SSE frame -> the decoded event map, nil for a keep-alive, or a throw
+   for an error frame."
+  [codec label {:keys [event data id]}]
+  (when-not (str/blank? data)
+    (let [ev (if (= "error" event)
+               (try ((:read codec) data) (catch Exception _ nil))
+               ((:read codec) data))
+          ev (if (and (map? ev) (not (contains? ev "type")) (string? event) (not= "message" event))
+                 (assoc ev "type" event)
+                 ev)]
+      (when (or (= "error" event) (and (map? ev) (= "error" (get ev "type"))))
+        (throw (a/stream-error label ev data nil)))
+      (if (map? ev)
+        (with-meta ev {:tools.agents.sse/event event :tools.agents.sse/id id})
+        ev))))
+
+(defn sessions-events-stream
+  "GET /v1/sessions/{session_id}/events/stream?beta=true — the session's live
+   events, `client.beta.sessions.events.stream(session_id)`. Sends
+   `accept: text/event-stream`. params (optional) are extra query
+   parameters, e.g. {\"event_deltas\" [\"agent.message\"]} to also receive
+   the stream-only `event_start`/`event_delta` previews.
+
+   A stream delivers only events emitted AFTER it opens: open it before
+   sending work (`send-message`), and use `resume-stream` to reconnect.
+
+   The request is sent NOW through tools.agents.anthropic/request! (retries
+   before the first byte; a final non-2xx throws the usual
+   :tools.agents.anthropic.error/* ex-info). Returns a SINGLE-USE reducible
+   (tools.agents.stream) of decoded events, string keys, dispatch on
+   \"type\" (`user.*`, `agent.*`, `session.*`, `span.*`, `workflow_run.*`,
+   `system.message`; unknown types pass through), with the SSE frame's
+   name and id as metadata :tools.agents.sse/event / :tools.agents.sse/id.
+
+   The reduce closes the connection on completion, early termination and
+   exceptions; a stream never reduced must be released with
+   `tools.agents.stream/close!`, also the cross-thread cancel. A second
+   reduce throws :tools.agents.stream/consumed. A mid-stream connection
+   failure throws :tools.agents.anthropic.error/api-connection; it is never
+   retried. An `error` frame throws typed from its error.type (see
+   tools.agents.anthropic/stream-error). A body that just ends reduces like
+   a complete one: `(tools.agents.stream/outcome s)` is :eof, and
+   `await-idle` turns that into :tools.agents.anthropic/stream-truncated.
+
+     (let [s (sessions-events-stream client sid)]        ; subscribe first,
+       (send-message client sid \"Summarize the repo\")  ; then send work
+       (await-idle s {:on-event #(when (= \"agent.message\" (get % \"type\")) (prn %))}))"
+  ([client session-id] (sessions-events-stream client session-id nil))
+  ([client session-id params]
+   (let [fn-name "sessions-events-stream"
+         label   (caller fn-name)
+         codec   (a/client-codec client)]
+     (stream/open-event-stream
+      {:request       {:method  :get
+                       :path    (str (events-path fn-name session-id) "/stream")
+                       :query   (assoc (or params {}) "beta" "true")
+                       :headers {"accept" "text/event-stream"}}
+       :send!         (fn [r] (send-request! client fn-name r))
+       :on-read-error (fn [e]
+                        (ex-info (str label ": connection failed mid-stream: " e)
+                                 {:type :tools.agents.anthropic.error/api-connection :status nil :body nil}
+                                 e))
+       :xform         (comp (map #(decode-event codec label %)) (remove nil?))}))))
+
+;; ---------------------------------------------------------------------------
+;; await-idle
+;; ---------------------------------------------------------------------------
+
+(def ^:private default-stop-reasons #{"end_turn" "requires_action"})
+
+(defn stop-reason
+  "The \"type\" of a `session.status_idle` event's stop_reason, or nil."
+  [event]
+  (get-in event ["stop_reason" "type"]))
+
+(defn blocking-event-ids
+  "The ids a `requires_action` idle event is blocked on
+   (stop_reason.event_ids), [] for any other event. Answer each with
+   `send-custom-tool-result` (an `agent.custom_tool_use`) or `confirm-tool`
+   (an `agent.tool_use` / `agent.mcp_tool_use`)."
+  [event]
+  (vec (when (= "requires_action" (stop-reason event))
+         (get-in event ["stop_reason" "event_ids"]))))
+
+(defn- idle-failure
+  "The ex-info `await-idle` throws for `event`, given the error object of
+   the last session.error seen (or nil); nil when the event does not fail
+   the wait."
+  [event last-error]
+  (let [t     (get event "type")
+        label (caller "await-idle")
+        fail  (fn [kw msg extra]
+                (ex-info (str label ": " msg)
+                         (merge {:type kw :status nil :body nil :event event} extra)))
+        err   (get event "error")]
+    (cond
+      (not (map? event)) nil
+
+      (and (= "session.error" t) (= "terminal" (get-in err ["retry_status" "type"])))
+      (fail :tools.agents.anthropic/session-error
+            (str t (some->> (get err "type") (str " ")) (some->> (get err "message") (str ": ")))
+            {:error err})
+
+      (contains? #{"session.status_terminated" "session.deleted"} t)
+      (fail :tools.agents.anthropic/session-terminated
+            (str t (some->> (get last-error "message") (str " after: ")))
+            {:error last-error})
+
+      (= "session.status_idle" t)
+      (case (stop-reason event)
+        "retries_exhausted"
+        (fail :tools.agents.anthropic/turn-failed
+              (str "the turn ended retries_exhausted" (some->> (get last-error "message") (str ": ")))
+              {:stop-reason "retries_exhausted" :error last-error})
+
+        "budget_reached"
+        (fail :tools.agents.anthropic/budget-reached
+              "the session reached its budget; raise or remove it with sessions-update to resume"
+              {:stop-reason "budget_reached"})
+
+        "refusal"
+        (fail :tools.agents.anthropic/turn-refused
+              (str "the turn ended with a refusal"
+                   (some->> (get-in event ["stop_details" "category"]) (str " ")))
+              {:stop-reason "refusal" :stop-details (get event "stop_details")})
+
+        nil))))
+
+(defn await-idle
+  "Reduce `events` (a `sessions-events-stream` / `resume-stream` reducible,
+   or any collection of decoded events) to the session's next
+   `session.status_idle` and return that event. Stops reading there, which
+   closes a stream. `session.thread_status_idle` (one thread of a
+   multiagent session) never ends the wait.
+
+   Idle is not success. Each stop_reason:
+
+     end_turn          returned. The turn finished, or an `interrupt` ended
+                       it: the docs give both the same stop_reason; a
+                       `user.interrupt` event precedes an interrupted one.
+     requires_action   returned. `blocking-event-ids` lists the tool calls
+                       to answer (`send-custom-tool-result`,
+                       `confirm-tool`). This call has closed its stream,
+                       so open the next one BEFORE answering (the session
+                       resumes on the last answer and may finish before a
+                       later stream connects), then await on it; or answer
+                       and reconnect with `resume-stream`. Answering only
+                       some re-emits an idle with the rest.
+     retries_exhausted throws :tools.agents.anthropic/turn-failed
+                       (:error = the last `session.error`'s error, or nil)
+     budget_reached    throws :tools.agents.anthropic/budget-reached; no
+                       event resumes it, only `sessions-update` of \"budget\"
+     refusal           throws :tools.agents.anthropic/turn-refused
+                       (:stop-details = the event's stop_details)
+     anything else     returned as is (a stop reason added later)
+
+   and, before any idle:
+
+     session.error with retry_status \"terminal\"
+                       throws :tools.agents.anthropic/session-error (:error)
+     session.status_terminated, session.deleted
+                       throws :tools.agents.anthropic/session-terminated
+                       (:error = the last session.error's error, or nil)
+     end of events     throws :tools.agents.anthropic/stream-truncated
+                       (:outcome = the stream's outcome — :eof, :cancelled —
+                       or nil for a collection)
+
+   Every throw carries :status nil :body nil and, except stream-truncated,
+   :event; the idle throws add :stop-reason. A `session.error` whose
+   retry_status is \"retrying\" (the server retries) or \"exhausted\" (an
+   idle with retries_exhausted follows) does not end the wait. HTTP and
+   stream errors from the stream itself propagate unchanged.
+
+   opts:
+     :on-event      (fn [event]) called for every event first, including
+                    the one that ends or fails the wait. A custom tool
+                    result may be sent from here as soon as its
+                    `agent.custom_tool_use` arrives.
+     :stop-reasons  the stop reasons that return, default #{\"end_turn\"
+                    \"requires_action\"}. #{\"end_turn\"} keeps waiting past
+                    requires_action, for a caller that answers every call
+                    from :on-event (with a workflow run open, calls arrive
+                    while the session stays running, so they must be
+                    answered there).
+
+   Subscribe before sending work: an idle emitted before the stream opened
+   is never seen, and the wait ends as stream-truncated only when the server
+   closes. Reconnecting to a session that is already idle: the idle is in
+   the history, see `resume-stream` and `await-resumed`."
+  ([events] (await-idle events nil))
+  ([events {:keys [on-event stop-reasons] :or {stop-reasons default-stop-reasons}}]
+   (let [last-error (volatile! nil)
+         result     (reduce (fn [_ event]
+                              (when on-event (on-event event))
+                              (when-let [e (idle-failure event @last-error)] (throw e))
+                              (when (and (map? event) (= "session.error" (get event "type")))
+                                (vreset! last-error (get event "error")))
+                              (when (and (map? event) (= "session.status_idle" (get event "type"))
+                                         (let [sr (stop-reason event)]
+                                           (or (contains? stop-reasons sr)
+                                               (not (contains? default-stop-reasons sr)))))
+                                (reduced event)))
+                            nil events)]
+     (or result
+         (let [outcome (when (satisfies? stream/EventStream events) (stream/outcome events))]
+           (throw (ex-info (str (caller "await-idle") ": events ended before the session went idle (outcome "
+                                (pr-str outcome) "); reconnect with resume-stream")
+                           {:type :tools.agents.anthropic/stream-truncated :status nil :body nil
+                            :outcome outcome})))))))
+
+;; ---------------------------------------------------------------------------
+;; Reconnect: resume-stream
+;; ---------------------------------------------------------------------------
+
+(defn- status-event?
+  "A session-level status change: `session.status_*` or `session.deleted`
+   (thread-level `session.thread_status_*` excluded)."
+  [ev]
+  (and (map? ev)
+       (let [t (str (get ev "type"))]
+         (or (str/starts-with? t "session.status_") (= t "session.deleted")))))
+
+(defn current-idle
+  "The last session status event in `events` (e.g. `resume-stream`'s
+   :history) when it is a `session.status_idle`, else nil: the session is
+   paused there and no new idle comes until something is sent. On a
+   requires_action idle, `blocking-event-ids` are the calls still to answer
+   (the docs: the latest idle's event_ids). A later `session.status_running`
+   or `session.status_rescheduled` means work is in progress: nil. The idle
+   is returned whatever its stop_reason; `await-resumed` applies
+   `await-idle`'s table to it."
+  [events]
+  (let [last-st (last (filter status-event? events))]
+    (when (= "session.status_idle" (get last-st "type")) last-st)))
+
+;; Stream-only previews carry the id of the UPCOMING persisted event; they
+;; must neither be dropped as seen nor mark that id as seen.
+(def ^:private preview-types #{"event_start" "event_delta"})
+
+(defn- dedupe-xf [seen]
+  (fn [rf]
+    (let [seen (volatile! seen)]
+      (fn
+        ([] (rf))
+        ([acc] (rf acc))
+        ([acc ev]
+         (let [id (when (map? ev) (get ev "id"))]
+           (cond
+             (or (nil? id) (contains? preview-types (get ev "type"))) (rf acc ev)
+             (contains? @seen id) acc
+             :else (do (vswap! seen conj id) (rf acc ev)))))))))
+
+(defn- deduped-stream
+  "s (a tools.agents.stream reducible) behind dedupe-xf, still an
+   EventStream (close!, outcome, response delegate to s)."
+  [s seen]
+  (let [xf (dedupe-xf seen)]
+    (reify
+      clojure.lang.IReduceInit
+      (reduce [_ f init] (transduce xf (fn ([acc] acc) ([acc x] (f acc x))) init s))
+      stream/EventStream
+      (close! [_] (stream/close! s))
+      (outcome [_] (stream/outcome s))
+      (response [_] (stream/response s)))))
+
+(defn resume-stream
+  "Reconnect to a session without missing events — the docs' three steps:
+   open a new stream, list the full event history to seed the seen ids,
+   tail the stream skipping them. Returns
+
+     {:history [event ...]   ; the whole persisted history, oldest first
+      :stream  reducible}    ; the live stream minus events already in
+                             ; :history, and minus repeats of an id
+
+   :stream keeps `sessions-events-stream`'s contract (single use, close!,
+   outcome) and feeds `await-idle`. Events without an id and the
+   stream-only `event_start`/`event_delta` previews always pass.
+
+   The stream is opened FIRST, so an event emitted while the history is
+   listed is in one or the other, or in both and then delivered once. If
+   listing the history throws, the stream is closed and the error rethrown.
+
+   A session already paused or terminated shows that only in :history, so
+   `await-idle` on :stream alone would wait for an idle that is not coming;
+   `await-resumed` settles from the history first:
+
+     (await-resumed (resume-stream client sid))
+
+   opts: :params, extra query params for the stream (e.g. \"event_deltas\")."
+  ([client session-id] (resume-stream client session-id nil))
+  ([client session-id {:keys [params]}]
+   (let [s       (sessions-events-stream client session-id params)
+         history (try (vec (sessions-events-list-all client session-id))
+                      (catch Throwable t (stream/close! s) (throw t)))
+         seen    (into #{} (keep #(when (map? %) (get % "id"))) history)]
+     {:history history
+      :stream  (deduped-stream s seen)})))
+
+(defn await-resumed
+  "`await-idle` for a `resume-stream` result, settling from the history
+   when the session is no longer working. When the history's last session
+   status event is a `session.status_idle`, `session.status_terminated` or
+   `session.deleted`, the stream is closed and `await-idle` runs over the
+   history from just after the previous status event up to that one, so the
+   event returns or throws exactly as it would have live (a
+   retries_exhausted idle throws turn-failed with the `session.error` before
+   it as :error; a termination throws session-terminated). That history
+   pass uses the default stop reasons: a paused requires_action is
+   returned, its `blocking-event-ids` still to answer. Otherwise the
+   session is working and this is `(await-idle stream opts)`.
+
+     (await-resumed (resume-stream client sid) {:on-event prn})"
+  ([resumed] (await-resumed resumed nil))
+  ([{:keys [history stream]} opts]
+   (let [history (vec history)
+         idxs    (into [] (keep-indexed (fn [i ev] (when (status-event? ev) i))) history)
+         last-i  (peek idxs)
+         settled #{"session.status_idle" "session.status_terminated" "session.deleted"}]
+     (if (and last-i (contains? settled (get-in history [last-i "type"])))
+       (let [from (if (> (count idxs) 1) (inc (nth idxs (- (count idxs) 2))) 0)]
+         (when (satisfies? stream/EventStream stream) (stream/close! stream))
+         (await-idle (subvec history from (inc last-i)) (select-keys opts [:on-event])))
+       (await-idle stream opts)))))
