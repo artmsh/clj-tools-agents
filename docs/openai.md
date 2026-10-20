@@ -75,9 +75,26 @@ refusal answers. The wire's `probabilities` array, score `label`s included,
 stays on `(get (answer r q) "probabilities")`. The names are unrelated to
 Chat Completions `choices`.
 
-Live status: llm-gateway.example (`https://llm-gateway.example/v1`, `x-switchyard-provider:
-openai`) answered `POST /v1/decisions` with `404 not found` on 2026-10-20,
-so no live call has succeeded yet; the suite runs against the mock server.
+Live status, 2026-10-20, on JVM Clojure: `decisions-create` passed against
+Vercel AI Gateway's OpenAI-compatible `/v1/decisions`
+(https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-decisions). The call
+went through the gateway's `vercel` pool (`:base-url "https://llm-gateway.example/v1"`,
+with `x-switchyard-provider: vercel` added by an `:http` wrapper;
+art/switchyard#102). To call Vercel directly, use `:base-url
+"https://ai-gateway.vercel.sh/v1"` with an AI Gateway key.
+
+- **`perplexity/pplx-decider-v1.2`, with a predicate, a choice and a score:**
+  `answer`, `choice` and `probabilities` read the response unchanged. The
+  score levels come back with integer `value`s and are keyed `"0"`, `"1"` and
+  `"2"`. The response also carries `usage.total_tokens` and
+  `provider_metadata.gateway.cost`, the gateway's own price as a USD string.
+- **`openai/gpt-6-luna-decisions`:** HTTP 403 "Free tier users do not have
+  access to this model", typed as `:tools.agents.openai/permission-denied-error`
+  with `:headers` kept. Microsoft's `microsoft-decision-1` and
+  `typesafe-ai/jev` are also gated on the free tier.
+
+OpenAI's own endpoint has not been called live. the gateway's `openai` pool
+answered 502 "upstream unreachable".
 
 Files (`tools.agents.openai.files`, openai-python's `client.files.*`):
 
