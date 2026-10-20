@@ -69,6 +69,7 @@ Programmatic Tool Calling below.
 | `client.messages.create(..., stream=True)` / `client.messages.stream(...)` | `(messages-stream client params)` + `accumulate-event`/`accumulate-stream`/`stream-complete?` | **Resolved, implemented.** A single-use reducible of decoded events instead of a `Stream` iterator; the accumulator ports `accumulate_event`. `messages-create` still rejects `:stream true`. No `MessageStream` helper events (`text`, `input_json` snapshots) or `text_stream`. See Streaming below. |
 | `client.messages.count_tokens(...)` | `(count-tokens client request)` | **Resolved, implemented** — same request shape as `messages-create` minus `max_tokens`, same retry policy and error hierarchy, POSTs to `/v1/messages/count_tokens`. |
 | `client.messages.batches.create/retrieve/list/cancel/delete/results` | `tools.agents.anthropic.batches`: `batches-create`, `batches-retrieve`, `batches-list` (+ `next-page-params`, `batches-list-all`), `batches-cancel`, `batches-delete`, `batches-results` | **Resolved, implemented.** Same client, retries and error typing as `messages-create`. SDK deviations (no pre-flight `retrieve` in `results`, no `workspace_id`/`user_profile_id` kwargs, results buffered then decoded lazily) are listed in Message Batches below. |
+| `client.models.list(after_id=, before_id=, limit=)` / `client.models.retrieve(model_id)` | `(models-list client params)` (+ `models-list-all`), `(models-retrieve client model-id)` | **Resolved, implemented.** `GET /v1/models` returns the page map verbatim (`{"data" "has_more" "first_id" "last_id"}`); `next-page-params` (now in `tools.agents.anthropic`; `tools.agents.anthropic.batches/next-page-params` delegates to it) and the lazy `models-list-all` page as for batches. `GET /v1/models/{model_id}` with the id URL-encoded; an alias resolves to the full id in the response. An empty or non-string id throws `:invalid-argument` before any request. Same client, retries and error typing as `messages-create`. |
 | Workload Identity Federation: `WorkloadIdentityCredentials`, `ANTHROPIC_FEDERATION_RULE_ID` + `ANTHROPIC_ORGANIZATION_ID` + `ANTHROPIC_IDENTITY_TOKEN[_FILE]` | `tools.agents.anthropic.credentials`: `workload-identity-source`, `workload-identity-from-env`, `exchange-token!`; env discovery is step 4 of `client`'s chain | **Resolved, implemented** (#35). See Workload Identity Federation below. Verified against a fake token endpoint only. |
 | `ANTHROPIC_PROFILE` / `ANTHROPIC_CONFIG_DIR` / `active_config` / `profile=` profiles (`CredentialsFile`: `user_oauth` refresh with write-back, externally rotated files, `oidc_federation` with disk cache) | `:profile` client opt; `tools.agents.anthropic.credentials`: `profile-source`, `profile-from-env`, `fallback-profile`, `config-dir`, `active-profile`; chain steps 3 and 5 of `client` | **Resolved, implemented** (#36). See Profiles below. `config=` (`InMemoryConfig`) is not ported. Verified against temp config dirs and a fake token endpoint only. |
 | `tools=[...]` / manual `tool_use`/`tool_result` handling | `"tools"` passes straight through `messages-create`; `tool-use?`/`tool-calls`/`add-tool-results`/`add-tool-result` add the response-side/reply-side ergonomics | **New.** See Tool calling below. |
@@ -411,7 +412,7 @@ for those functions' own failures) and `ex-data` `{:type <keyword> :status
 | other non-2xx (e.g. 413, 529) | `:tools.agents.anthropic.error/api-status` |
 | no response at all (DNS/refused/TLS/timeout); a timeout adds `:timeout? true` | `:tools.agents.anthropic.error/api-connection` |
 | malformed request/response JSON | `:tools.agents.anthropic.error/json-encode` / `:tools.agents.anthropic.error/json-parse` |
-| empty or non-string message batch id (`tools.agents.anthropic.batches`, before any request) | `:tools.agents.anthropic.error/invalid-argument` |
+| empty or non-string message batch id (`tools.agents.anthropic.batches`) or model id (`models-retrieve`), before any request | `:tools.agents.anthropic.error/invalid-argument` |
 | missing credentials (client construction) | `:tools.agents.anthropic.error/missing-credentials` |
 | profile name invalid; config file missing, malformed or with a cleartext `base_url`; credentials file missing, malformed, a symlink or group/other accessible; refreshed credentials not written back; bad `identity_token` source. `ex-data` `{:type :path}` | `:tools.agents.anthropic.error/profile` |
 | `:credential-source` not a `TokenSource`, or combined with `:api-key`/`:auth-token`/`:profile`; bad `workload-identity-source` options, including a cleartext non-loopback base URL | `:tools.agents.anthropic.error/invalid-credentials` |
@@ -611,7 +612,7 @@ over string-keyed maps, no macros, no new grammar).
 | `(batches-create client {"requests" [...]})` | `POST /v1/messages/batches`, body verbatim | MessageBatch map |
 | `(batches-retrieve client id)` | `GET /v1/messages/batches/{id}` | MessageBatch map |
 | `(batches-list client)` / `(batches-list client params)` | `GET /v1/messages/batches?limit&after_id&before_id` | page map `{"data" "has_more" "first_id" "last_id"}` |
-| `(next-page-params params page)` | — (pure) | params for the next page, or `nil` |
+| `(next-page-params params page)` | — (pure; delegates to `tools.agents.anthropic/next-page-params`, shared with `models-list`) | params for the next page, or `nil` |
 | `(batches-list-all client params)` | pages on demand | lazy seq of MessageBatch maps |
 | `(batches-cancel client id)` | `POST /v1/messages/batches/{id}/cancel`, no body | MessageBatch map |
 | `(batches-delete client id)` | `DELETE /v1/messages/batches/{id}` | `{"id" id "type" "message_batch_deleted"}` |
@@ -949,6 +950,12 @@ real-API create → retrieve → list → cancel → poll → results → delete
 skipped unless `ANTHROPIC_LIVE=1` and `ANTHROPIC_API_KEY` are both set (cost:
 at most one `max_tokens: 1` request at batch rates; delete is skipped, not
 failed, if the batch has not ended within ~60s).
+
+`test/tools/agents/anthropic/models_test.cljc` — `models-list`,
+`models-list-all` and `models-retrieve` against the mock server: method,
+path, query and headers, the page map verbatim, a lazy forward walk over
+three pages, a backward `before_id` walk, an empty page ending the seq, a
+percent-encoded id, a typed 404 and the empty-id guard (no request sent).
 
 `test/tools/agents/anthropic/credentials_test.cljc` — Workload Identity
 Federation against a fake token endpoint on OS-assigned ports: exchange

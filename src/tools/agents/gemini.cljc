@@ -143,7 +143,7 @@
 
 ;; ---------------------------------------------------------------------------
 ;; Process boundary — `getenv`, `sleep!` and `now-ms` are testability seams.
-;; Network I/O is tools.agents.http/request!, called from post-json! below.
+;; Network I/O is tools.agents.http/request!, called from send-json! below.
 ;; ---------------------------------------------------------------------------
 
 (defn- getenv [name]
@@ -366,12 +366,18 @@
     model
     (str "models/" model)))
 
+(defn- version-url
+  "Join client's base-url + api-version + \"/\" + path, e.g.
+   .../v1beta/models."
+  [{:keys [base-url api-version]} path]
+  (let [base (if (str/ends-with? base-url "/") (subs base-url 0 (dec (count base-url))) base-url)]
+    (str base "/" api-version "/" path)))
+
 (defn- endpoint-url
   "Join client's base-url + api-version + \"models/{model}:{method}\", e.g.
    .../v1beta/models/gemini-2.5-flash:generateContent."
-  [{:keys [base-url api-version]} model method]
-  (let [base (if (str/ends-with? base-url "/") (subs base-url 0 (dec (count base-url))) base-url)]
-    (str base "/" api-version "/" (model-path model) ":" method)))
+  [client model method]
+  (version-url client (str (model-path model) ":" method)))
 
 (defn- request-headers
   "Headers for ONE attempt, plus the token they carry (nil for a static key):
@@ -432,7 +438,7 @@
   (boolean (and status (>= status 200) (< status 300))))
 
 ;; Outcome classification for tools.agents.retry/with-retries, shared by
-;; post-json! and generate-content-stream.
+;; send-json! and generate-content-stream.
 
 (defn- unauthorized? [{:keys [response]}]
   (= 401 (:status response)))
@@ -452,21 +458,21 @@
       (let [status (:status response)]
         (and (not (two-xx? status)) (retryable-status? status)))))
 
-(defn- post-json!
-  "Shared transport for generate-content/count-tokens: build URL + headers,
-   encode the request map, POST it, classify the status, decode the body —
-   retrying transport failures and retryable statuses per retryable-status?/
-   retry-delay-ms (:max-retries on the client, default 4).
+(defn- send-json!
+  "Shared transport for every resource method: build headers, encode the
+   request map (nil sends no body), send it to url with :method/:query,
+   classify the status, decode the body — retrying transport failures and
+   retryable statuses per retryable-status?/retry-delay-ms (:max-retries on
+   the client, default 4).
 
    Non-retryable failures, and retryable ones once the budget is spent, throw
    with :retries-taken in ex-data. A malformed body on an otherwise-successful
    2xx is NOT retried. A :credential-source client's first 401 invalidates
    the token it sent and retries once outside the budget; a static key's 401
    is never retried."
-  [client fn-name model method request]
-  (let [url         (endpoint-url client model method)
-        codec       (client-codec client)
-        body-str    ((:write codec) request)
+  [client fn-name {:keys [method url query body] :or {method :post}}]
+  (let [codec       (client-codec client)
+        body-str    (when (some? body) ((:write codec) body))
         max-retries (resolve-max-retries client)]
     (retry/with-retries
      {:max-retries     max-retries
@@ -476,9 +482,9 @@
       :prepare         (fn [_] (request-headers fn-name client))
       :attempt         (fn [[headers _]]
                          ((or (:http client) http/request!)
-                          (http/with-timeouts {:method :post :url url
-                                               :headers headers
-                                               :body body-str}
+                          (http/with-timeouts (cond-> {:method method :url url :headers headers}
+                                                (some? query)    (assoc :query query)
+                                                (some? body-str) (assoc :body body-str))
                                               client)))
       :rethrow?        own-error?
       :unauthorized?   unauthorized?
@@ -496,6 +502,12 @@
                              (if (two-xx? status)
                                ((:read codec) resp-body)
                                (throw (http-status-error codec fn-name status resp-body retries-taken))))))})))
+
+(defn- post-json!
+  "POST request to {model}:{method} through send-json! — generate-content /
+   count-tokens."
+  [client fn-name model method request]
+  (send-json! client fn-name {:method :post :url (endpoint-url client model method) :body request}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — resource methods
@@ -527,6 +539,70 @@
    Same retry policy, error hierarchy and ex-data shape as generate-content."
   [client model request]
   (post-json! client "count-tokens" model "countTokens" request))
+
+;; ---------------------------------------------------------------------------
+;; Public API — Models (client.models.list/get, python-genai models.py)
+;; ---------------------------------------------------------------------------
+
+(defn- model-resource-path
+  "model-path with everything after the \"models/\"/\"tunedModels/\" prefix
+   encoded by tools.agents.http/encode-path-segment, so a name carrying `/`,
+   `?`, `#` or `%` cannot reroute the request. An empty or non-string model
+   throws :tools.agents.gemini/invalid-request before any I/O, as
+   python-genai's t_model raises ValueError."
+  [fn-name model]
+  (when-not (and (string? model) (seq model))
+    (throw (ex-info (str "tools.agents.gemini/" fn-name ": expected a non-empty model name, got: " (pr-str model))
+                    {:type :tools.agents.gemini/invalid-request :status nil :body nil})))
+  (let [path   (model-path model)
+        prefix (if (str/starts-with? path "tunedModels/") "tunedModels/" "models/")
+        id     (subs path (count prefix))]
+    ;; a bare prefix would turn get into a list
+    (when (= "" id)
+      (throw (ex-info (str "tools.agents.gemini/" fn-name ": expected a model id after " (pr-str prefix) ", got: " (pr-str model))
+                      {:type :tools.agents.gemini/invalid-request :status nil :body nil})))
+    (str prefix (http/encode-path-segment id))))
+
+(defn models-list
+  "GET {base-url}/{api-version}/models — one page of base models; the
+   analogue of python-genai's client.models.list(config={...}) with
+   query_base true (its default). params (optional) become the query string,
+   verbatim: \"pageSize\" (default 50, max 1000), \"pageToken\". Returns the
+   page map verbatim: {\"models\" [Model ...] \"nextPageToken\" s}; an absent
+   or empty \"nextPageToken\" is the last page. See models-list-all.
+
+   Same retry policy, error hierarchy and ex-data shape as generate-content."
+  ([client] (models-list client nil))
+  ([client params]
+   (send-json! client "models-list" {:method :get :url (version-url client "models") :query params})))
+
+(defn models-list-all
+  "Lazy seq of every Model across pages, fetching the next page only when
+   the seq is realized that far — python-genai's Pager iteration over
+   client.models.list(). Each next page re-sends params with \"pageToken\"
+   set to the previous page's \"nextPageToken\"; an absent or empty token,
+   or an empty page, ends the seq."
+  ([client] (models-list-all client nil))
+  ([client params]
+   (lazy-seq
+    (let [page   (models-list client params)
+          models (get page "models")
+          token  (get page "nextPageToken")]
+      (concat models
+              (when (and (seq models) (string? token) (seq token))
+                (models-list-all client (assoc (dissoc (or params {}) :pageToken) "pageToken" token))))))))
+
+(defn models-get
+  "GET {base-url}/{api-version}/models/{model} (or tunedModels/{id}) — the
+   analogue of python-genai's client.models.get(model=...). model is a bare
+   id (\"gemini-2.5-flash\", prefixed with \"models/\") or a full
+   \"models/...\"/\"tunedModels/...\" name, normalized as generate-content
+   does. Returns the Model map. An unknown model throws
+   :tools.agents.gemini/not-found-error; an empty one
+   :tools.agents.gemini/invalid-request before any I/O."
+  [client model]
+  (send-json! client "models-get"
+              {:method :get :url (version-url client (model-resource-path "models-get" model))}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — streaming

@@ -736,6 +736,79 @@
   (post-request! client "tools.agents.anthropic/count-tokens" "/v1/messages/count_tokens" request))
 
 ;; ---------------------------------------------------------------------------
+;; Public API — Models (client.models.list/retrieve, resources/models.py)
+;; ---------------------------------------------------------------------------
+
+(defn next-page-params
+  "params for the page after page, or nil when there is none — the SDK's
+   SyncPage.has_next_page/next_page_info, shared by every before_id/after_id
+   list endpoint (models-list, tools.agents.anthropic.batches/batches-list):
+   \"has_more\" false ends paging; when params carried \"before_id\" paging
+   continues backward with {\"before_id\" first_id}, otherwise forward with
+   {\"after_id\" last_id}; a missing cursor id ends paging. Other params
+   (e.g. \"limit\") carry over."
+  [params page]
+  (let [before? (seq (str (or (get params "before_id") (get params :before_id))))
+        base    (dissoc (or params {}) "before_id" :before_id "after_id" :after_id)]
+    (when-not (false? (get page "has_more"))
+      (if before?
+        (when-let [id (get page "first_id")] (assoc base "before_id" id))
+        (when-let [id (get page "last_id")] (assoc base "after_id" id))))))
+
+(defn list-all
+  "Lazy seq of every item across the pages (list-page-fn params) returns,
+   fetching the next page only when the seq is realized that far — the SDK's
+   auto-paging iteration over a SyncPage. Pages follow next-page-params; an
+   empty page also ends the seq."
+  [list-page-fn params]
+  (lazy-seq
+   (let [page  (list-page-fn params)
+         data  (get page "data")
+         nextp (when (seq data) (next-page-params params page))]
+     (concat data (when nextp (list-all list-page-fn nextp))))))
+
+(defn- model-path
+  "\"/v1/models/{model_id}\", id URL-encoded. An empty or non-string id throws
+   :tools.agents.anthropic.error/invalid-argument BEFORE any request — the
+   SDK's `Expected a non-empty value for model_id` ValueError; \"\" would
+   otherwise turn retrieve into a list."
+  [fn-name id]
+  (when-not (and (string? id) (seq id))
+    (throw (ex-info (str "tools.agents.anthropic/" fn-name ": expected a non-empty model id, got: " (pr-str id))
+                    {:type :tools.agents.anthropic.error/invalid-argument :status nil :body nil})))
+  ;; URLEncoder is form encoding (space -> +); a path segment needs %20.
+  (str "/v1/models/" (str/replace (http/url-encode id) "+" "%20")))
+
+(defn models-list
+  "GET /v1/models — one page of ModelInfo, most recently released first; the
+   SDK's client.models.list(**params). params (optional) become the query
+   string: \"limit\" (1..1000, default 20), \"after_id\", \"before_id\".
+   Returns the page map verbatim:
+     {\"data\" [{\"type\" \"model\" \"id\" s \"display_name\" s \"created_at\" s} ...]
+      \"has_more\" bool \"first_id\" s \"last_id\" s}
+   See next-page-params / models-list-all for paging. Same client, retries
+   and error typing as messages-create."
+  ([client] (models-list client nil))
+  ([client params]
+   (request! client "tools.agents.anthropic/models-list" {:method :get :path "/v1/models" :query params})))
+
+(defn models-list-all
+  "Lazy seq of every ModelInfo across pages (see list-all) — the SDK's
+   auto-paging iteration over client.models.list(...)."
+  ([client] (models-list-all client nil))
+  ([client params] (list-all #(models-list client %) params)))
+
+(defn models-retrieve
+  "GET /v1/models/{model_id} — the SDK's client.models.retrieve(model_id).
+   model-id may be an alias (\"claude-sonnet-4-5\"); the response carries
+   the resolved \"id\". Returns the ModelInfo map. An unknown id throws
+   :tools.agents.anthropic.error/not-found; an empty one
+   :tools.agents.anthropic.error/invalid-argument before any request."
+  [client model-id]
+  (request! client "tools.agents.anthropic/models-retrieve"
+            {:method :get :path (model-path "models-retrieve" model-id)}))
+
+;; ---------------------------------------------------------------------------
 ;; Public API — streaming
 ;; ---------------------------------------------------------------------------
 

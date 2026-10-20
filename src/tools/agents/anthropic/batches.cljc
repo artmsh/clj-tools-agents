@@ -63,30 +63,18 @@
    (a/request! client (caller "batches-list") {:method :get :path collection-path :query params})))
 
 (defn next-page-params
-  "params for the page after page, or nil when there is none — the SDK's
-   SyncPage.has_next_page/next_page_info: \"has_more\" false ends paging;
-   when params carried \"before_id\" paging continues backward with
-   {\"before_id\" first_id}, otherwise forward with {\"after_id\" last_id};
-   a missing cursor id ends paging. Other params (e.g. \"limit\") carry over."
+  "params for the page after page, or nil when there is none. Delegates to
+   tools.agents.anthropic/next-page-params, shared with models-list."
   [params page]
-  (let [before? (seq (str (or (get params "before_id") (get params :before_id))))
-        base    (dissoc (or params {}) "before_id" :before_id "after_id" :after_id)]
-    (when-not (false? (get page "has_more"))
-      (if before?
-        (when-let [id (get page "first_id")] (assoc base "before_id" id))
-        (when-let [id (get page "last_id")] (assoc base "after_id" id))))))
+  (a/next-page-params params page))
 
 (defn batches-list-all
   "Lazy seq of every MessageBatch across pages, fetching the next page only
    when the seq is realized that far — the SDK's auto-paging iteration over
-   `client.messages.batches.list(...)`. An empty page also ends the seq."
+   `client.messages.batches.list(...)`. An empty page also ends the seq.
+   See tools.agents.anthropic/list-all."
   ([client] (batches-list-all client nil))
-  ([client params]
-   (lazy-seq
-    (let [page  (batches-list client params)
-          data  (get page "data")
-          nextp (when (seq data) (next-page-params params page))]
-      (concat data (when nextp (batches-list-all client nextp)))))))
+  ([client params] (a/list-all #(batches-list client %) params)))
 
 (defn batches-cancel
   "POST /v1/messages/batches/{id}/cancel (no body). The batch moves to
