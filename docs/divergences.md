@@ -131,4 +131,4 @@ harness.
 
 Per-client background for these rows: [anthropic.md](anthropic.md#retries),
 [openai.md](openai.md#retries), [openai-agents.md](openai-agents.md#error-hierarchy),
-[gemini.md](gemini.md#retries).
+[gemini.md](gemini.md#retries), [typesafe.md](typesafe.md#errors-and-retries).
