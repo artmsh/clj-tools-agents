@@ -69,8 +69,26 @@ and sessions pages had **no `next_page` key at all** (environments sent
 `"next_page" nil`); `list-all` treats a missing key as the end, and the
 tests cover both. Retrieve, versions and events list of those objects
 returned 404 (`not-found`, correctly typed) because the router serves only
-objects created through it, so the event stream, event shapes and the
-writes remain mock-only. The pages on
+objects created through it.
+
+**Live round trip, 2026-10-20**, same door, JVM, account `artm.ua`:
+1. `agents-create` (`claude-haiku-5-5`, no tools), `environments-create`
+   (`cloud`) and `sessions-create` returned `agent_01…`, `env_01…` and
+   `sesn_01…`.
+2. `sessions-events-stream` was opened first, then `send-message "Say
+   hello."` was sent.
+3. `await-idle` printed one `agent.message` (`"Hello!"`) and returned the
+   idle event with `stop_reason` `{"type" "end_turn"}`.
+4. `resume-stream` listed a history of nine events, one each of
+   `user.message`, `session.status_running`, `session.thread_status_running`,
+   `span.model_request_start`, `span.model_request_end`, `agent.message`,
+   `session.usage`, `session.thread_status_idle` and `session.status_idle`.
+   `await-resumed` settled from that history with `end_turn`, without
+   waiting on the stream.
+5. `sessions-archive`, `agents-archive` and `environments-archive` succeeded.
+
+`requires_action`, `interrupt`, tool confirmation and the error stop reasons
+are still covered by the mock server only. The pages on
 budgets, webhooks, outcomes, vaults, memory stores, files, skills,
 multiagent orchestration, workflow runs and event deltas were not read for
 this pass beyond the fields the pages above cite.
