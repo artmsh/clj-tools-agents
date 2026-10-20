@@ -191,6 +191,78 @@
         (is (clojure.string/starts-with? (str (ex-message e)) "tools.agents.openai/completion-text: "))))))
 
 ;; ---------------------------------------------------------------------------
+;; tool-calls / response-tool-calls
+;; ---------------------------------------------------------------------------
+
+(defn- chat-call [id name args]
+  {"id" id "type" "function" "function" {"name" name "arguments" args}})
+
+(defn- chat-with-calls [calls]
+  {"object" "chat.completion"
+   "choices" [{"index" 0 "finish_reason" "tool_calls"
+               "message" {"role" "assistant" "content" nil "tool_calls" calls}}]})
+
+(deftest tool-calls-returns-empty-vector-when-the-model-called-nothing
+  (doseq [c [{"choices" [{"message" {"role" "assistant" "content" "hi"}}]}
+             {"choices" [{"message" {"role" "assistant" "content" "hi" "tool_calls" []}}]}
+             {} {"choices" []} {"choices" [{}]} {"choices" "nope"}]]
+    (testing (pr-str c) (is (= [] (oai/tool-calls c))))))
+
+(deftest tool-calls-one-call
+  (is (= [{:id "call_1" :name "get_weather" :arguments "{\"city\":\"Kyiv\",\"days\":[1,2]}"
+           :input {"city" "Kyiv" "days" [1 2]}}]
+         (oai/tool-calls (chat-with-calls [(chat-call "call_1" "get_weather" "{\"city\":\"Kyiv\",\"days\":[1,2]}")])))))
+
+(deftest tool-calls-several-calls-keep-order-and-skip-non-function-entries
+  (is (= [{:id "call_a" :name "a" :arguments "{}" :input {}}
+          {:id "call_b" :name "b" :arguments "{\"n\":1}" :input {"n" 1}}]
+         (oai/tool-calls (chat-with-calls [(chat-call "call_a" "a" "{}")
+                                           {"id" "call_c" "type" "custom" "custom" {"name" "c" "input" "x"}}
+                                           (chat-call "call_b" "b" "{\"n\":1}")])))))
+
+(deftest tool-calls-invalid-arguments-carry-error-not-input
+  (let [[bad good :as r] (oai/tool-calls (chat-with-calls [(chat-call "call_bad" "f" "{\"city\": Kyiv")
+                                                           (chat-call "call_ok" "f" "{}")]))]
+    (is (= 2 (count r)))
+    (is (= {:id "call_bad" :name "f" :arguments "{\"city\": Kyiv"} (dissoc bad :error)))
+    (is (not (contains? bad :input)))
+    (is (clojure.string/starts-with? (:error bad) "tools.agents.openai/read-json: "))
+    (is (= {} (:input good))))
+  (testing "a non-string \"arguments\" is an :error too"
+    (let [[e] (oai/tool-calls (chat-with-calls [(chat-call "call_n" "f" nil)]))]
+      (is (not (contains? e :input)))
+      (is (clojure.string/starts-with? (:error e) "tools.agents.openai/tool-calls: ")))))
+
+(deftest tool-calls-codec-arity-uses-the-given-codec
+  (let [{:keys [json reads]} (recording-codec)
+        codec (oai/client-codec (oai/client {:api-key "k" :json json}))]
+    (is (= [{:id "c" :name "f" :arguments "{\"a\":1}" :input {"a" 1}}]
+           (oai/tool-calls codec (chat-with-calls [(chat-call "c" "f" "{\"a\":1}")]))))
+    (is (= 1 @reads)))
+  (testing "an injected codec's failure surfaces as :error"
+    (let [codec (oai/client-codec (oai/client {:api-key "k" :json throwing-codec}))
+          [e]   (oai/response-tool-calls codec {"output" [{"type" "function_call" "call_id" "c"
+                                                           "name" "f" "arguments" "{}"}]})]
+      (is (= "tools.agents.openai/read-json: codec read boom" (:error e)))
+      (is (not (contains? e :input))))))
+
+(deftest response-tool-calls-reads-function-call-items
+  (let [resp {"object" "response"
+              "output" [{"type" "reasoning" "id" "rs_1" "summary" []}
+                        {"type" "message" "content" [{"type" "output_text" "text" "Checking."}]}
+                        {"type" "function_call" "id" "fc_1" "call_id" "call_x" "name" "get_weather"
+                         "arguments" "{\"city\":\"Oslo\"}" "status" "completed"}
+                        {"type" "function_call" "id" "fc_2" "call_id" "call_y" "name" "broken"
+                         "arguments" "{nope"}]}
+        [ok bad] (oai/response-tool-calls resp)]
+    (is (= {:id "call_x" :name "get_weather" :arguments "{\"city\":\"Oslo\"}" :input {"city" "Oslo"}} ok))
+    (is (= "call_y" (:id bad)))
+    (is (not (contains? bad :input)))
+    (is (string? (:error bad))))
+  (doseq [r [{} {"output" []} {"output" [{"type" "message" "content" []}]} {"output" "nope"}]]
+    (testing (pr-str r) (is (= [] (oai/response-tool-calls r))))))
+
+;; ---------------------------------------------------------------------------
 ;; Retry policy — pure port of openai-python's _base_client retry logic.
 ;; "now" and the RNG are injected, so nothing here sleeps or flakes.
 ;; ---------------------------------------------------------------------------
