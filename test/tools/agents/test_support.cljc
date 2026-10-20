@@ -128,11 +128,15 @@
 
    Every connection: read the request head and drain a Content-Length body,
    write `status` and `headers` with `transfer-encoding: chunked`, write each
-   String of `chunks` as one flushed chunk with `delay-ms` between them, then
-   close the socket WITHOUT the terminating zero-length chunk. Returns
+   String of `chunks` as one flushed chunk with `delay-ms` between them, wait
+   `close-delay-ms` (default 50), then close the socket WITHOUT the
+   terminating zero-length chunk. The wait keeps the EOF from arriving in
+   the same read as the last chunk: closing straight after the write let
+   the JDK client see the abort before it delivered the buffered events,
+   intermittently on the Linux CI runner. Returns
    {:port port :stop! (fn [])}; pass port 0 for an OS-assigned port, and
    :port is the bound one."
-  [port {:keys [status headers chunks delay-ms] :or {status 200 delay-ms 0}}]
+  [port {:keys [status headers chunks delay-ms close-delay-ms] :or {status 200 delay-ms 0 close-delay-ms 50}}]
   (let [ss      (java.net.ServerSocket. port 50 (java.net.InetAddress/getByName "127.0.0.1"))
         running (atom true)]
     (future
@@ -166,7 +170,8 @@
                       (.write os bs)
                       (.write os (chunk-bytes "\r\n"))
                       (.flush os)
-                      (when (pos? delay-ms) (Thread/sleep (long delay-ms)))))))))
+                      (when (pos? delay-ms) (Thread/sleep (long delay-ms)))))
+                  (when (pos? close-delay-ms) (Thread/sleep (long close-delay-ms)))))))
           (catch java.io.IOException _ nil))))
     {:port (.getLocalPort ss) :stop! (fn [] (reset! running false) (.close ss))}))
 
