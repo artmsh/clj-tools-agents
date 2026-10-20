@@ -12,4 +12,6 @@
   :test-mcp       {:extra-paths ["test" "."]
                    :main-opts   ["-m" "tools.agents.mcp.test-runner"]}
   :test-fusion    {:extra-paths ["test" "."]
-                   :main-opts   ["-m" "tools.agents.fusion.test-runner"]}}}
+                   :main-opts   ["-m" "tools.agents.fusion.test-runner"]}
+  :test-typesafe  {:extra-paths ["test" "."]
+                   :main-opts   ["-m" "tools.agents.typesafe.test-runner"]}}}

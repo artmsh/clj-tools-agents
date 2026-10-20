@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run all six suites (core + anthropic + openai + gemini + mcp + fusion) on every supported runtime.
+# Run all seven suites (core + anthropic + openai + gemini + mcp + fusion + typesafe) on every supported runtime.
 # Any failure fails the script.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -15,6 +15,7 @@ clojure -M:test-openai    || fail=1
 clojure -M:test-gemini    || fail=1
 clojure -M:test-mcp       || fail=1
 clojure -M:test-fusion    || fail=1
+clojure -M:test-typesafe  || fail=1
 
 echo
 echo "── Babashka ───────────────────────────────"
