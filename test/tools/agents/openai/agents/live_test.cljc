@@ -401,6 +401,128 @@
       (finally (stop!)))))
 
 ;; ---------------------------------------------------------------------------
+;; poll-root-turn
+;; ---------------------------------------------------------------------------
+
+(defn- with-turns-server
+  "Serve GET /v1/agents/sessions/sess_1/turns with (canned-turns (pages n))
+   on the nth hit (1-based, the last page repeating), then call
+   (f client hits)."
+  [pages f]
+  (let [hits (atom 0)
+        {:keys [port stop!]} (start-server! 0 "/v1/agents/sessions/sess_1/turns"
+                                (fn [_] (let [n (swap! hits inc)]
+                                          {:status 200 :body (canned-turns (nth pages (dec (min n (count pages)))))})))]
+    (try
+      (f (oai/client {:api-key "k" :base-url (base-url port) :max-retries 0}) hits)
+      (finally (stop!)))))
+
+(def ^:private no-sleep {:interval-ms 1 :sleep-fn (fn [_] nil)})
+
+(defn- poll-thrown [client opts]
+  (try (agents/poll-root-turn client "sess_1" opts) nil
+       (catch Exception e (ex-data e))))
+
+(def ^:private internal-error-turn
+  ;; Live shape (art/switchyard#77): failed, internal_error, null usage.
+  (str "{\"id\":\"turn_1\",\"object\":\"agent.session.turn\",\"session_id\":\"sess_1\","
+       "\"subagent_id\":null,\"status\":\"failed\",\"usage\":null,"
+       "\"error\":{\"code\":\"internal_error\",\"message\":\"An internal error occurred.\"}}"))
+
+(deftest poll-root-turn-returns-the-completed-turn
+  (with-turns-server [[] [(canned-turn "turn_1" "queued" nil)] [(canned-turn "turn_1" "in_progress" nil)]
+                      [(canned-turn "turn_1" "completed" nil)]]
+    (fn [client hits]
+      (let [turn (agents/poll-root-turn client "sess_1" no-sleep)]
+        (is (= "turn_1" (get turn "id")))
+        (is (= "completed" (get turn "status")))
+        (is (= 4 @hits))))))
+
+(deftest poll-root-turn-failed-internal-error-with-null-usage-throws-turn-failed
+  (with-turns-server [[(canned-turn "turn_1" "in_progress" nil)] [internal-error-turn]]
+    (fn [client _]
+      (let [data (poll-thrown client no-sleep)]
+        (is (= :tools.agents.openai/turn-failed (:type data)))
+        (is (= "internal_error" (get-in data [:error "code"])))
+        (is (= "failed" (get-in data [:turn "status"])))
+        (is (contains? (:turn data) "usage"))
+        (is (nil? (get-in data [:turn "usage"])))
+        (is (= [nil nil] [(:status data) (:body data)]))))))
+
+(deftest poll-root-turn-throws-the-same-ex-data-as-await-root-turn
+  (with-turns-server [[internal-error-turn] [(canned-turn "turn_1" "cancelled" nil)]]
+    (fn [client _]
+      (doseq [[event-type kw] [["agent.session.turn.failed" :tools.agents.openai/turn-failed]
+                               ["agent.session.turn.cancelled" :tools.agents.openai/turn-cancelled]]]
+        (let [polled   (poll-thrown client no-sleep)
+              streamed (try (agents/await-root-turn [{"type" event-type "turn" (:turn polled)}]) nil
+                            (catch Exception e (ex-data e)))]
+          (is (= kw (:type polled)))
+          (is (= polled (dissoc streamed :event))))))))
+
+(deftest poll-root-turn-cancelled-throws-turn-cancelled
+  (with-turns-server [[(canned-turn "turn_1" "cancelled" nil)]]
+    (fn [client _]
+      (let [data (poll-thrown client no-sleep)]
+        (is (= :tools.agents.openai/turn-cancelled (:type data)))
+        (is (= "turn_1" (get-in data [:turn "id"])))))))
+
+(deftest poll-root-turn-returns-a-waiting-turn-as-is
+  (with-turns-server [[(canned-turn "turn_1" "in_progress" nil)] [(canned-turn "turn_1" "waiting" nil)]]
+    (fn [client hits]
+      (let [turn (agents/poll-root-turn client "sess_1" no-sleep)]
+        (is (= "waiting" (get turn "status")))
+        (is (= 2 @hits))))))
+
+(deftest poll-root-turn-after-skips-the-finished-earlier-turn
+  ;; Right after send-message the previous, finished turn is still the latest.
+  (let [t1 (canned-turn "turn_1" "completed" nil)]
+    (with-turns-server [[t1] [t1] [(canned-turn "turn_2" "in_progress" nil) t1]
+                        [(canned-turn "turn_2" "completed" nil) t1]]
+      (fn [client hits]
+        (let [turn (agents/poll-root-turn client "sess_1" (assoc no-sleep :after "turn_1"))]
+          (is (= "turn_2" (get turn "id")))
+          (is (= 4 @hits)))))))
+
+(deftest poll-root-turn-times-out-with-the-last-turn-seen
+  (with-turns-server [[(canned-turn "turn_1" "in_progress" nil)]]
+    (fn [client hits]
+      (let [clock  (atom 0)
+            sleeps (atom [])
+            data   (poll-thrown client {:interval-ms 100 :timeout-ms 250
+                                        :sleep-fn (fn [ms] (swap! sleeps conj ms) (swap! clock + ms))
+                                        :now-fn   #(deref clock)})]
+        (is (= :tools.agents.openai/poll-timeout (:type data)))
+        (is (= "in_progress" (get-in data [:turn "status"])))
+        (is (= 250 (:timeout-ms data)))
+        (is (= [100 100 100] @sleeps))
+        (is (= 4 @hits))))))
+
+(deftest poll-root-turn-timeout-defaults-to-the-client-and-nil-is-none
+  (with-turns-server [[(canned-turn "turn_1" "in_progress" nil)]]
+    (fn [client _]
+      (let [clock (atom 0)
+            opts  {:interval-ms 100000 :sleep-fn #(swap! clock + %) :now-fn #(deref clock)}]
+        (is (= 600000 (:timeout-ms (poll-thrown client opts))))
+        (is (= 5000 (:timeout-ms (poll-thrown (assoc client :timeout-ms 5000) opts))))
+        (is (= 600000 (:timeout-ms (poll-thrown (dissoc client :timeout-ms) opts))) "a client map without the key")
+        (testing ":timeout-ms nil keeps polling past the client's deadline"
+          (let [n    (atom 0)
+                stop (fn [_] (when (> (swap! n inc) 10) (throw (ex-info "stop" {:type ::stopped}))))]
+            (is (= ::stopped (:type (poll-thrown (assoc client :timeout-ms 5000)
+                                                 (assoc opts :timeout-ms nil
+                                                             :sleep-fn #(do (stop %) (swap! clock + %)))))))))))))
+
+(deftest poll-root-turn-after-with-no-newer-turn-times-out-with-nil-turn
+  (with-turns-server [[(canned-turn "turn_1" "completed" nil)]]
+    (fn [client _]
+      (let [clock (atom 0)
+            data  (poll-thrown client {:after "turn_1" :interval-ms 10 :timeout-ms 20
+                                       :sleep-fn #(swap! clock + %) :now-fn #(deref clock)})]
+        (is (= :tools.agents.openai/poll-timeout (:type data)))
+        (is (nil? (:turn data)))))))
+
+;; ---------------------------------------------------------------------------
 ;; environments-retrieve
 ;; ---------------------------------------------------------------------------
 
@@ -512,7 +634,7 @@
 ;; ---------------------------------------------------------------------------
 
 (deftest example-sandbox-task-runs-against-mock-server
-  (let [session-hits (atom 0)
+  (let [turn-hits (atom 0)
         {:keys [port stop!]}
         (start-server! 0 "/v1/agents/sessions"
           (fn [{:keys [method path] :as req}]
@@ -521,23 +643,23 @@
               {:status 200 :body (canned-session "sess_1" "in_progress")}
 
               (and (= method "GET") (= path "/v1/agents/sessions/sess_1"))
-              (let [n (swap! session-hits inc)]
-                {:status 200 :body (canned-session "sess_1" (if (< n 3) "in_progress" "idle"))})
+              {:status 200 :body (canned-session "sess_1" "idle")}
 
               (and (= method "GET") (= path "/v1/agents/sessions/sess_1/items"))
               {:status 200 :body (canned-items "here is your directory tree")}
 
               (and (= method "GET") (= path "/v1/agents/sessions/sess_1/turns"))
-              {:status 200 :body (canned-turns [(canned-turn "turn_1" "completed" nil)])}
+              (let [n (swap! turn-hits inc)]
+                {:status 200 :body (canned-turns [(canned-turn "turn_1" (if (< n 3) "in_progress" "completed") nil)])})
 
               :else {:status 404 :body "{}"})))]
     (try
       (let [client (oai/client {:api-key "k" :base-url (base-url port)})
-            result (ex-task/run-example client {:interval-ms 1 :max-attempts 10 :sleep-fn (fn [_] nil)})]
+            result (ex-task/run-example client {:interval-ms 1 :sleep-fn (fn [_] nil)})]
         (is (= "idle" (:status result)))
         (is (= "completed" (get-in result [:turn "status"])))
         (is (= "here is your directory tree" (:output result)))
-        (is (= 3 @session-hits)))
+        (is (= 3 @turn-hits)))
       (finally (stop!)))))
 
 (deftest example-sandbox-task-surfaces-a-failed-turn-behind-an-idle-session
@@ -563,7 +685,7 @@
               :else {:status 404 :body "{}"})))]
     (try
       (let [client (oai/client {:api-key "k" :base-url (base-url port)})
-            result (ex-task/run-example client {:interval-ms 1 :max-attempts 10 :sleep-fn (fn [_] nil)})]
+            result (ex-task/run-example client {:interval-ms 1 :sleep-fn (fn [_] nil)})]
         (is (= "idle" (:status result)))
         (is (= "" (:output result)))
         (is (= "failed" (get-in result [:turn "status"])))
@@ -596,7 +718,7 @@
               :else {:status 404 :body "{}"})))]
     (try
       (let [client (oai/client {:api-key "k" :base-url (base-url port)})
-            result (ex-task/run-example client {:interval-ms 1 :max-attempts 10 :sleep-fn (fn [_] nil)})]
+            result (ex-task/run-example client {:interval-ms 1 :sleep-fn (fn [_] nil)})]
         (is (= 3 @turn-hits))
         (is (= "turn_1" (get-in result [:turn "id"])))
         (is (= "failed" (get-in result [:turn "status"]))))
@@ -610,16 +732,19 @@
               (and (= method "POST") (= path "/v1/agents/sessions"))
               {:status 200 :body (canned-session "sess_1" "in_progress")}
 
-              (and (= method "GET") (= path "/v1/agents/sessions/sess_1"))
-              {:status 200 :body (canned-session "sess_1" "in_progress")}  ;; never finishes
+              (and (= method "GET") (= path "/v1/agents/sessions/sess_1/turns"))
+              {:status 200 :body (canned-turns [(canned-turn "turn_1" "in_progress" nil)])}  ;; never finishes
 
               :else {:status 404 :body "{}"})))]
     (try
       (let [client (oai/client {:api-key "k" :base-url (base-url port)})
-            e (try (ex-task/run-example client {:interval-ms 1 :max-attempts 3 :sleep-fn (fn [_] nil)})
+            clock  (atom 0)
+            e (try (ex-task/run-example client {:interval-ms 10 :timeout-ms 30
+                                                :sleep-fn #(swap! clock + %) :now-fn #(deref clock)})
                    nil (catch Exception e e))]
         (is (some? e))
-        (is (= ::ex-task/poll-timeout (:type (ex-data e)))))
+        (is (= :tools.agents.openai/poll-timeout (:type (ex-data e))))
+        (is (= "in_progress" (get-in (ex-data e) [:turn "status"]))))
       (finally (stop!)))))
 
 (deftest example-self-hosted-runs-against-mock-server

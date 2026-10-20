@@ -164,19 +164,19 @@ shown only as SDK code and is out of scope; `send-message` covers input.
   (agents/sessions-create-stream client {"environment" {"type" "none"} "input" "Say hi."}))
 
 ;; Or poll the turn, not the session: a failed turn also leaves the session
-;; "idle", and the session can settle before the turn list shows a finished
-;; turn. (A turn "waiting" on a function result never finishes on its own;
-;; see the example's poll-until-done for that case.)
-(defn wait-for-turn [client session-id]
-  (loop []
-    (let [turn (agents/latest-root-turn (agents/sessions-turns-list client session-id))]
-      (if (agents/turn-finished? turn)
-        turn
-        (do (Thread/sleep 500) (recur))))))
+;; "idle" with a nil "error", and the session can settle before the turn list
+;; shows a finished turn. poll-root-turn throws what await-root-turn throws
+;; (turn-failed with :turn/:error, turn-cancelled), plus poll-timeout past
+;; :timeout-ms (default the client's). A "waiting" turn comes back as is:
+;; answer its required_actions with send-tool-result and poll again.
+(agents/poll-root-turn client (get session "id"))   ; first turn of a new session
 
-(let [turn (wait-for-turn client (get session "id"))]
-  (when-not (= "completed" (get turn "status"))
-    (throw (ex-info "turn did not complete" {:turn turn}))))
+;; A follow-up: note the latest root turn first, or the poll returns that
+;; finished turn before the new one starts.
+(let [sid   (get session "id")
+      after (get (agents/latest-root-turn (agents/sessions-turns-list client sid)) "id")]
+  (agents/send-message client sid "Now add a --depth flag.")
+  (agents/poll-root-turn client sid {:after after :interval-ms 1000}))
 
 ;; Pull the assistant's final text out of the session's saved items.
 (-> (agents/sessions-items-list client (get session "id") {"order" "asc"})
@@ -217,9 +217,9 @@ shown only as SDK code and is out of scope; `send-message` covers input.
   (agents/sessions-artifacts-delete client sid (get artifact "id")))
 ```
 
-See `examples/openai/agents_sandbox_task.clj` for the complete polling loop
-(as a reusable `poll-until-done`, with an injectable sleep function so the
-test suite runs it instantly against a mock server) and
+See `examples/openai/agents_sandbox_task.clj` for the complete polling flow
+(`poll-root-turn`, with injectable `:sleep-fn`/`:now-fn` so the test suite
+runs it instantly against a mock server) and
 `examples/openai/agents_self_hosted.clj` for the self-hosted sandbox flow.
 
 ## Design notes
@@ -287,6 +287,7 @@ by the caller as each row says.
 | `client.beta.agents.sessions.events.stream(session_id)` — `GET /v1/agents/sessions/{session_id}/events?stream=true` | `(sessions-events-stream client session-id)` / `(sessions-events-stream client session-id params)` | `Accept: text/event-stream` + `?stream=true`. Request sent at call time; retries and HTTP errors before the first byte, typed as every other method. Events are the decoded JSON maps, verbatim (including `error` events). |
 | the events guide's `stream_session` helper (docs code, not an SDK method) | `(await-root-turn events)` / `(await-root-turn events {:on-event f})` | Reduces until the root turn's `agent.session.turn.completed` and returns that event; throws `turn-failed`, `turn-cancelled`, `session-failed`, `stream-error`, `stream-truncated`. |
 | *(no SDK helper)* | `(root-turn-finished? event)` | Pure: root (`subagent_id` nil) `turn.completed`/`.failed`/`.cancelled`. |
+| *(no SDK helper)* | `(poll-root-turn client session-id)` / `(poll-root-turn client session-id opts)` | Polls `sessions-turns-list` until the root turn newer than `:after` is `completed` (returned) or `waiting` (returned as is); throws `turn-failed` / `turn-cancelled` with `await-root-turn`'s ex-data minus `:event`, or `poll-timeout` (`:turn`, `:timeout-ms`). opts `:after`, `:interval-ms` (500), `:timeout-ms` (client's; nil = none), `:sleep-fn`, `:now-fn`. |
 
 ### Credentials & headers
 
@@ -400,9 +401,21 @@ connected, restore state by `item_id`, apply buffered updates for items not
 yet final, then resume. `output_text.done` replaces a partial delta buffer.
 This library does not automate that.
 
-Polling remains available and needs no open connection. Poll
-`sessions-retrieve`'s `"status"` until it leaves `"created"`/`"in_progress"`,
-then read the turn:
+Polling remains available and needs no open connection. Poll the turn,
+not the session: `poll-root-turn` reads `sessions-turns-list` every
+`:interval-ms` until the root turn settles, and throws the ex-info
+`await-root-turn` throws for the same turn (without `:event`):
+
+| root turn `"status"` | result |
+|---|---|
+| `"completed"` | returned |
+| `"waiting"` (blocked on `required_actions`) | returned as is; answer with `send-tool-result`, poll again |
+| `"failed"` | throws `:tools.agents.openai/turn-failed`, `:turn`, `:error` (turn.error) |
+| `"cancelled"` | throws `:tools.agents.openai/turn-cancelled`, `:turn` |
+| none newer than `:after`, `"queued"`, `"in_progress"` | keeps polling |
+| `:timeout-ms` passed (default the client's; nil = none) | throws `:tools.agents.openai/poll-timeout`, `:turn` (last seen, or nil), `:timeout-ms` |
+
+All carry `:status nil :body nil`. The turn the poll reads:
 
 ```clojure
 (-> (agents/sessions-turns-list client session-id)
@@ -425,12 +438,12 @@ Two polling pitfalls follow:
 
 - **Check the turn, not just the session.** `turn-finished?` is true for
   `"completed"`, `"failed"` and `"cancelled"`; only `"completed"` is success.
-  `examples/openai/agents_sandbox_task.clj`'s `run-example` returns the turn
-  with the output.
+  `poll-root-turn` throws on the other two. `examples/openai/agents_sandbox_task.clj`'s
+  `run-example` returns the turn with the output.
 - **Follow-up input races the status.** Right after `send-message`, an idle
-  session can still read `"idle"` before the new turn starts. Record
-  `latest-root-turn`'s `"id"` before sending, then poll `sessions-turns-list`
-  until a root turn with a different id is `turn-finished?`.
+  session can still read `"idle"` before the new turn starts, and the
+  previous turn is still the latest. Record `latest-root-turn`'s `"id"`
+  before sending and pass it to `poll-root-turn` as `:after`.
 
 Items (`sessions-items-list`) carry the output of a completed turn. For a session that needs a function result or a
 self-hosted environment connection mid-turn, `"requires_action"` plus the
@@ -580,8 +593,12 @@ and keyword-keyed), a missing-credentials guard on a hand-built client map,
 and both `examples/openai/agents_*.clj` files run end-to-end against the mock
 server — including the live no-credits shape (session `"idle"`, items holding
 only the input, the turn `"failed"` with `credit_balance_exhausted`) surfacing
-through `run-example`'s `:turn`, and the polling example's timeout path, with `sleep-fn`
-injected so none of it costs real wall-clock.
+through `run-example`'s `:turn`, and the polling example's timeout path, with `:sleep-fn`
+and `:now-fn` injected so none of it costs real wall-clock. `poll-root-turn`
+has its own mock-server tests: completed, failed (`internal_error`, null
+`"usage"`), cancelled, waiting, `:after` skipping the finished earlier turn,
+timeout (explicit, client default, nil), and ex-data parity with
+`await-root-turn`.
 
 One test in that file hits the real API:
 `agents-crud-round-trip-against-the-real-api` runs create → retrieve →
