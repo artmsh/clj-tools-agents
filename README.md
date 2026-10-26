@@ -19,7 +19,7 @@ one `tools.agents.*` namespace root instead of two `corevector.*` ones.
 | Anthropic Messages API | `tools.agents.anthropic` (+ `.batches`, `.visualize`, `.spec`) | [docs/anthropic.md](docs/anthropic.md) |
 | OpenAI Responses, Chat Completions & Decisions APIs | `tools.agents.openai` | [docs/openai.md](docs/openai.md) |
 | OpenAI Agents API (beta) — managed sessions, turns, subagents, OpenAI-hosted & self-hosted sandboxes, environment templates, vaults & credentials | `tools.agents.openai.agents` | [docs/openai-agents.md](docs/openai-agents.md) |
-| Claude Managed Agents (beta) — agents, environments, sessions, session event stream, `await-idle`, reconnect | `tools.agents.anthropic.agents` | [docs/anthropic-agents.md](docs/anthropic-agents.md) |
+| Claude Managed Agents (beta) — agents, environments, vault credentials, sessions, session event stream, `await-idle`, reconnect | `tools.agents.anthropic.agents` | [docs/anthropic-agents.md](docs/anthropic-agents.md) |
 | Gemini Developer API | `tools.agents.gemini` | [docs/gemini.md](docs/gemini.md) |
 | TypeSafe System One — typed questions answered with probabilities (also Experiential Labs' `jev-latest`) | `tools.agents.typesafe` | [docs/typesafe.md](docs/typesafe.md) |
 | Model Context Protocol, revision 2026-07-28 — server, client, stdio & Streamable HTTP | `tools.agents.mcp` (+ `.server`, `.client`, `.stdio`, `.http`) | [docs/mcp.md](docs/mcp.md) |

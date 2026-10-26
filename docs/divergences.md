@@ -116,7 +116,7 @@ HTTP-level rows of the main table apply per provider.
 | contract | openai.agents | anthropic.agents |
 |---|---|---|
 | beta header | `OpenAI-Beta: agents=v1` | `anthropic-beta: managed-agents-2026-04-01`, joined into the client's `:betas` (so with `oauth-2025-04-20` on a Bearer client) |
-| path root | `{base-url}/agents/…` (vaults at `/vaults`) | `/v1/agents`, `/v1/environments`, `/v1/sessions` side by side; events endpoints add `?beta=true` as the guide's `curl` does |
+| path root | `{base-url}/agents/…` (vaults at `/vaults`) | `/v1/agents`, `/v1/environments`, `/v1/vaults/{vault_id}/credentials`, `/v1/sessions` side by side; events endpoints add `?beta=true` as the guide's `curl` does |
 | saved agent | create/retrieve/update/list/**delete**; update replaces `metadata` | create/retrieve/update/list/**archive** (no delete), versioned: every change is a new `version`, `version` on update is optimistic concurrency (409), `metadata` merges per key |
 | environment | OpenAI-hosted status (`environments-retrieve`) plus reusable templates | a first-class resource: create/retrieve/update/list/delete/archive; a session names it by `environment_id` |
 | session config | `sessions-create` takes an inline `agent` or `agent_id`, `environment`, `input` | `sessions-create` takes `agent` (id, pinned `{"type" "agent" "version" n}`, or `agent_with_overrides`), `environment_id`, `initial_events`, `budget` |
