@@ -2,8 +2,8 @@
 
 A pure-Clojure client for [Claude Managed Agents](https://platform.claude.com/docs/en/managed-agents/overview)
 (beta, header `managed-agents-2026-04-01`), Anthropic's hosted agent
-harness: agents, environments, sessions and the session event stream,
-named after anthropic-sdk-python's `client.beta.{agents,environments,sessions}`
+harness: agents, environments, vault credentials, sessions and the session event stream,
+named after anthropic-sdk-python's `client.beta.{agents,environments,vaults.credentials,sessions}`
 tree.
 
 **Sibling of [tools.agents.anthropic](anthropic.md), not a peer library.**
@@ -51,6 +51,14 @@ are inferred and marked as such in the code: the SSE frame layout of
 decoded event JSON) and an in-stream error frame, which is assumed to follow
 the Messages API's `event: error` / `{"type":"error","error":{...}}` shape.
 
+Vault credential methods were added on **2026-10-26**, ported from
+[anthropic-sdk-python's `resources/beta/vaults/credentials.py`](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/resources/beta/vaults/credentials.py)
+and checked against the
+[vault credentials API reference](https://platform.claude.com/docs/en/api/beta/vaults/credentials/create).
+They use the same Managed Agents beta header, with no `beta=true` query
+parameter. Vault credentials are covered by the local mock server on both
+runtimes; they have not been exercised against the live API.
+
 **Live read-only check, 2026-10-20**, through the gateway's Managed Agents
 door (art/switchyard#99; `x-switchyard-provider: anthropic`, Bearer, so the
 request carried `anthropic-beta: oauth-2025-04-20,managed-agents-2026-04-01`),
@@ -89,7 +97,7 @@ objects created through it.
 
 `requires_action`, `interrupt`, tool confirmation and the error stop reasons
 are still covered by the mock server only. The pages on
-budgets, webhooks, outcomes, vaults, memory stores, files, skills,
+budgets, webhooks, outcomes, memory stores, files, skills,
 multiagent orchestration, workflow runs and event deltas were not read for
 this pass beyond the fields the pages above cite.
 
@@ -109,6 +117,13 @@ this pass beyond the fields the pages above cite.
 | `environments-list` / `-list-all` | GET | `/v1/environments` | environments; reference |
 | `environments-delete` | DELETE | `/v1/environments/{environment_id}` | environments; reference |
 | `environments-archive` | POST | `/v1/environments/{environment_id}/archive` | environments; reference |
+| `vaults-credentials-create` | POST | `/v1/vaults/{vault_id}/credentials` | SDK; vault credentials reference |
+| `vaults-credentials-retrieve` | GET | `/v1/vaults/{vault_id}/credentials/{credential_id}` | SDK; vault credentials reference |
+| `vaults-credentials-update` | POST | `/v1/vaults/{vault_id}/credentials/{credential_id}` | SDK; vault credentials reference |
+| `vaults-credentials-list` / `-list-all` | GET | `/v1/vaults/{vault_id}/credentials` | SDK; vault credentials reference |
+| `vaults-credentials-delete` | DELETE | `/v1/vaults/{vault_id}/credentials/{credential_id}` | SDK; vault credentials reference |
+| `vaults-credentials-archive` | POST | `/v1/vaults/{vault_id}/credentials/{credential_id}/archive` | SDK; vault credentials reference |
+| `vaults-credentials-mcp-oauth-validate` | POST | `/v1/vaults/{vault_id}/credentials/{credential_id}/mcp_oauth_validate` | SDK; vault credentials reference |
 | `sessions-create` | POST | `/v1/sessions` | sessions; reference |
 | `sessions-retrieve` | GET | `/v1/sessions/{session_id}` | session-operations; reference |
 | `sessions-update` | POST | `/v1/sessions/{session_id}` | session-operations; reference |
@@ -122,8 +137,10 @@ this pass beyond the fields the pages above cite.
 Documented but not implemented: none of the endpoints on the pages read.
 Agents have no delete (the reference page 404s; archive is the documented
 end of an agent's life). Pages not read (scheduled deployments, memory
-stores, vaults, files, skills, webhooks, session threads, workflow runs)
+stores, files, skills, webhooks, session threads, workflow runs)
 document further endpoints; they are out of scope until someone reads them.
+Parent vault CRUD is also outside this port's scope; credential calls take
+an existing vault id.
 
 Request maps pass through to JSON verbatim, string keys, snake_case. Ids are
 URL-encoded into one path segment, and an empty or non-string id throws
@@ -185,6 +202,57 @@ answering:
     (ma/send-custom-tool-result client sid {:custom-tool-use-id id :content (run-tool id)}))
   (ma/await-idle next))
 ```
+
+## Vault credentials
+
+`vaults-credentials-*` functions take `client`, `vault-id`, then
+`credential-id` where applicable, followed by the request or query map.
+Create and update pass `auth` through verbatim: `static_bearer` stores a
+token and MCP server URL, `mcp_oauth` stores an access token and optional
+refresh configuration, and `environment_variable` stores a secret name,
+value and networking configuration. The API omits secret values from
+responses; the client returns the response map unchanged.
+
+```clojure
+(def credential
+  (ma/vaults-credentials-create client "vlt_..."
+    {"display_name" "My MCP server"
+     "auth" {"type" "static_bearer"
+             "mcp_server_url" "https://mcp.example.com"
+             "token" "my-api-token"}}))
+
+(ma/vaults-credentials-update client "vlt_..." (get credential "id")
+  {"display_name" "Updated name" "metadata" {"team" "tools" "old-key" nil}})
+
+(ma/vaults-credentials-list-all client "vlt_..."
+  {"include_archived" false "limit" 100})
+```
+
+Update preserves omitted fields, merges metadata per key (`nil` deletes a
+key), and cannot change the credential's auth type. `delete` returns
+`{"id" "vcrd_..." "type" "vault_credential_deleted"}`; `archive` returns
+the credential with `archived_at` set. For MCP OAuth credentials,
+`vaults-credentials-mcp-oauth-validate` live-probes the configured MCP server
+and returns a `vault_credential_validation` map, including `status`
+(`valid`, `invalid`, `unknown`), `has_refresh_token`, `mcp_probe`, `refresh`
+and `validated_at`.
+
+Every credential function accepts a final optional `{:workspace-id
+"wrkspc_..."}` options map, corresponding to the SDK's `workspace_id`.
+It sends `anthropic-workspace-id`, overriding a profile workspace for that
+call. List and list-all keep query parameters separate from these options;
+pass `nil` for the query map when only selecting a workspace:
+
+```clojure
+(ma/vaults-credentials-retrieve client "vlt_..." "vcrd_..."
+  {:workspace-id "wrkspc_..."})
+(ma/vaults-credentials-list-all client "vlt_..." nil
+  {:workspace-id "wrkspc_..."})
+```
+
+Client `:betas`, timeouts, `:http`, `:json`, authentication and retry policy
+apply as usual. `list-all` preserves the query filters and workspace on
+every page and follows `next_page` lazily.
 
 ## Streaming, await-idle and reconnect
 
@@ -276,7 +344,9 @@ turn outcomes are `:tools.agents.anthropic/<name>` keywords, listed above.
 ## Testing
 
 `test/tools/agents/anthropic/agents_test.cljc` (resources, headers, paging,
-helpers) and `agents_stream_test.cljc` (stream, `await-idle`, the
+helpers), `vault_credentials_test.cljc` (all seven credential methods,
+workspace selection, auth maps, nested ids, cursor paging and HTTP errors)
+and `agents_stream_test.cljc` (stream, `await-idle`, the
 `requires_action` round trip with two blocking ids, `resume-stream`
 dropping duplicates) run against `tools.agents.test-support/start-server!`
 in the anthropic suite on both runtimes:
