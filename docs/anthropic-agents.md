@@ -2,8 +2,8 @@
 
 A pure-Clojure client for [Claude Managed Agents](https://platform.claude.com/docs/en/managed-agents/overview)
 (beta, header `managed-agents-2026-04-01`), Anthropic's hosted agent
-harness: agents, environments, vault credentials, sessions and the session event stream,
-named after anthropic-sdk-python's `client.beta.{agents,environments,vaults.credentials,sessions}`
+harness: agents, environments, vaults, credentials, sessions and the session event stream,
+named after anthropic-sdk-python's `client.beta.{agents,environments,vaults,sessions}`
 tree.
 
 **Sibling of [tools.agents.anthropic](anthropic.md), not a peer library.**
@@ -117,6 +117,12 @@ this pass beyond the fields the pages above cite.
 | `environments-list` / `-list-all` | GET | `/v1/environments` | environments; reference |
 | `environments-delete` | DELETE | `/v1/environments/{environment_id}` | environments; reference |
 | `environments-archive` | POST | `/v1/environments/{environment_id}/archive` | environments; reference |
+| `vaults-create` | POST | `/v1/vaults` | SDK vaults.py; [vaults](anthropic-vaults.md) |
+| `vaults-retrieve` | GET | `/v1/vaults/{vault_id}` | SDK vaults.py; [vaults](anthropic-vaults.md) |
+| `vaults-update` | POST | `/v1/vaults/{vault_id}` | SDK vaults.py; [vaults](anthropic-vaults.md) |
+| `vaults-list` / `-list-all` | GET | `/v1/vaults` | SDK vaults.py; [vaults](anthropic-vaults.md) |
+| `vaults-delete` | DELETE | `/v1/vaults/{vault_id}` | SDK vaults.py; [vaults](anthropic-vaults.md) |
+| `vaults-archive` | POST | `/v1/vaults/{vault_id}/archive` | SDK vaults.py; [vaults](anthropic-vaults.md) |
 | `vaults-credentials-create` | POST | `/v1/vaults/{vault_id}/credentials` | SDK; vault credentials reference |
 | `vaults-credentials-retrieve` | GET | `/v1/vaults/{vault_id}/credentials/{credential_id}` | SDK; vault credentials reference |
 | `vaults-credentials-update` | POST | `/v1/vaults/{vault_id}/credentials/{credential_id}` | SDK; vault credentials reference |
@@ -139,8 +145,9 @@ Agents have no delete (the reference page 404s; archive is the documented
 end of an agent's life). Pages not read (scheduled deployments, memory
 stores, files, skills, webhooks, session threads, workflow runs)
 document further endpoints; they are out of scope until someone reads them.
-Parent vault CRUD is also outside this port's scope; credential calls take
-an existing vault id.
+Parent vault create/retrieve/update/list/delete/archive and `vaults-list-all`
+are implemented too (#62); see [Vaults and credentials](anthropic-vaults.md)
+for the complete SDK parity table, request options and session attachment.
 
 Request maps pass through to JSON verbatim, string keys, snake_case. Ids are
 URL-encoded into one path segment, and an empty or non-string id throws
@@ -204,6 +211,9 @@ answering:
 ```
 
 ## Vault credentials
+
+See [Vaults and credentials](anthropic-vaults.md) for parent vault operations
+and the additional per-call transport options shared by both resources.
 
 `vaults-credentials-*` functions take `client`, `vault-id`, then
 `credential-id` where applicable, followed by the request or query map.
