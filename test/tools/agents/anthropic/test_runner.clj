@@ -12,6 +12,7 @@
             tools.agents.anthropic.spec-test
             tools.agents.anthropic.stream-test
             tools.agents.anthropic.vault-credentials-test
+            tools.agents.anthropic.vaults-test
             tools.agents.anthropic.visualize-test))
 
 (def suites
@@ -26,6 +27,7 @@
    'tools.agents.anthropic.spec-test
    'tools.agents.anthropic.stream-test
    'tools.agents.anthropic.vault-credentials-test
+   'tools.agents.anthropic.vaults-test
    'tools.agents.anthropic.visualize-test])
 
 (defn -main [& _]

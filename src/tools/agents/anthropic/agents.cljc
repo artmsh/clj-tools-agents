@@ -1,8 +1,8 @@
 (ns tools.agents.anthropic.agents
   "A pure-Clojure client for Claude Managed Agents (beta), Anthropic's hosted
-   agent harness: agents, environments, vault credentials, sessions and the
+   agent harness: agents, environments, vaults, credentials, sessions and the
    session event stream, named after anthropic-sdk-python's `client.beta.{agents,
-   environments,vaults.credentials,sessions}` tree. See
+   environments,vaults,sessions}` tree. See
    https://platform.claude.com/docs/en/managed-agents/overview.
 
    SIBLING OF tools.agents.anthropic, NOT A PEER LIBRARY: this namespace takes
@@ -35,6 +35,7 @@
      - Agents: create, retrieve, update, list, list versions, archive.
        (No delete: the reference has no agents delete page.)
      - Environments: create, retrieve, update, list, delete, archive.
+     - Vaults: create, retrieve, update, list, delete, archive.
      - Vault credentials: create, retrieve, update, list, delete, archive,
        MCP OAuth validation (anthropic-sdk-python beta/vaults/credentials.py,
        checked against the API reference on 2026-10-26).
@@ -116,22 +117,97 @@
                (list-all list-page-fn (assoc (dissoc (or params {}) :page) "page" cur)))))))
 
 ;; ---------------------------------------------------------------------------
-;; Vault credentials — client.beta.vaults.credentials
-;; Source: anthropic-sdk-python resources/beta/vaults/credentials.py and
+;; Vaults and credentials — client.beta.vaults{,.credentials}
+;; Source: anthropic-sdk-python @ 202db72c87d7c6eaa72129c67ce67fd343a3a20c,
+;; resources/beta/vaults/{vaults,credentials}.py (2026-10-26), and
 ;; api/beta/vaults/credentials/{create,retrieve,update,list,delete,archive,mcp_oauth_validate}.
 ;; ---------------------------------------------------------------------------
 
+(defn- vault-path [fn-name vault-id]
+  (str "/v1/vaults/" (id-segment fn-name "vault" vault-id)))
+
 (defn- vault-credentials-path
   ([fn-name vault-id]
-   (str "/v1/vaults/" (id-segment fn-name "vault" vault-id) "/credentials"))
+   (str (vault-path fn-name vault-id) "/credentials"))
   ([fn-name vault-id credential-id]
    (str (vault-credentials-path fn-name vault-id) "/"
         (id-segment fn-name "credential" credential-id))))
 
-(defn- send-credential-request! [client fn-name request {:keys [workspace-id]}]
+(defn- merge-query [& maps]
+  ;; Keyword and string spellings address the same wire parameter. Normalize
+  ;; before merging so an extra query override cannot send two page cursors.
+  (apply merge (for [m maps]
+                 (into {} (for [[k v] m]
+                            [(if (or (keyword? k) (symbol? k)) (name k) (str k)) v])))))
+
+(defn- send-vault-request! [client fn-name request opts]
   (send-request! client fn-name
-                 (cond-> request
-                   (some? workspace-id) (assoc :headers {"anthropic-workspace-id" workspace-id}))))
+                 (merge (select-keys opts [:as :timeout-ms :connect-timeout-ms])
+                        request
+                        {:query (merge-query (:query request) (:query opts))
+                         :headers (merge (when-some [ws (:workspace-id opts)]
+                                           {"anthropic-workspace-id" ws})
+                                         (:headers opts))})))
+
+(defn vaults-create
+  "POST /v1/vaults. request: required display_name (1–255 chars), optional
+   metadata. Returns a vault (id vlt_..., type vault, timestamps, metadata).
+   All vault and credential calls accept final opts: :workspace-id (header),
+   :headers (extra lower-case headers), :query (extra query parameters),
+   :timeout-ms, :connect-timeout-ms, :as (:json, :response or :stream, as in
+   anthropic/request!). Extra headers/query override generated ones.
+   List-all helpers always decode JSON and advance their own page cursor."
+  ([client request] (vaults-create client request nil))
+  ([client request opts]
+   (send-vault-request! client "vaults-create" {:method :post :path "/v1/vaults" :body request} opts)))
+
+(defn vaults-retrieve
+  "GET /v1/vaults/{vault_id}. Returns the vault."
+  ([client vault-id] (vaults-retrieve client vault-id nil))
+  ([client vault-id opts]
+   (send-vault-request! client "vaults-retrieve"
+                        {:method :get :path (vault-path "vaults-retrieve" vault-id)} opts)))
+
+(defn vaults-update
+  "POST /v1/vaults/{vault_id}. request: optional display_name and metadata.
+   Metadata patches upsert strings, delete nil keys and preserve omitted
+   keys. Returns the updated vault."
+  ([client vault-id request] (vaults-update client vault-id request nil))
+  ([client vault-id request opts]
+   (send-vault-request! client "vaults-update"
+                        {:method :post :path (vault-path "vaults-update" vault-id) :body request} opts)))
+
+(defn vaults-list
+  "GET /v1/vaults — one page, {data [...] next_page cursor-or-nil}.
+   params: include_archived (default false), limit (default 20, max 100),
+   page (a previous next_page). Wire keys are snake_case."
+  ([client] (vaults-list client nil))
+  ([client params] (vaults-list client params nil))
+  ([client params opts]
+   (send-vault-request! client "vaults-list" {:method :get :path "/v1/vaults" :query params} opts)))
+
+(defn vaults-list-all
+  "Lazy seq of every vault; follows next_page, retaining filters and opts.
+   Stops at an absent/null cursor or an empty page."
+  ([client] (vaults-list-all client nil))
+  ([client params] (vaults-list-all client params nil))
+  ([client params opts]
+   (list-all #(vaults-list client % (dissoc opts :as :query))
+             (merge-query params (:query opts)))))
+
+(defn vaults-delete
+  "DELETE /v1/vaults/{vault_id}. Returns {id ... type vault_deleted}."
+  ([client vault-id] (vaults-delete client vault-id nil))
+  ([client vault-id opts]
+   (send-vault-request! client "vaults-delete"
+                        {:method :delete :path (vault-path "vaults-delete" vault-id)} opts)))
+
+(defn vaults-archive
+  "POST /v1/vaults/{vault_id}/archive, no body. Returns the vault."
+  ([client vault-id] (vaults-archive client vault-id nil))
+  ([client vault-id opts]
+   (send-vault-request! client "vaults-archive"
+                        {:method :post :path (str (vault-path "vaults-archive" vault-id) "/archive")} opts)))
 
 (defn vaults-credentials-create
   "POST /v1/vaults/{vault_id}/credentials — `client.beta.vaults.credentials.create`.
@@ -143,18 +219,18 @@
    The same opts apply to every vaults-credentials-* function."
   ([client vault-id request] (vaults-credentials-create client vault-id request nil))
   ([client vault-id request opts]
-   (send-credential-request! client "vaults-credentials-create"
-                             {:method :post :path (vault-credentials-path "vaults-credentials-create" vault-id)
-                              :body request} opts)))
+   (send-vault-request! client "vaults-credentials-create"
+                        {:method :post :path (vault-credentials-path "vaults-credentials-create" vault-id)
+                         :body request} opts)))
 
 (defn vaults-credentials-retrieve
   "GET /v1/vaults/{vault_id}/credentials/{credential_id}. Returns the
    credential without its secret fields. Optional opts: :workspace-id."
   ([client vault-id credential-id] (vaults-credentials-retrieve client vault-id credential-id nil))
   ([client vault-id credential-id opts]
-   (send-credential-request! client "vaults-credentials-retrieve"
-                             {:method :get :path (vault-credentials-path "vaults-credentials-retrieve" vault-id credential-id)}
-                             opts)))
+   (send-vault-request! client "vaults-credentials-retrieve"
+                        {:method :get :path (vault-credentials-path "vaults-credentials-retrieve" vault-id credential-id)}
+                        opts)))
 
 (defn vaults-credentials-update
   "POST /v1/vaults/{vault_id}/credentials/{credential_id}. request may
@@ -163,9 +239,9 @@
    key). Returns the credential. Optional opts: :workspace-id."
   ([client vault-id credential-id request] (vaults-credentials-update client vault-id credential-id request nil))
   ([client vault-id credential-id request opts]
-   (send-credential-request! client "vaults-credentials-update"
-                             {:method :post :path (vault-credentials-path "vaults-credentials-update" vault-id credential-id)
-                              :body request} opts)))
+   (send-vault-request! client "vaults-credentials-update"
+                        {:method :post :path (vault-credentials-path "vaults-credentials-update" vault-id credential-id)
+                         :body request} opts)))
 
 (defn vaults-credentials-list
   "GET /v1/vaults/{vault_id}/credentials — one page. params (optional):
@@ -175,9 +251,9 @@
   ([client vault-id] (vaults-credentials-list client vault-id nil))
   ([client vault-id params] (vaults-credentials-list client vault-id params nil))
   ([client vault-id params opts]
-   (send-credential-request! client "vaults-credentials-list"
-                             {:method :get :path (vault-credentials-path "vaults-credentials-list" vault-id)
-                              :query params} opts)))
+   (send-vault-request! client "vaults-credentials-list"
+                        {:method :get :path (vault-credentials-path "vaults-credentials-list" vault-id)
+                         :query params} opts)))
 
 (defn vaults-credentials-list-all
   "Lazy seq of every credential in a vault (see `list-all`). params and
@@ -185,7 +261,8 @@
   ([client vault-id] (vaults-credentials-list-all client vault-id nil))
   ([client vault-id params] (vaults-credentials-list-all client vault-id params nil))
   ([client vault-id params opts]
-   (list-all #(vaults-credentials-list client vault-id % opts) params)))
+   (list-all #(vaults-credentials-list client vault-id % (dissoc opts :as :query))
+             (merge-query params (:query opts)))))
 
 (defn vaults-credentials-delete
   "DELETE /v1/vaults/{vault_id}/credentials/{credential_id}. Returns
@@ -193,18 +270,18 @@
    Optional opts: :workspace-id."
   ([client vault-id credential-id] (vaults-credentials-delete client vault-id credential-id nil))
   ([client vault-id credential-id opts]
-   (send-credential-request! client "vaults-credentials-delete"
-                             {:method :delete :path (vault-credentials-path "vaults-credentials-delete" vault-id credential-id)}
-                             opts)))
+   (send-vault-request! client "vaults-credentials-delete"
+                        {:method :delete :path (vault-credentials-path "vaults-credentials-delete" vault-id credential-id)}
+                        opts)))
 
 (defn vaults-credentials-archive
   "POST /v1/vaults/{vault_id}/credentials/{credential_id}/archive.
    Returns the archived credential. Optional opts: :workspace-id."
   ([client vault-id credential-id] (vaults-credentials-archive client vault-id credential-id nil))
   ([client vault-id credential-id opts]
-   (send-credential-request! client "vaults-credentials-archive"
-                             {:method :post :path (str (vault-credentials-path "vaults-credentials-archive" vault-id credential-id)
-                                                      "/archive")} opts)))
+   (send-vault-request! client "vaults-credentials-archive"
+                        {:method :post :path (str (vault-credentials-path "vaults-credentials-archive" vault-id credential-id)
+                                                 "/archive")} opts)))
 
 (defn vaults-credentials-mcp-oauth-validate
   "POST /v1/vaults/{vault_id}/credentials/{credential_id}/mcp_oauth_validate.
@@ -214,9 +291,9 @@
    validated_at). Optional opts: :workspace-id."
   ([client vault-id credential-id] (vaults-credentials-mcp-oauth-validate client vault-id credential-id nil))
   ([client vault-id credential-id opts]
-   (send-credential-request! client "vaults-credentials-mcp-oauth-validate"
-                             {:method :post :path (str (vault-credentials-path "vaults-credentials-mcp-oauth-validate" vault-id credential-id)
-                                                      "/mcp_oauth_validate")} opts)))
+   (send-vault-request! client "vaults-credentials-mcp-oauth-validate"
+                        {:method :post :path (str (vault-credentials-path "vaults-credentials-mcp-oauth-validate" vault-id credential-id)
+                                                 "/mcp_oauth_validate")} opts)))
 
 ;; ---------------------------------------------------------------------------
 ;; Agents
