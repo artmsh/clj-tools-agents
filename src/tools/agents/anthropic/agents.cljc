@@ -59,8 +59,8 @@
 
    PAGING: every list endpoint here returns {\"data\" [...] \"next_page\"
    cursor-or-null}; pass the cursor back as the \"page\" query parameter.
-   Agent and vault list functions expose {:data [...] :next-page cursor-or-nil};
-   list-all accepts either envelope.
+   Agent, vault and session list functions expose
+   {:data [...] :next-page cursor-or-nil}; list-all accepts either envelope.
    `tools.agents.anthropic/list-all` does NOT apply (it follows
    has_more/last_id, which these endpoints never return); use this
    namespace's `list-all` and the `*-list-all` functions.
@@ -491,7 +491,8 @@
 
 (defn sessions-create
   "POST /v1/sessions — `client.beta.sessions.create(**params)`. `request`
-   is passed through verbatim:
+   accepts wire field names or kebab-case keyword fields (e.g.
+   :environment-id and :vault-ids):
 
      \"agent\"           required: an agent id string (latest version),
                         {\"type\" \"agent\" \"id\" ... \"version\" n} (pinned), or
@@ -508,9 +509,13 @@
 
    Without \"initial_events\" the session starts \"idle\" and does nothing
    until an event is sent. Open `sessions-events-stream` BEFORE sending work:
-   a stream delivers only events emitted after it opens."
+   a stream delivers only events emitted after it opens.
+
+   Session resource responses use kebab-case keyword fields, including nested
+   agent configuration. Metadata and tool input/output schemas keep literal
+   keys. Session event methods retain their wire-keyed maps."
   [client request]
-  (send-request! client "sessions-create" {:method :post :path "/v1/sessions" :body request}))
+  (send-resource-request! client "sessions-create" {:method :post :path "/v1/sessions" :body request} nil))
 
 (defn sessions-retrieve
   "GET /v1/sessions/{session_id}. The session's \"status\" is \"idle\",
@@ -518,7 +523,7 @@
    is waiting, not that the work succeeded: why it stopped is on the latest
    `session.status_idle` event (`sessions-events-list`, `await-idle`)."
   [client session-id]
-  (send-request! client "sessions-retrieve" {:method :get :path (session-path "sessions-retrieve" session-id)}))
+  (send-resource-request! client "sessions-retrieve" {:method :get :path (session-path "sessions-retrieve" session-id)} nil))
 
 (defn sessions-update
   "POST /v1/sessions/{session_id} — e.g. {\"agent\" {\"tools\" [...]
@@ -526,18 +531,19 @@
    {\"budget\" {...}} / {\"budget\" nil} (replace or remove the cap, which
    resumes work paused at `budget_reached`). Returns the session."
   [client session-id request]
-  (send-request! client "sessions-update"
-                 {:method :post :path (session-path "sessions-update" session-id) :body request}))
+  (send-resource-request! client "sessions-update"
+                 {:method :post :path (session-path "sessions-update" session-id) :body request} nil))
 
 (defn sessions-list
   "GET /v1/sessions — one page, newest first by default. params:
    \"agent_id\", \"agent_version\", \"statuses\" (vector, sent as
    statuses[]), \"include_archived\", \"order\", \"limit\", \"page\",
    \"created_at[gt|gte|lt|lte]\", \"deployment_id\", \"memory_store_id\".
-   Returns {\"data\" [...] \"next_page\" ...}."
+   Accepts kebab-case keyword query fields too. Returns
+   {:data [...] :next-page ...}."
   ([client] (sessions-list client nil))
   ([client params]
-   (send-request! client "sessions-list" {:method :get :path "/v1/sessions" :query params})))
+   (send-resource-request! client "sessions-list" {:method :get :path "/v1/sessions" :query params} nil)))
 
 (defn sessions-list-all
   "Lazy seq of every session across pages (see `list-all`)."
@@ -549,15 +555,15 @@
    events. A running session cannot be archived: `interrupt` it and wait for
    idle first. Returns the session."
   [client session-id]
-  (send-request! client "sessions-archive"
-                 {:method :post :path (str (session-path "sessions-archive" session-id) "/archive")}))
+  (send-resource-request! client "sessions-archive"
+                 {:method :post :path (str (session-path "sessions-archive" session-id) "/archive")} nil))
 
 (defn sessions-delete
   "DELETE /v1/sessions/{session_id} — removes the record, its events and its
    sandbox. A running session cannot be deleted: `interrupt` it and wait for
-   idle first. Returns {\"type\" \"session_deleted\" \"id\" ...}."
+   idle first. Returns {:type \"session_deleted\" :id ...}."
   [client session-id]
-  (send-request! client "sessions-delete" {:method :delete :path (session-path "sessions-delete" session-id)}))
+  (send-resource-request! client "sessions-delete" {:method :delete :path (session-path "sessions-delete" session-id)} nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Session events: send and list
@@ -897,7 +903,7 @@
    (let [deadline (+ (System/nanoTime) (* 1000000 max-wait-ms))]
      (loop []
        (when (< (System/nanoTime) deadline)
-         (when-not (= "idle" (get (sessions-retrieve client session-id) "status"))
+         (when-not (= "idle" (:status (sessions-retrieve client session-id)))
            (Thread/sleep 250)
            (recur)))))))
 
