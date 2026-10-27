@@ -28,7 +28,7 @@ operations have not been exercised against a live Anthropic account.
 (def client (a/client {})) ; usual Anthropic credential discovery
 (def vault (v/vaults-create client {"display_name" "MCP credentials"
                                    "metadata" {"team" "tools"}}))
-(def vault-id (get vault "id"))
+(def vault-id (:id vault))
 (def credential
   (v/vaults-credentials-create client vault-id
     {"display_name" "Tools server"
@@ -59,11 +59,14 @@ Metadata contents are also literal, including keyword keys: a metadata key
 ```
 
 Omitted fields stay omitted and nil becomes JSON null, including metadata
-patches. Responses are string-keyed maps; dates stay RFC 3339 strings.
-A vault has `id` (`vlt_…`), `type`
-`"vault"`, `display_name`, `metadata`, `created_at`, `updated_at` and optional
-`archived_at`. A credential has `id` (`vcrd_…`), `type` `"vault_credential"`,
-`vault_id`, `auth`, `metadata`, timestamps and optional `display_name`.
+patches. JSON responses use kebab-case keyword fields, including nested auth
+and list page envelopes. Metadata keys remain literal and dates stay RFC
+3339 strings. Response headers stay attached as metadata, so `a/request-id`
+continues to work.
+A vault has `:id` (`vlt_…`), `:type` `"vault"`, `:display-name`, `:metadata`,
+`:created-at`, `:updated-at` and optional `:archived-at`. A credential has
+`:id` (`vcrd_…`), `:type` `"vault_credential"`, `:vault-id`, `:auth`, `:metadata`,
+timestamps and optional `:display-name`.
 The API omits sensitive credential fields from its responses.
 
 Credential `auth` is passed through without a separate constructor:
@@ -104,11 +107,11 @@ as a keyword argument.
 
 Vault creation requires `display_name` and optionally accepts `metadata`;
 credential creation requires `auth`. Archives and validation send no body.
-Deletes return `{"id" ... "type" "vault_deleted"}` or
-`{"id" ... "type" "vault_credential_deleted"}`. MCP OAuth validation returns
-`type` `"vault_credential_validation"`, `status` (`"valid"`, `"invalid"`,
-`"unknown"`), `credential_id`, `vault_id`, `has_refresh_token`, `mcp_probe`,
-`refresh`, `validated_at`. A negative verdict remains ordinary response data.
+Deletes return `{:id ... :type "vault_deleted"}` or
+`{:id ... :type "vault_credential_deleted"}`. MCP OAuth validation returns
+`:type` `"vault_credential_validation"`, `:status` (`"valid"`, `"invalid"`,
+`"unknown"`), `:credential-id`, `:vault-id`, `:has-refresh-token`, `:mcp-probe`,
+`:refresh`, `:validated-at`. A negative verdict remains ordinary response data.
 
 Ids must be non-empty strings. Invalid ids throw
 `:tools.agents.anthropic.error/invalid-argument` before any request;
@@ -116,9 +119,9 @@ each valid id is URL-encoded as one path segment.
 
 ## Paging and request options
 
-Both list functions return a page verbatim: `{"data" [...] "next_page" ...}`.
+Both list functions return a keywordized page: `{:data [...] :next-page ...}`.
 Their optional `params` map accepts `include_archived` (default false),
-`limit` (default 20, maximum 100) and `page` (the previous `next_page`).
+`limit` (default 20, maximum 100) and `page` (the previous `:next-page`).
 `vaults-list-all` and `vaults-credentials-list-all` take the same arguments
 and return lazy sequences, using `anthropic.agents/list-all`'s cursor loop.
 They stop on an absent/null cursor or an empty page and retain filters and
@@ -133,7 +136,7 @@ The optional final `opts` map provides:
 | `:headers` | SDK `extra_headers`; lower-case string names, merged over workspace and auth headers |
 | `:query` | SDK `extra_query`; merged over list parameters; string, snake_case keyword and kebab-case keyword spellings address the same wire parameter |
 | `:timeout-ms`, `:connect-timeout-ms` | Per-request transport deadlines; nil disables either |
-| `:as` | Default `:json`; `:response` returns the successful raw response map, `:stream` returns a response with an InputStream the caller must close |
+| `:as` | Default `:json` returns keywordized fields; `:response` returns the successful raw response map, `:stream` returns a response with an InputStream the caller must close |
 
 For example, `(v/vaults-list client {"limit" 10} {:workspace-id "wrkspc_…"})`.
 Supply nil for `params` to use only options. `*-list-all` always decodes JSON
@@ -143,7 +146,8 @@ client, e.g. `(assoc client :betas ["another-beta"])`.
 
 Python's async methods map to the same blocking functions on either runtime.
 Raw/streaming response wrappers use `:as` instead of resource proxy objects;
-additional JSON properties go directly in the request map instead of
+`:response` and `:stream` keep their bodies unmodified.
+Additional JSON properties go directly in the request map instead of
 `extra_body`. Response request ids use `a/request-id` metadata as elsewhere
 in this library. HTTP errors carry `:type`, `:status`, `:body`, `:headers`
 with messages prefixed `tools.agents.anthropic.agents/<function>: `.

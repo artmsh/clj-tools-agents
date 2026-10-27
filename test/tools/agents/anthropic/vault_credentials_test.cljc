@@ -33,30 +33,40 @@
    {"type" "environment_variable" "secret_name" "TEST_KEY" "secret_value" "test-secret"
     "networking" {"type" "limited" "allowed_hosts" ["api.example.com"]}}])
 
+(def ^:private credential-result
+  {:id "vcrd_1" :vault-id "vlt_1" :type "vault_credential"
+   :auth {:type "static_bearer" :mcp-server-url "https://mcp.example.com"}
+   :display-name nil :metadata {} :archived-at nil})
+
 (defn- resource-cases [opts]
   [["create" #(ma/vaults-credentials-create % "vlt_1" {"auth" (first auths) "display_name" "test"} opts)
-    "POST" "" nil {"auth" (first auths) "display_name" "test"} credential]
+    "POST" "" nil {"auth" (first auths) "display_name" "test"} credential credential-result]
    ["retrieve" #(ma/vaults-credentials-retrieve % "vlt_1" "vcrd_1" opts)
-    "GET" "/vcrd_1" nil nil credential]
+    "GET" "/vcrd_1" nil nil credential credential-result]
    ["update" #(ma/vaults-credentials-update % "vlt_1" "vcrd_1"
                                            {"display_name" nil "metadata" {"old" nil "new" "value"}} opts)
-    "POST" "/vcrd_1" nil {"display_name" nil "metadata" {"old" nil "new" "value"}} credential]
+    "POST" "/vcrd_1" nil {"display_name" nil "metadata" {"old" nil "new" "value"}} credential credential-result]
    ["list" #(ma/vaults-credentials-list % "vlt_1" {"include_archived" false "limit" 2 "page" "cursor"} opts)
     "GET" "" {"include_archived" "false" "limit" "2" "page" "cursor"} nil
-    {"data" [credential] "next_page" nil}]
+    {"data" [credential] "next_page" nil} {:data [credential-result] :next-page nil}]
    ["delete" #(ma/vaults-credentials-delete % "vlt_1" "vcrd_1" opts)
-    "DELETE" "/vcrd_1" nil nil {"id" "vcrd_1" "type" "vault_credential_deleted"}]
+    "DELETE" "/vcrd_1" nil nil {"id" "vcrd_1" "type" "vault_credential_deleted"}
+    {:id "vcrd_1" :type "vault_credential_deleted"}]
    ["archive" #(ma/vaults-credentials-archive % "vlt_1" "vcrd_1" opts)
-    "POST" "/vcrd_1/archive" nil nil (assoc credential "archived_at" "2026-10-26T18:00:00Z")]
+    "POST" "/vcrd_1/archive" nil nil (assoc credential "archived_at" "2026-10-26T18:00:00Z")
+    (assoc credential-result :archived-at "2026-10-26T18:00:00Z")]
    ["mcp-oauth-validate" #(ma/vaults-credentials-mcp-oauth-validate % "vlt_1" "vcrd_1" opts)
     "POST" "/vcrd_1/mcp_oauth_validate" nil nil
     {"type" "vault_credential_validation" "credential_id" "vcrd_1" "vault_id" "vlt_1"
      "has_refresh_token" true "status" "valid" "mcp_probe" nil "refresh" nil
-     "validated_at" "2026-10-26T18:00:00Z"}]])
+     "validated_at" "2026-10-26T18:00:00Z"}
+    {:type "vault_credential_validation" :credential-id "vcrd_1" :vault-id "vlt_1"
+     :has-refresh-token true :status "valid" :mcp-probe nil :refresh nil
+     :validated-at "2026-10-26T18:00:00Z"}]])
 
 (deftest resource-contracts-and-workspace-selection
   (doseq [opts [nil {:workspace-id "wrkspc_selected"}]
-          [label call method suffix query body response] (resource-cases opts)]
+          [label call method suffix query body response expected] (resource-cases opts)]
     (testing (str label " " opts)
       (with-mock {}
         (fn [_] {:status 200 :headers {"request-id" "req_vault"} :body (a/write-json response)})
@@ -65,7 +75,7 @@
           ;; the record explicitly, as client doesn't accept it as an option.
           (let [result (call (assoc client :credential-headers {"anthropic-workspace-id" "wrkspc_profile"}))
                 req (first @captured)]
-            (is (= response result))
+            (is (= expected result))
             (is (= "req_vault" (a/request-id result)))
             (is (= 1 (count @captured)))
             (is (= method (:method req)))
@@ -109,9 +119,9 @@
                                                 {:page "start" :include_archived true :limit 1}
                                                 {:workspace-id "wrkspc_selected"})]
         (is (empty? @captured))
-        (is (= [credential] (vec (take 1 items))))
+        (is (= [credential-result] (vec (take 1 items))))
         (is (= 1 (count @captured)))
-        (is (= ["vcrd_1" "vcrd_2"] (mapv #(get % "id") items))))
+        (is (= ["vcrd_1" "vcrd_2"] (mapv :id items))))
       (is (= 2 (count @captured)))
       (is (= [{"page" "start" "include_archived" "true" "limit" "1"}
               {"page" "next cursor" "include_archived" "true" "limit" "1"}]
@@ -122,7 +132,7 @@
 (deftest list-defaults-and-empty-page-termination
   (with-mock {} (fn [_] {:status 200 :body "{\"data\":[],\"next_page\":\"again\"}"})
     (fn [client captured]
-      (is (= {"data" [] "next_page" "again"} (ma/vaults-credentials-list client "vlt_1")))
+      (is (= {:data [] :next-page "again"} (ma/vaults-credentials-list client "vlt_1")))
       (is (empty? (ma/vaults-credentials-list-all client "vlt_1")))
       (is (= 2 (count @captured)))
       (is (every? #(nil? (:query %)) @captured)))))
