@@ -46,7 +46,9 @@
      - Over the stream: `await-idle` (the next `session.status_idle`, with
        each stop_reason surfaced as documented there) and `resume-stream`
        (the docs' reconnect: new stream, history, tail minus seen ids),
-       settled with `await-resumed`.
+       settled with `await-resumed`. `stream-until-end-turn` prints live
+       output using the cookbook pattern, then `wait-for-idle-status`
+       polls to absorb the SSE/retrieve status race.
 
    STREAMING: `sessions-events-stream` opens through request! with
    `:as :stream` and returns a single-use reducible (tools.agents.stream),
@@ -875,6 +877,64 @@
                                 (pr-str outcome) "); reconnect with resume-stream")
                            {:type :tools.agents.anthropic/stream-truncated :status nil :body nil
                             :outcome outcome})))))))
+
+;; ---------------------------------------------------------------------------
+;; Cookbook printing helper
+;; Source: claude-cookbooks @ bfe50e59dbb4f5546a0af9ca36ebb77e637c9ce1,
+;; managed_agents/utilities.py (2026-10-27).
+;; ---------------------------------------------------------------------------
+
+(defn wait-for-idle-status
+  "Poll sessions-retrieve every 250 ms until its status is idle, then return
+   nil. max-wait-ms defaults to 5000; expiration also returns nil, as in the
+   cookbook's wait_for_idle_status. The deadline is monotonic; an in-flight
+   request and the final sleep can overrun it. HTTP errors propagate.
+
+   The end_turn SSE event can precede the retrieve status becoming idle;
+   this absorbs that race before an immediate sessions-archive."
+  ([client session-id] (wait-for-idle-status client session-id 5000))
+  ([client session-id max-wait-ms]
+   (let [deadline (+ (System/nanoTime) (* 1000000 max-wait-ms))]
+     (loop []
+       (when (< (System/nanoTime) deadline)
+         (when-not (= "idle" (get (sessions-retrieve client session-id) "status"))
+           (Thread/sleep 250)
+           (recur)))))))
+
+(defn stream-until-end-turn
+  "Port of claude-cookbooks managed_agents/utilities.py's
+   stream_until_end_turn(client, session_id). Opens the session stream,
+   prints agent.message text blocks to *out* without adding newlines and
+   agent.tool_use names as a newline followed by [name] and a newline.
+   Flushes output as it arrives. Stops at session.status_idle/end_turn,
+   closes the stream, then calls wait-for-idle-status before returning nil.
+
+   session.status_terminated closes the stream and returns nil immediately,
+   without polling. As in the cookbook, EOF also proceeds to the idle poll;
+   other idle reasons (including requires_action) and session.error events
+   do not end the loop. HTTP/SSE errors and output errors propagate, closing
+   the stream. Use await-idle for typed turn failures or custom-tool handling.
+
+   The stream sees only events emitted after it opens; invoke this while
+   the session is running, as in the cookbook notebooks."
+  [client session-id]
+  (let [result (reduce
+                (fn [_ event]
+                  (case (get event "type")
+                    "agent.message"
+                    (do (doseq [block (get event "content")
+                                :when (= "text" (get block "type"))]
+                          (print (get block "text")))
+                        (flush))
+                    "agent.tool_use"
+                    (do (println (str "\n[" (get event "name") "]")) (flush))
+                    "session.status_idle"
+                    (when (= "end_turn" (stop-reason event)) (reduced :end-turn))
+                    "session.status_terminated" (reduced :terminated)
+                    nil))
+                nil (sessions-events-stream client session-id))]
+    (when-not (= :terminated result)
+      (wait-for-idle-status client session-id))))
 
 ;; ---------------------------------------------------------------------------
 ;; Reconnect: resume-stream

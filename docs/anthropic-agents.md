@@ -295,6 +295,32 @@ is dropped. An `error` frame throws as `messages-stream`'s does (see
 ends reduces like a complete one, with `(tools.agents.stream/outcome s)`
 `:eof`.
 
+`stream-until-end-turn` ports the cookbook's
+[`managed_agents/utilities.py`](https://github.com/anthropics/claude-cookbooks/blob/bfe50e59dbb4f5546a0af9ca36ebb77e637c9ce1/managed_agents/utilities.py)
+(checked on 2026-10-27). For a running session:
+
+```clojure
+(ma/stream-until-end-turn client sid)
+```
+
+It opens the live stream, prints `agent.message` text blocks to `*out*`
+without extra newlines, and prints each `agent.tool_use` name as
+`\n[name]\n`, flushing output as it arrives. On `session.status_idle` with
+`stop_reason.type` `end_turn`, it closes the stream and calls
+`wait-for-idle-status` before returning nil. That companion polls
+`sessions-retrieve` every 250 ms for up to 5000 ms, absorbing the race where
+the end-turn event arrives before retrieve reports idle and an immediate
+archive would fail. `(ma/wait-for-idle-status client sid max-wait-ms)`
+overrides that deadline; expiration returns nil too. An in-flight request
+or the final sleep can overrun the deadline.
+
+As in the Python helper, termination returns nil immediately without
+polling, EOF proceeds to the idle poll, and other idle reasons (including
+`requires_action`) and `session.error` events do not stop the loop.
+HTTP/SSE errors propagate. Use `await-idle` for typed turn failures and
+custom-tool handling. This helper sees only events emitted after it opens;
+it does not replay history, so invoke it while the session is running.
+
 `await-idle` reduces a stream (or any collection of events) to the next
 `session.status_idle` and stops there. `session.thread_status_idle`, one
 thread of a multiagent session, never ends the wait. The events guide is
@@ -369,7 +395,8 @@ turn outcomes are `:tools.agents.anthropic/<name>` keywords, listed above.
 `test/tools/agents/anthropic/agents_test.cljc` (resources, headers, paging,
 helpers), `vault_credentials_test.cljc` (all seven credential methods,
 workspace selection, auth maps, nested ids, cursor paging and HTTP errors)
-and `agents_stream_test.cljc` (stream, `await-idle`, the
+and `agents_stream_test.cljc` (stream, cookbook printing and idle settling,
+`await-idle`, the
 `requires_action` round trip with two blocking ids, `resume-stream`
 dropping duplicates) run against `tools.agents.test-support/start-server!`
 in the anthropic suite on both runtimes:
