@@ -57,8 +57,8 @@
 
    PAGING: every list endpoint here returns {\"data\" [...] \"next_page\"
    cursor-or-null}; pass the cursor back as the \"page\" query parameter.
-   Vault list functions expose {:data [...] :next-page cursor-or-nil};
-   their list-all helpers adapt that envelope to the same cursor loop.
+   Agent and vault list functions expose {:data [...] :next-page cursor-or-nil};
+   list-all accepts either envelope.
    `tools.agents.anthropic/list-all` does NOT apply (it follows
    has_more/last_id, which these endpoints never return); use this
    namespace's `list-all` and the `*-list-all` functions.
@@ -108,12 +108,13 @@
   "Lazy seq of every item across the pages `(list-page-fn params)` returns,
    fetching the next page only when the seq is realized that far. Follows
    \"next_page\" (sent back as \"page\"); a null cursor or an empty page ends
-   the seq. Other params (\"limit\", filters) carry over to every page."
+   the seq. Accepts wire-keyed or keywordized page envelopes. Other params
+   (\"limit\", filters) carry over to every page."
   [list-page-fn params]
   (lazy-seq
    (let [page (list-page-fn params)
-         data (get page "data")
-         cur  (get page "next_page")]
+         data (get page "data" (:data page))
+         cur  (get page "next_page" (:next-page page))]
      (concat data
              (when (and (seq data) (string? cur) (seq cur))
                (list-all list-page-fn (assoc (dissoc (or params {}) :page) "page" cur)))))))
@@ -135,31 +136,32 @@
    (str (vault-credentials-path fn-name vault-id) "/"
         (id-segment fn-name "credential" credential-id))))
 
-(defn- vault-field-key [k]
+(defn- resource-field-key [k]
   (cond
     (keyword? k) (str/replace (name k) "-" "_")
     (symbol? k) (name k)
     :else k))
 
-(defn- vault-body [value]
+(defn- resource-body [value]
   (cond
     (map? value)
     (into {} (for [[k v] value
-                  :let [wire-key (vault-field-key k)]]
-               ;; Metadata is user data, including its keyword keys.
-               [wire-key (if (= "metadata" wire-key) v (vault-body v))]))
-    (sequential? value) (mapv vault-body value)
+                  :let [wire-key (resource-field-key k)]]
+               ;; User metadata and JSON Schema are opaque payloads, including
+               ;; their property names and keyword keys.
+               [wire-key (if (#{"metadata" "input_schema" "output_schema"} wire-key) v (resource-body v))]))
+    (sequential? value) (mapv resource-body value)
     :else value))
 
-(defn- vault-response [value]
+(defn- resource-response [value]
   (cond
     (map? value)
     (with-meta
       (into {} (for [[k v] value
                     :let [field (if (string? k) (keyword (str/replace k "_" "-")) k)]]
-                 [field (if (= :metadata field) v (vault-response v))]))
+                 [field (if (#{:metadata :input-schema :output-schema} field) v (resource-response v))]))
       (meta value))
-    (sequential? value) (mapv vault-response value)
+    (sequential? value) (mapv resource-response value)
     :else value))
 
 (defn- merge-query [& maps]
@@ -167,25 +169,18 @@
   ;; before merging so an extra query override cannot send two page cursors.
   (apply merge (for [m maps]
                  (into {} (for [[k v] m]
-                            [(str (vault-field-key k)) v])))))
+                            [(str (resource-field-key k)) v])))))
 
-(defn- send-vault-request! [client fn-name request opts]
+(defn- send-resource-request! [client fn-name request opts]
   (let [response (send-request! client fn-name
                                (merge (select-keys opts [:as :timeout-ms :connect-timeout-ms])
                                       (cond-> request
-                                        (contains? request :body) (update :body vault-body))
+                                        (contains? request :body) (update :body resource-body))
                                       {:query (merge-query (:query request) (:query opts))
                                        :headers (merge (when-some [ws (:workspace-id opts)]
                                                          {"anthropic-workspace-id" ws})
                                                        (:headers opts))}))]
-    (if (#{:response :stream} (:as opts)) response (vault-response response))))
-
-(defn- vault-list-all [list-page-fn params]
-  ;; Adapt the keywordized page envelope to the shared wire-cursor loop.
-  (list-all (fn [params]
-              (let [{:keys [data next-page]} (list-page-fn params)]
-                {"data" data "next_page" next-page}))
-            params))
+    (if (#{:response :stream} (:as opts)) response (resource-response response))))
 
 (defn vaults-create
   "POST /v1/vaults. request: required display_name (1–255 chars), optional
@@ -201,13 +196,13 @@
    List-all helpers always decode JSON and advance their own page cursor."
   ([client request] (vaults-create client request nil))
   ([client request opts]
-   (send-vault-request! client "vaults-create" {:method :post :path "/v1/vaults" :body request} opts)))
+   (send-resource-request! client "vaults-create" {:method :post :path "/v1/vaults" :body request} opts)))
 
 (defn vaults-retrieve
   "GET /v1/vaults/{vault_id}. Returns the vault."
   ([client vault-id] (vaults-retrieve client vault-id nil))
   ([client vault-id opts]
-   (send-vault-request! client "vaults-retrieve"
+   (send-resource-request! client "vaults-retrieve"
                         {:method :get :path (vault-path "vaults-retrieve" vault-id)} opts)))
 
 (defn vaults-update
@@ -216,7 +211,7 @@
    keys. Returns the updated vault."
   ([client vault-id request] (vaults-update client vault-id request nil))
   ([client vault-id request opts]
-   (send-vault-request! client "vaults-update"
+   (send-resource-request! client "vaults-update"
                         {:method :post :path (vault-path "vaults-update" vault-id) :body request} opts)))
 
 (defn vaults-list
@@ -226,7 +221,7 @@
   ([client] (vaults-list client nil))
   ([client params] (vaults-list client params nil))
   ([client params opts]
-   (send-vault-request! client "vaults-list" {:method :get :path "/v1/vaults" :query params} opts)))
+   (send-resource-request! client "vaults-list" {:method :get :path "/v1/vaults" :query params} opts)))
 
 (defn vaults-list-all
   "Lazy seq of every vault; follows next_page, retaining filters and opts.
@@ -234,21 +229,21 @@
   ([client] (vaults-list-all client nil))
   ([client params] (vaults-list-all client params nil))
   ([client params opts]
-   (vault-list-all #(vaults-list client % (dissoc opts :as :query))
+   (list-all #(vaults-list client % (dissoc opts :as :query))
                    (merge-query params (:query opts)))))
 
 (defn vaults-delete
   "DELETE /v1/vaults/{vault_id}. Returns {:id ... :type vault_deleted}."
   ([client vault-id] (vaults-delete client vault-id nil))
   ([client vault-id opts]
-   (send-vault-request! client "vaults-delete"
+   (send-resource-request! client "vaults-delete"
                         {:method :delete :path (vault-path "vaults-delete" vault-id)} opts)))
 
 (defn vaults-archive
   "POST /v1/vaults/{vault_id}/archive, no body. Returns the vault."
   ([client vault-id] (vaults-archive client vault-id nil))
   ([client vault-id opts]
-   (send-vault-request! client "vaults-archive"
+   (send-resource-request! client "vaults-archive"
                         {:method :post :path (str (vault-path "vaults-archive" vault-id) "/archive")} opts)))
 
 (defn vaults-credentials-create
@@ -262,7 +257,7 @@
    keyword fields are accepted as in vaults-create, including inside auth."
   ([client vault-id request] (vaults-credentials-create client vault-id request nil))
   ([client vault-id request opts]
-   (send-vault-request! client "vaults-credentials-create"
+   (send-resource-request! client "vaults-credentials-create"
                         {:method :post :path (vault-credentials-path "vaults-credentials-create" vault-id)
                          :body request} opts)))
 
@@ -271,7 +266,7 @@
    credential with keyword keys, without its secret fields. Optional opts: :workspace-id."
   ([client vault-id credential-id] (vaults-credentials-retrieve client vault-id credential-id nil))
   ([client vault-id credential-id opts]
-   (send-vault-request! client "vaults-credentials-retrieve"
+   (send-resource-request! client "vaults-credentials-retrieve"
                         {:method :get :path (vault-credentials-path "vaults-credentials-retrieve" vault-id credential-id)}
                         opts)))
 
@@ -282,7 +277,7 @@
    key). Returns the credential. Optional opts: :workspace-id."
   ([client vault-id credential-id request] (vaults-credentials-update client vault-id credential-id request nil))
   ([client vault-id credential-id request opts]
-   (send-vault-request! client "vaults-credentials-update"
+   (send-resource-request! client "vaults-credentials-update"
                         {:method :post :path (vault-credentials-path "vaults-credentials-update" vault-id credential-id)
                          :body request} opts)))
 
@@ -294,7 +289,7 @@
   ([client vault-id] (vaults-credentials-list client vault-id nil))
   ([client vault-id params] (vaults-credentials-list client vault-id params nil))
   ([client vault-id params opts]
-   (send-vault-request! client "vaults-credentials-list"
+   (send-resource-request! client "vaults-credentials-list"
                         {:method :get :path (vault-credentials-path "vaults-credentials-list" vault-id)
                          :query params} opts)))
 
@@ -304,7 +299,7 @@
   ([client vault-id] (vaults-credentials-list-all client vault-id nil))
   ([client vault-id params] (vaults-credentials-list-all client vault-id params nil))
   ([client vault-id params opts]
-   (vault-list-all #(vaults-credentials-list client vault-id % (dissoc opts :as :query))
+   (list-all #(vaults-credentials-list client vault-id % (dissoc opts :as :query))
                    (merge-query params (:query opts)))))
 
 (defn vaults-credentials-delete
@@ -313,7 +308,7 @@
    Optional opts: :workspace-id."
   ([client vault-id credential-id] (vaults-credentials-delete client vault-id credential-id nil))
   ([client vault-id credential-id opts]
-   (send-vault-request! client "vaults-credentials-delete"
+   (send-resource-request! client "vaults-credentials-delete"
                         {:method :delete :path (vault-credentials-path "vaults-credentials-delete" vault-id credential-id)}
                         opts)))
 
@@ -322,7 +317,7 @@
    Returns the archived credential. Optional opts: :workspace-id."
   ([client vault-id credential-id] (vaults-credentials-archive client vault-id credential-id nil))
   ([client vault-id credential-id opts]
-   (send-vault-request! client "vaults-credentials-archive"
+   (send-resource-request! client "vaults-credentials-archive"
                         {:method :post :path (str (vault-credentials-path "vaults-credentials-archive" vault-id credential-id)
                                                  "/archive")} opts)))
 
@@ -334,7 +329,7 @@
    validated_at). Optional opts: :workspace-id."
   ([client vault-id credential-id] (vaults-credentials-mcp-oauth-validate client vault-id credential-id nil))
   ([client vault-id credential-id opts]
-   (send-vault-request! client "vaults-credentials-mcp-oauth-validate"
+   (send-resource-request! client "vaults-credentials-mcp-oauth-validate"
                         {:method :post :path (str (vault-credentials-path "vaults-credentials-mcp-oauth-validate" vault-id credential-id)
                                                  "/mcp_oauth_validate")} opts)))
 
@@ -345,8 +340,9 @@
 ;; ---------------------------------------------------------------------------
 
 (defn agents-create
-  "POST /v1/agents — `client.beta.agents.create(**params)`. `request` is
-   passed through to JSON verbatim: \"name\" and \"model\" (a model id string,
+  "POST /v1/agents — `client.beta.agents.create(**params)`. `request`
+   accepts wire field names or kebab-case keyword fields: \"name\" and
+   \"model\" (a model id string,
    or {\"id\" ... \"effort\" ... \"speed\" ... \"inference_geo\" ...}) are
    required; \"system\", \"description\", \"tools\" (e.g.
    {\"type\" \"agent_toolset_20260401\"}, {\"type\" \"custom\" \"name\" ...
@@ -355,18 +351,19 @@
 
    Returns the agent: the configuration with \"id\", \"type\" \"agent\",
    \"version\" (starts at 1), \"created_at\", \"updated_at\", \"archived_at\"
-   and server defaults filled in."
+   and server defaults filled in. Agent responses use kebab-case keyword
+   fields. Metadata and tool input/output schemas retain literal keys."
   [client request]
-  (send-request! client "agents-create" {:method :post :path "/v1/agents" :body request}))
+  (send-resource-request! client "agents-create" {:method :post :path "/v1/agents" :body request} nil))
 
 (defn agents-retrieve
   "GET /v1/agents/{agent_id} — `client.beta.agents.retrieve(agent_id)`.
    params (optional): {\"version\" n} for a specific version."
   ([client agent-id] (agents-retrieve client agent-id nil))
   ([client agent-id params]
-   (send-request! client "agents-retrieve"
+   (send-resource-request! client "agents-retrieve"
                   {:method :get :path (str "/v1/agents/" (id-segment "agents-retrieve" "agent" agent-id))
-                   :query params})))
+                   :query params} nil)))
 
 (defn agents-update
   "POST /v1/agents/{agent_id} — `client.beta.agents.update(agent_id, **params)`.
@@ -379,18 +376,18 @@
    with :status 409. A change creates a new version;
    a no-op returns the current one. Archived agents reject updates."
   [client agent-id request]
-  (send-request! client "agents-update"
+  (send-resource-request! client "agents-update"
                  {:method :post :path (str "/v1/agents/" (id-segment "agents-update" "agent" agent-id))
-                  :body request}))
+                  :body request} nil))
 
 (defn agents-list
   "GET /v1/agents — one page, `client.beta.agents.list(**params)`. params
    (optional): \"limit\", \"page\" (a previous \"next_page\"),
    \"include_archived\", \"created_at[gte]\", \"created_at[lte]\". Returns
-   {\"data\" [agent ...] \"next_page\" cursor-or-nil}."
+   {:data [agent ...] :next-page cursor-or-nil}."
   ([client] (agents-list client nil))
   ([client params]
-   (send-request! client "agents-list" {:method :get :path "/v1/agents" :query params})))
+   (send-resource-request! client "agents-list" {:method :get :path "/v1/agents" :query params} nil)))
 
 (defn agents-list-all
   "Lazy seq of every agent across pages (see `list-all`)."
@@ -400,13 +397,13 @@
 (defn agents-versions-list
   "GET /v1/agents/{agent_id}/versions — one page of the agent's version
    history, `client.beta.agents.versions.list(agent_id)`. params: \"limit\",
-   \"page\". Returns {\"data\" [agent ...] \"next_page\" ...}."
+   \"page\". Returns {:data [agent ...] :next-page ...}."
   ([client agent-id] (agents-versions-list client agent-id nil))
   ([client agent-id params]
-   (send-request! client "agents-versions-list"
+   (send-resource-request! client "agents-versions-list"
                   {:method :get
                    :path   (str "/v1/agents/" (id-segment "agents-versions-list" "agent" agent-id) "/versions")
-                   :query  params})))
+                   :query  params} nil)))
 
 (defn agents-versions-list-all
   "Lazy seq of every version of the agent across pages (see `list-all`)."
@@ -419,8 +416,8 @@
    new sessions cannot reference it. Returns the agent with \"archived_at\"
    set."
   [client agent-id]
-  (send-request! client "agents-archive"
-                 {:method :post :path (str "/v1/agents/" (id-segment "agents-archive" "agent" agent-id) "/archive")}))
+  (send-resource-request! client "agents-archive"
+                 {:method :post :path (str "/v1/agents/" (id-segment "agents-archive" "agent" agent-id) "/archive")} nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Environments

@@ -43,7 +43,7 @@
 (deftest every-request-carries-the-managed-agents-beta-and-version
   (with-mock (ok "{\"id\":\"agent_1\",\"type\":\"agent\",\"version\":1}")
     (fn [client captured]
-      (is (= "agent_1" (get (ma/agents-create client {"name" "n" "model" "claude-opus-5-5"}) "id")))
+      (is (= "agent_1" (:id (ma/agents-create client {"name" "n" "model" "claude-opus-5-5"}))))
       (let [h (:headers (first @captured))]
         (is (= "managed-agents-2026-04-01" (get h "anthropic-beta")))
         (is (= "2023-06-01" (get h "anthropic-version")))
@@ -72,6 +72,83 @@
 ;; ---------------------------------------------------------------------------
 ;; Resources: method, path, query, body
 ;; ---------------------------------------------------------------------------
+
+(deftest cookbook-agent-accepts-kebab-case-fields-and-returns-keywords
+  (let [wire {"name" "cookbook-operate"
+              "metadata" {"anthropic_cookbook" "claude-cookbooks/cma-operate-in-production"}
+              "model" "claude-sonnet-5-5"
+              "system" "You navigate GitHub repositories on behalf of the logged-in user."
+              "mcp_servers" [{"type" "url" "name" "github" "url" "https://api.githubcopilot.com/mcp/"}]
+              "tools" [{"type" "mcp_toolset" "mcp_server_name" "github"
+                        "default_config" {"enabled" true "permission_policy" {"type" "always_allow"}}}]}
+        response (assoc wire "id" "agent_demo" "created_at" "2026-10-27T06:54:34Z")
+        expected {:id "agent_demo" :created-at "2026-10-27T06:54:34Z" :name "cookbook-operate"
+                  :metadata {"anthropic_cookbook" "claude-cookbooks/cma-operate-in-production"}
+                  :model "claude-sonnet-5-5"
+                  :system "You navigate GitHub repositories on behalf of the logged-in user."
+                  :mcp-servers [{:type "url" :name "github" :url "https://api.githubcopilot.com/mcp/"}]
+                  :tools [{:type "mcp_toolset" :mcp-server-name "github"
+                           :default-config {:enabled true :permission-policy {:type "always_allow"}}}]}]
+    (with-mock
+      (fn [_] {:status 200 :headers {"request-id" "req_agent"} :body (a/write-json response)})
+      (fn [client captured]
+        (let [result (ma/agents-create client
+                       {:name "cookbook-operate"
+                        :metadata {"anthropic_cookbook" "claude-cookbooks/cma-operate-in-production"}
+                        :model "claude-sonnet-5-5"
+                        :system "You navigate GitHub repositories on behalf of the logged-in user."
+                        :mcp-servers [{"type" "url" "name" "github" "url" "https://api.githubcopilot.com/mcp/"}]
+                        :tools [{"type" "mcp_toolset" "mcp_server_name" "github"
+                                 "default_config" {"enabled" true "permission_policy" {"type" "always_allow"}}}]})]
+          (is (= wire (body-of (first @captured))))
+          (is (= expected result))
+          (is (= "req_agent" (a/request-id result))))
+        ;; Equivalent all-keyword nested options also work on updates.
+        (ma/agents-update client "agent_demo"
+          {:mcp-servers [{:type "url" :name "github" :url "https://api.githubcopilot.com/mcp/"}]
+           :tools [{:type "mcp_toolset" :mcp-server-name "github"
+                    :default-config {:enabled true :permission-policy {:type "always_allow"}}}]})
+        (is (= (select-keys wire ["mcp_servers" "tools"]) (body-of (last @captured))))))))
+
+(deftest agent-tool-schema-and-metadata-keys-remain-literal
+  (let [schema {"type" "object"
+                "properties" {"repo-name" {"type" "string"} "issue_id" {"type" "integer"}}
+                "required" ["repo-name" "issue_id"]}
+        wire {"metadata" {"team-name" "engineering"}
+              "tools" [{"type" "custom" "name" "lookup" "description" "Find an issue"
+                        "input_schema" schema}]}]
+    (with-mock (ok (a/write-json wire))
+      (fn [client captured]
+        (let [result (ma/agents-update client "agent_1"
+                       {:metadata {:team-name "engineering"}
+                        :tools [{:type "custom" :name "lookup" :description "Find an issue"
+                                 :input-schema {:type "object"
+                                                :properties {:repo-name {:type "string"}
+                                                             :issue_id {:type "integer"}}
+                                                :required ["repo-name" "issue_id"]}}]})]
+          (is (= wire (body-of (first @captured))))
+          (is (= {"team-name" "engineering"} (:metadata result)))
+          (is (= schema (get-in result [:tools 0 :input-schema]))))))))
+
+(deftest agent-and-version-pagination-keeps-keyword-results-and-filters
+  (doseq [[f path] [[#(ma/agents-list-all % {:include-archived false :limit 1}) "/v1/agents"]
+                    [#(ma/agents-versions-list-all % "agent_1" {:limit 1}) "/v1/agents/agent_1/versions"]]]
+    (with-mock
+      (fn [req]
+        {:status 200 :body (if (= "p2" (get (query-map (:query req)) "page"))
+                            "{\"data\":[{\"id\":\"agent_2\",\"created_at\":\"later\"}]}"
+                            "{\"data\":[{\"id\":\"agent_1\",\"created_at\":\"earlier\"}],\"next_page\":\"p2\"}")})
+      (fn [client captured]
+        (let [items (f client)]
+          (is (empty? @captured))
+          (is (= {:id "agent_1" :created-at "earlier"} (first items)))
+          (is (= 1 (count @captured)))
+          (is (= [{:id "agent_1" :created-at "earlier"} {:id "agent_2" :created-at "later"}] (vec items)))
+          (is (= 2 (count @captured)))
+          (is (every? #(= path (:path %)) @captured))
+          (is (= "p2" (get (query-map (:query (last @captured))) "page")))
+          (when (= "/v1/agents" path)
+            (is (every? #(= "false" (get (query-map (:query %)) "include_archived")) @captured))))))))
 
 (deftest resource-functions-hit-the-documented-endpoints
   (let [cases
@@ -121,7 +198,7 @@
       (testing label
         (with-mock (ok "{\"id\":\"x\"}")
           (fn [client captured]
-            (is (= {"id" "x"} (f client)))
+            (is (= (if (str/starts-with? label "agents-") {:id "x"} {"id" "x"}) (f client)))
             (let [req (first @captured)]
               (is (= 1 (count @captured)))
               (is (= method (:method req)))
@@ -214,17 +291,17 @@
   ;; "next_page" key at all, environments send "next_page" null.
   (with-mock (ok "{\"data\":[{\"id\":\"agent_011CZz4CXTFNuadzTau7z2qn\",\"type\":\"agent\",\"version\":2}]}")
     (fn [client captured]
-      (is (= ["agent_011CZz4CXTFNuadzTau7z2qn"] (map #(get % "id") (ma/agents-list-all client {"limit" 2}))))
+      (is (= ["agent_011CZz4CXTFNuadzTau7z2qn"] (map :id (ma/agents-list-all client {"limit" 2}))))
       (is (= 1 (count @captured))))))
 
 (deftest every-list-all-pages-its-own-endpoint
-  (doseq [[label f path] [["agents"       #(ma/agents-list-all %)                    "/v1/agents"]
-                          ["versions"     #(ma/agents-versions-list-all % "agent_1") "/v1/agents/agent_1/versions"]
-                          ["environments" #(ma/environments-list-all %)              "/v1/environments"]]]
+  (doseq [[label f path expected] [["agents"       #(ma/agents-list-all %)                    "/v1/agents" [{:id "x"}]]
+                                   ["versions"     #(ma/agents-versions-list-all % "agent_1") "/v1/agents/agent_1/versions" [{:id "x"}]]
+                                   ["environments" #(ma/environments-list-all %)              "/v1/environments" [{"id" "x"}]]]]
     (testing label
       (with-mock (ok "{\"data\":[{\"id\":\"x\"}],\"next_page\":null}")
         (fn [client captured]
-          (is (= [{"id" "x"}] (f client)))
+          (is (= expected (f client)))
           (is (= path (:path (first @captured)))))))))
 
 ;; ---------------------------------------------------------------------------

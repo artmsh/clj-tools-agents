@@ -149,22 +149,27 @@ Parent vault create/retrieve/update/list/delete/archive and `vaults-list-all`
 are implemented too (#62); see [Vaults and credentials](anthropic-vaults.md)
 for the complete SDK parity table, request options and session attachment.
 
-Request maps pass through to JSON verbatim, string keys, snake_case.
-The `vaults-*` functions additionally accept kebab-case keyword fields in
-bodies and list queries and return kebab-case keyword response fields;
-metadata keys stay literal (see
-[Vaults and credentials](anthropic-vaults.md)). Ids are
+The `agents-*` and `vaults-*` functions accept wire field names or
+kebab-case keyword fields in bodies and list queries, and return kebab-case
+keyword response fields. For example, `:mcp-servers` sends `"mcp_servers"`,
+and the returned agent has `:mcp-servers`, `:created-at`, and `:id`.
+Metadata contents and tool `input_schema`/`output_schema` contents keep
+literal keys in both directions, preserving property names and required
+field references. String request keys remain literal. Other resource maps
+use snake_case wire keys. See [Vaults and credentials](anthropic-vaults.md)
+for vault examples. Ids are
 URL-encoded into one path segment, and an empty or non-string id throws
 `:tools.agents.anthropic.error/invalid-argument` before any request, as
 `tools.agents.anthropic.batches` does.
 
 **Paging.** Lists return `{"data" [...] "next_page" cursor-or-null}` on the
-wire; `vaults-*` lists expose `{:data [...] :next-page cursor-or-null}`. For
+wire; `agents-*` and `vaults-*` lists expose `{:data [...] :next-page cursor-or-null}`. For
 other resources the string-keyed wire envelope is returned unchanged,
 and the cursor goes back as the `page` query parameter.
 `tools.agents.anthropic/list-all` does not apply, because it follows
 `has_more`/`last_id`, which these endpoints never return; this namespace has
-its own `list-all` and a `*-list-all` per list, each a lazy seq that fetches
+its own `list-all` (accepting either page envelope) and a `*-list-all` per
+list, each a lazy seq that fetches
 the next page only when realized that far and stops at a null cursor or an
 empty page. Array query parameters (`types`, `statuses`, `event_deltas`) are
 vectors and go out as `types[]=a&types[]=b`, the form the guide's `curl`
@@ -187,12 +192,12 @@ uses.
 
 (def client (a/client {}))   ; ANTHROPIC_API_KEY, as for messages-create
 
-(def agent (ma/agents-create client {"name" "Coding Assistant"
-                                     "model" "claude-opus-5-5"
-                                     "system" "You are a helpful coding agent."
-                                     "tools" [{"type" "agent_toolset_20260401"}]}))
+(def agent (ma/agents-create client {:name "Coding Assistant"
+                                    :model "claude-opus-5-5"
+                                    :system "You are a helpful coding agent."
+                                    :tools [{:type "agent_toolset_20260401"}]}))
 (def env (ma/environments-create client {"name" "py" "config" {"type" "cloud"}}))
-(def sid (get (ma/sessions-create client {"agent" (get agent "id")
+(def sid (get (ma/sessions-create client {"agent" (:id agent)
                                           "environment_id" (get env "id")})
               "id"))
 
