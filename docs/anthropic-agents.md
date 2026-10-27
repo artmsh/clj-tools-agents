@@ -149,22 +149,26 @@ Parent vault create/retrieve/update/list/delete/archive and `vaults-list-all`
 are implemented too (#62); see [Vaults and credentials](anthropic-vaults.md)
 for the complete SDK parity table, request options and session attachment.
 
-The `agents-*` and `vaults-*` functions accept wire field names or
-kebab-case keyword fields in bodies and list queries, and return kebab-case
+The `agents-*`, `vaults-*` and session resource functions accept wire field
+names or kebab-case keyword fields in bodies and list queries, and return kebab-case
 keyword response fields. For example, `:mcp-servers` sends `"mcp_servers"`,
 and the returned agent has `:mcp-servers`, `:created-at`, and `:id`.
+Session create accepts `:environment-id`, `:vault-ids` and `:initial-events`;
+session create/retrieve/update/list/archive/delete responses use keyword fields too.
 Metadata contents and tool `input_schema`/`output_schema` contents keep
 literal keys in both directions, preserving property names and required
-field references. String request keys remain literal. Other resource maps
-use snake_case wire keys. See [Vaults and credentials](anthropic-vaults.md)
+field references. String request keys remain literal. Environment and session
+event methods (send, list and stream) retain snake_case wire keys.
+See [Vaults and credentials](anthropic-vaults.md)
 for vault examples. Ids are
 URL-encoded into one path segment, and an empty or non-string id throws
 `:tools.agents.anthropic.error/invalid-argument` before any request, as
 `tools.agents.anthropic.batches` does.
 
 **Paging.** Lists return `{"data" [...] "next_page" cursor-or-null}` on the
-wire; `agents-*` and `vaults-*` lists expose `{:data [...] :next-page cursor-or-null}`. For
-other resources the string-keyed wire envelope is returned unchanged,
+wire; agent, vault and session resource lists expose
+`{:data [...] :next-page cursor-or-null}`. For other resources the string-keyed
+wire envelope is returned unchanged,
 and the cursor goes back as the `page` query parameter.
 `tools.agents.anthropic/list-all` does not apply, because it follows
 `has_more`/`last_id`, which these endpoints never return; this namespace has
@@ -197,9 +201,8 @@ uses.
                                     :system "You are a helpful coding agent."
                                     :tools [{:type "agent_toolset_20260401"}]}))
 (def env (ma/environments-create client {"name" "py" "config" {"type" "cloud"}}))
-(def sid (get (ma/sessions-create client {"agent" (:id agent)
-                                          "environment_id" (get env "id")})
-              "id"))
+(def sid (:id (ma/sessions-create client {:agent (:id agent)
+                                        :environment-id (get env "id")})))
 
 ;; Subscribe first: a stream delivers only events emitted after it opens.
 (let [s (ma/sessions-events-stream client sid)]

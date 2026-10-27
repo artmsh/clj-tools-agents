@@ -150,6 +150,50 @@
           (when (= "/v1/agents" path)
             (is (every? #(= "false" (get (query-map (:query %)) "include_archived")) @captured))))))))
 
+(deftest session-create-converts-keywords-and-preserves-metadata
+  (let [wire {"environment_id" "env_1"
+              "agent" {"type" "agent" "id" "agent_1" "version" 2}
+              "vault_ids" ["vlt_1"] "title" "Operate demo"
+              "metadata" {"internal_user_id" "u_demo_001" "team-name" "engineering"}
+              "initial_events" [{"type" "user.message" "content" [{"type" "text" "text" "Hello"}]}]
+              "budget" {"type" "limit" "max_list_cost" {"amount" "125" "currency" "USD"}}}]
+    (with-mock
+      (fn [_] {:status 200 :headers {"request-id" "req_session"}
+               :body (a/write-json (assoc wire "id" "sesn_1" "status" "running" "created_at" "now"))})
+      (fn [client captured]
+        (let [result (ma/sessions-create client
+                       {:environment-id "env_1"
+                        :agent {"type" "agent" "id" "agent_1" "version" 2}
+                        :vault-ids ["vlt_1"] :title "Operate demo"
+                        :metadata {"internal_user_id" "u_demo_001" :team-name "engineering"}
+                        :initial-events [{:type "user.message" :content [{:type "text" :text "Hello"}]}]
+                        :budget {:type "limit" :max-list-cost {:amount "125" :currency "USD"}}})]
+          (is (= wire (body-of (first @captured))))
+          (is (= {:id "sesn_1" :status "running" :created-at "now"
+                  :environment-id "env_1" :vault-ids ["vlt_1"] :title "Operate demo"
+                  :agent {:type "agent" :id "agent_1" :version 2}
+                  :metadata (get wire "metadata")
+                  :initial-events [{:type "user.message" :content [{:type "text" :text "Hello"}]}]
+                  :budget {:type "limit" :max-list-cost {:amount "125" :currency "USD"}}}
+                 result))
+          (is (= "req_session" (a/request-id result))))))))
+
+(deftest session-agent-overrides-convert-fields-and-preserve-tool-schemas
+  (let [schema {"type" "object" "properties" {"repo-name" {"type" "string"}}
+                "required" ["repo-name"]}
+        wire {"agent" {"mcp_servers" [{"type" "url" "name" "github" "url" "https://example.com/mcp"}]
+                       "tools" [{"type" "custom" "name" "lookup" "input_schema" schema "output_schema" schema}]}}]
+    (with-mock (ok (a/write-json wire))
+      (fn [client captured]
+        (let [result (ma/sessions-update client "sesn_1"
+                       {:agent {:mcp-servers [{:type "url" :name "github" :url "https://example.com/mcp"}]
+                                :tools [{:type "custom" :name "lookup"
+                                         :input-schema schema :output-schema schema}]}})]
+          (is (= wire (body-of (first @captured))))
+          (is (= "github" (get-in result [:agent :mcp-servers 0 :name])))
+          (is (= schema (get-in result [:agent :tools 0 :input-schema])))
+          (is (= schema (get-in result [:agent :tools 0 :output-schema]))))))))
+
 (deftest resource-functions-hit-the-documented-endpoints
   (let [cases
         [["agents-create"        #(ma/agents-create % {"name" "n" "model" "claude-opus-5-5"})
@@ -198,7 +242,11 @@
       (testing label
         (with-mock (ok "{\"id\":\"x\"}")
           (fn [client captured]
-            (is (= (if (str/starts-with? label "agents-") {:id "x"} {"id" "x"}) (f client)))
+            (is (= (if (or (str/starts-with? label "agents-")
+                           (and (str/starts-with? label "sessions-")
+                                (not (str/starts-with? label "sessions-events-"))))
+                     {:id "x"} {"id" "x"})
+                   (f client)))
             (let [req (first @captured)]
               (is (= 1 (count @captured)))
               (is (= method (:method req)))
@@ -262,13 +310,16 @@
         nil      {:status 200 :body "{\"data\":[{\"id\":\"s1\"},{\"id\":\"s2\"}],\"next_page\":\"p2\"}"}
         "p2"     {:status 200 :body "{\"data\":[{\"id\":\"s3\"}],\"next_page\":null}"}))
     (fn [client captured]
-      (let [s (ma/sessions-list-all client {"limit" 2})]
+      (let [s (ma/sessions-list-all client {:limit 2 :agent-id "agent_1" :include-archived false})]
         (is (empty? @captured) "nothing is fetched until realized")
-        (is (= ["s1"] (map #(get % "id") (take 1 s))))
+        (is (= ["s1"] (map :id (take 1 s))))
         (is (= 1 (count @captured)))
-        (is (= ["s1" "s2" "s3"] (map #(get % "id") s)))
+        (is (= ["s1" "s2" "s3"] (map :id s)))
         (is (= 2 (count @captured)))
-        (is (= {"limit" "2" "page" "p2"} (query-map (:query (second @captured)))))))))
+        (is (= {"limit" "2" "agent_id" "agent_1" "include_archived" "false"}
+               (query-map (:query (first @captured)))))
+        (is (= {"limit" "2" "agent_id" "agent_1" "include_archived" "false" "page" "p2"}
+               (query-map (:query (second @captured)))))))))
 
 (deftest events-list-all-keeps-beta-and-filters-on-every-page
   (with-mock
