@@ -149,7 +149,10 @@ Parent vault create/retrieve/update/list/delete/archive and `vaults-list-all`
 are implemented too (#62); see [Vaults and credentials](anthropic-vaults.md)
 for the complete SDK parity table, request options and session attachment.
 
-Request maps pass through to JSON verbatim, string keys, snake_case. Ids are
+Request maps pass through to JSON verbatim, string keys, snake_case.
+The `vaults-*` functions additionally accept kebab-case keyword fields in
+bodies and list queries; metadata keys stay literal (see
+[Vaults and credentials](anthropic-vaults.md)). Ids are
 URL-encoded into one path segment, and an empty or non-string id throws
 `:tools.agents.anthropic.error/invalid-argument` before any request, as
 `tools.agents.anthropic.batches` does.
@@ -217,7 +220,8 @@ and the additional per-call transport options shared by both resources.
 
 `vaults-credentials-*` functions take `client`, `vault-id`, then
 `credential-id` where applicable, followed by the request or query map.
-Create and update pass `auth` through verbatim: `static_bearer` stores a
+Create and update accept wire keys or kebab-case keyword fields in `auth`:
+`static_bearer` stores a
 token and MCP server URL, `mcp_oauth` stores an access token and optional
 refresh configuration, and `environment_variable` stores a secret name,
 value and networking configuration. The API omits secret values from

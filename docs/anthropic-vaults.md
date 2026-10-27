@@ -44,10 +44,23 @@ operations have not been exercised against a live Anthropic account.
 (v/vaults-update client vault-id {"metadata" {"team" nil "owner" "infra"}})
 ```
 
-Request bodies are plain maps with verbatim snake_case wire keys; string
-and keyword keys work as in Messages. Omitted fields stay omitted and nil
-becomes JSON null, including metadata patches. Responses are string-keyed
-maps; dates stay RFC 3339 strings. A vault has `id` (`vlt_…`), `type`
+Vault and credential bodies and list queries accept snake_case wire keys
+or kebab-case keyword fields: `:display-name` becomes `"display_name"`,
+`:include-archived` becomes `"include_archived"`, and nested auth fields
+such as `:mcp-server-url` become `"mcp_server_url"`. String keys are literal.
+Metadata contents are also literal, including keyword keys: a metadata key
+`:team-name` remains `"team-name"`. This convenience applies to the
+`vaults-*` functions; the shared JSON codec retains its verbatim contract.
+
+```clojure
+(v/vaults-create client {:display-name "Cookbook demo user"
+                        :metadata {"internal_user_id" "u_demo_001"
+                                   "team" "engineering"}})
+```
+
+Omitted fields stay omitted and nil becomes JSON null, including metadata
+patches. Responses are string-keyed maps; dates stay RFC 3339 strings.
+A vault has `id` (`vlt_…`), `type`
 `"vault"`, `display_name`, `metadata`, `created_at`, `updated_at` and optional
 `archived_at`. A credential has `id` (`vcrd_…`), `type` `"vault_credential"`,
 `vault_id`, `auth`, `metadata`, timestamps and optional `display_name`.
@@ -118,7 +131,7 @@ The optional final `opts` map provides:
 |---|---|
 | `:workspace-id` | SDK `workspace_id`; sends `anthropic-workspace-id`, overriding the profile workspace for this request |
 | `:headers` | SDK `extra_headers`; lower-case string names, merged over workspace and auth headers |
-| `:query` | SDK `extra_query`; merged over list parameters; string/keyword spellings address the same wire parameter |
+| `:query` | SDK `extra_query`; merged over list parameters; string, snake_case keyword and kebab-case keyword spellings address the same wire parameter |
 | `:timeout-ms`, `:connect-timeout-ms` | Per-request transport deadlines; nil disables either |
 | `:as` | Default `:json`; `:response` returns the successful raw response map, `:stream` returns a response with an InputStream the caller must close |
 

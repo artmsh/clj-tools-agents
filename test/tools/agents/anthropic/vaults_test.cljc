@@ -99,6 +99,39 @@
                  (get-in (last @captured) [:headers "anthropic-beta"])))
           (is (= ["caller-beta" v/beta] (:betas c))))))))
 
+(deftest kebab-case-keywords-use-api-field-names-and-preserve-metadata
+  (with-mock (fn [_] {:status 200 :body "{}"})
+    (fn [client captured]
+      ;; The reported create-vault! input, checked after a real HTTP round trip.
+      (v/vaults-create client {:display-name "Cookbook demo user"
+                              :metadata {"internal_user_id" "u_demo_001" "team" "engineering"}})
+      (is (= {"display_name" "Cookbook demo user"
+              "metadata" {"internal_user_id" "u_demo_001" "team" "engineering"}}
+             (a/read-json (:body (last @captured)))))
+      (v/vaults-update client "vlt_1" {:display-name nil
+                                      :metadata {:team-name "tools" "old-key" nil}})
+      (is (= {"display_name" nil "metadata" {"team-name" "tools" "old-key" nil}}
+             (a/read-json (:body (last @captured)))))
+      (v/vaults-credentials-create client "vlt_1"
+        {:display-name "OAuth" :auth {:type "mcp_oauth" :mcp-server-url "https://mcp.example"
+                                     :access-token "secret" :expires-at nil
+                                     :refresh {:refresh-token "refresh" :token-endpoint "https://auth.example/token"
+                                               :token-endpoint-auth {:type "none"}}}
+         "metadata" {:user-label "literal-key"}})
+      (is (= {"display_name" "OAuth"
+              "auth" {"type" "mcp_oauth" "mcp_server_url" "https://mcp.example"
+                      "access_token" "secret" "expires_at" nil
+                      "refresh" {"refresh_token" "refresh" "token_endpoint" "https://auth.example/token"
+                                 "token_endpoint_auth" {"type" "none"}}}
+              "metadata" {"user-label" "literal-key"}}
+             (a/read-json (:body (last @captured)))))
+      (v/vaults-credentials-update client "vlt_1" "vcrd_1"
+        {:auth {:type "environment_variable" :secret-name "TOKEN" :secret-value "secret"
+                :networking {:type "limited" :allowed-hosts ["api.example"]}}})
+      (is (= {"auth" {"type" "environment_variable" "secret_name" "TOKEN" "secret_value" "secret"
+                      "networking" {"type" "limited" "allowed_hosts" ["api.example"]}}}
+             (a/read-json (:body (last @captured))))))))
+
 (deftest both-list-all-helpers-page-lazily-and-retain-options
   (doseq [[f path] [[#(v/vaults-list-all %1 %2 %3) "/v1/vaults"]
                     [#(v/vaults-credentials-list-all %1 "vlt_1" %2 %3) "/v1/vaults/vlt_1/credentials"]]
@@ -111,8 +144,9 @@
                            (if (= "p2" (get (query-map (:query req)) "page"))
                              last-page {"data" [{"id" "first"}] "next_page" "p2"}))})
       (fn [client captured]
-        (let [items (f client {:limit 1 :include_archived false :page "start"}
-                       {:workspace-id "w" :query {"page" "override" "extra" "filter"} :as :response})]
+        (let [items (f client {:limit 1 :include-archived true :page "start"}
+                       {:workspace-id "w" :query {"page" "override" :include-archived false "extra" "filter"}
+                        :as :response})]
           (is (empty? @captured))
           (is (= {"id" "first"} (first items)))
           (is (= 1 (count @captured)))

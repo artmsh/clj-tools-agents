@@ -133,17 +133,34 @@
    (str (vault-credentials-path fn-name vault-id) "/"
         (id-segment fn-name "credential" credential-id))))
 
+(defn- vault-field-key [k]
+  (cond
+    (keyword? k) (str/replace (name k) "-" "_")
+    (symbol? k) (name k)
+    :else k))
+
+(defn- vault-body [value]
+  (cond
+    (map? value)
+    (into {} (for [[k v] value
+                  :let [wire-key (vault-field-key k)]]
+               ;; Metadata is user data, including its keyword keys.
+               [wire-key (if (= "metadata" wire-key) v (vault-body v))]))
+    (sequential? value) (mapv vault-body value)
+    :else value))
+
 (defn- merge-query [& maps]
   ;; Keyword and string spellings address the same wire parameter. Normalize
   ;; before merging so an extra query override cannot send two page cursors.
   (apply merge (for [m maps]
                  (into {} (for [[k v] m]
-                            [(if (or (keyword? k) (symbol? k)) (name k) (str k)) v])))))
+                            [(str (vault-field-key k)) v])))))
 
 (defn- send-vault-request! [client fn-name request opts]
   (send-request! client fn-name
                  (merge (select-keys opts [:as :timeout-ms :connect-timeout-ms])
-                        request
+                        (cond-> request
+                          (contains? request :body) (update :body vault-body))
                         {:query (merge-query (:query request) (:query opts))
                          :headers (merge (when-some [ws (:workspace-id opts)]
                                            {"anthropic-workspace-id" ws})
@@ -152,6 +169,8 @@
 (defn vaults-create
   "POST /v1/vaults. request: required display_name (1–255 chars), optional
    metadata. Returns a vault (id vlt_..., type vault, timestamps, metadata).
+   Vault and credential body/query fields accept kebab-case keywords (e.g.
+   :display-name -> display_name); string keys and metadata stay literal.
    All vault and credential calls accept final opts: :workspace-id (header),
    :headers (extra lower-case headers), :query (extra query parameters),
    :timeout-ms, :connect-timeout-ms, :as (:json, :response or :stream, as in
@@ -211,12 +230,13 @@
 
 (defn vaults-credentials-create
   "POST /v1/vaults/{vault_id}/credentials — `client.beta.vaults.credentials.create`.
-   request passes through verbatim: required \"auth\" has type \"mcp_oauth\",
+   Required \"auth\" has type \"mcp_oauth\",
    \"static_bearer\" or \"environment_variable\"; optional \"display_name\"
    and \"metadata\". Returns the credential; secret fields are never returned
    by the API. Optional opts: {:workspace-id \"wrkspc_...\"}, sent as the
    anthropic-workspace-id header (overrides the client's profile workspace).
-   The same opts apply to every vaults-credentials-* function."
+   The same opts apply to every vaults-credentials-* function. Kebab-case
+   keyword fields are accepted as in vaults-create, including inside auth."
   ([client vault-id request] (vaults-credentials-create client vault-id request nil))
   ([client vault-id request opts]
    (send-vault-request! client "vaults-credentials-create"
