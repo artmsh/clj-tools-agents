@@ -119,6 +119,90 @@
       (finally (stop!)))))
 
 ;; ---------------------------------------------------------------------------
+;; Cookbook printing helper
+;; ---------------------------------------------------------------------------
+
+(deftest cookbook-stream-prints-until-end-turn-then-waits-for-idle-status
+  (let [polls (atom 0) opened (atom nil) open-stream ma/sessions-events-stream]
+    (with-mock
+      (fn [req]
+        (if (stream-path? req)
+          {:status 200 :headers sse-headers
+           :body (sse-body [{"type" "agent.message"
+                            "content" [{"type" "text" "text" "Hello"} {"type" "image"}
+                                       {"type" "text" "text" " world"}]}
+                            (idle "a" "requires_action")
+                            {"type" "agent.tool_use" "name" "github"}
+                            {"type" "agent.mcp_tool_use" "name" "ignored"}
+                            {"type" "session.thread_status_idle" "stop_reason" {"type" "end_turn"}}
+                            (idle "b" "budget_reached")
+                            {"type" "session.error" "error" {"retry_status" {"type" "terminal"}}}
+                            {"type" "agent.message" "content" [{"type" "text" "text" "Done."}]}
+                            (idle "c" "end_turn")
+                            {"type" "agent.message" "content" [{"type" "text" "text" "not printed"}]}])}
+          {:status 200 :body (a/write-json {"status" (if (= 1 (swap! polls inc)) "running" "idle")})}))
+      (fn [client captured]
+        (let [result (atom ::unset)
+              output (with-out-str
+                       (with-redefs [ma/sessions-events-stream (fn [c sid]
+                                                                (let [s (open-stream c sid nil)]
+                                                                  (reset! opened s) s))]
+                         (reset! result (ma/stream-until-end-turn client "sesn_1"))))]
+          (is (= "Hello world\n[github]\nDone." output))
+          (is (nil? @result))
+          (is (= :reduced (stream/outcome @opened)))
+          (is (= 2 @polls) "waits past the SSE/retrieve status race")
+          (is (= ["/v1/sessions/sesn_1/events/stream" "/v1/sessions/sesn_1" "/v1/sessions/sesn_1"]
+                 (mapv :path @captured)))
+          (is (every? #(= "GET" (:method %)) @captured)))))))
+
+(deftest cookbook-stream-returns-on-termination-without-polling
+  (with-mock
+    (fn [_] {:status 200 :headers sse-headers
+             :body (sse-body [{"type" "agent.message" "content" [{"type" "text" "text" "Bye"}]}
+                              {"type" "session.status_terminated"}
+                              {"type" "agent.message" "content" [{"type" "text" "text" "not printed"}]}])})
+    (fn [client captured]
+      (let [result (atom ::unset)
+            output (with-out-str (reset! result (ma/stream-until-end-turn client "sesn_1")))]
+        (is (= "Bye" output))
+        (is (nil? @result))
+        (is (= 1 (count @captured)))))))
+
+(deftest cookbook-stream-eof-also-polls-as-the-python-helper-does
+  (with-mock
+    (fn [req]
+      (if (stream-path? req)
+        {:status 200 :headers sse-headers
+         :body (sse-body [{"type" "agent.message" "content" [{"type" "text" "text" "partial"}]}])}
+        {:status 200 :body "{\"status\":\"idle\"}"}))
+    (fn [client captured]
+      (is (= "partial" (with-out-str (is (nil? (ma/stream-until-end-turn client "sesn_1"))))))
+      (is (= 2 (count @captured))))))
+
+(deftest cookbook-idle-status-deadline-expires-without-throwing
+  (with-mock (fn [_] {:status 200 :body "{\"status\":\"running\"}"})
+    (fn [client captured]
+      (is (nil? (ma/wait-for-idle-status client "sesn_1" 0)))
+      (is (empty? @captured)))))
+
+(deftest cookbook-stream-propagates-stream-and-poll-errors
+  (doseq [[phase expected requests] [[:stream :tools.agents.anthropic.error/overloaded 1]
+                                     [:poll :tools.agents.anthropic.error/not-found 2]]]
+    (with-mock
+      (fn [req]
+        (if (stream-path? req)
+          {:status 200 :headers sse-headers
+           :body (if (= phase :stream)
+                   "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n"
+                   (sse-body [(idle "a" "end_turn")]))}
+          {:status 404 :body "{}"}))
+      (fn [client captured]
+        (let [e (ex-of #(ma/stream-until-end-turn client "sesn_1"))]
+          (is (= expected (:type (ex-data e))))
+          (is (= requests (count @captured))))))))
+
+;; ---------------------------------------------------------------------------
 ;; await-idle: stop reasons and session errors
 ;; ---------------------------------------------------------------------------
 
