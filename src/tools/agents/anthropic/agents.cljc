@@ -57,6 +57,8 @@
 
    PAGING: every list endpoint here returns {\"data\" [...] \"next_page\"
    cursor-or-null}; pass the cursor back as the \"page\" query parameter.
+   Vault list functions expose {:data [...] :next-page cursor-or-nil};
+   their list-all helpers adapt that envelope to the same cursor loop.
    `tools.agents.anthropic/list-all` does NOT apply (it follows
    has_more/last_id, which these endpoints never return); use this
    namespace's `list-all` and the `*-list-all` functions.
@@ -149,6 +151,17 @@
     (sequential? value) (mapv vault-body value)
     :else value))
 
+(defn- vault-response [value]
+  (cond
+    (map? value)
+    (with-meta
+      (into {} (for [[k v] value
+                    :let [field (if (string? k) (keyword (str/replace k "_" "-")) k)]]
+                 [field (if (= :metadata field) v (vault-response v))]))
+      (meta value))
+    (sequential? value) (mapv vault-response value)
+    :else value))
+
 (defn- merge-query [& maps]
   ;; Keyword and string spellings address the same wire parameter. Normalize
   ;; before merging so an extra query override cannot send two page cursors.
@@ -157,20 +170,30 @@
                             [(str (vault-field-key k)) v])))))
 
 (defn- send-vault-request! [client fn-name request opts]
-  (send-request! client fn-name
-                 (merge (select-keys opts [:as :timeout-ms :connect-timeout-ms])
-                        (cond-> request
-                          (contains? request :body) (update :body vault-body))
-                        {:query (merge-query (:query request) (:query opts))
-                         :headers (merge (when-some [ws (:workspace-id opts)]
-                                           {"anthropic-workspace-id" ws})
-                                         (:headers opts))})))
+  (let [response (send-request! client fn-name
+                               (merge (select-keys opts [:as :timeout-ms :connect-timeout-ms])
+                                      (cond-> request
+                                        (contains? request :body) (update :body vault-body))
+                                      {:query (merge-query (:query request) (:query opts))
+                                       :headers (merge (when-some [ws (:workspace-id opts)]
+                                                         {"anthropic-workspace-id" ws})
+                                                       (:headers opts))}))]
+    (if (#{:response :stream} (:as opts)) response (vault-response response))))
+
+(defn- vault-list-all [list-page-fn params]
+  ;; Adapt the keywordized page envelope to the shared wire-cursor loop.
+  (list-all (fn [params]
+              (let [{:keys [data next-page]} (list-page-fn params)]
+                {"data" data "next_page" next-page}))
+            params))
 
 (defn vaults-create
   "POST /v1/vaults. request: required display_name (1–255 chars), optional
    metadata. Returns a vault (id vlt_..., type vault, timestamps, metadata).
    Vault and credential body/query fields accept kebab-case keywords (e.g.
    :display-name -> display_name); string keys and metadata stay literal.
+   JSON response fields use kebab-case keywords, including nested auth and
+   list page envelopes. Metadata keys remain literal; request-id still works.
    All vault and credential calls accept final opts: :workspace-id (header),
    :headers (extra lower-case headers), :query (extra query parameters),
    :timeout-ms, :connect-timeout-ms, :as (:json, :response or :stream, as in
@@ -197,7 +220,7 @@
                         {:method :post :path (vault-path "vaults-update" vault-id) :body request} opts)))
 
 (defn vaults-list
-  "GET /v1/vaults — one page, {data [...] next_page cursor-or-nil}.
+  "GET /v1/vaults — one page, {:data [...] :next-page cursor-or-nil}.
    params: include_archived (default false), limit (default 20, max 100),
    page (a previous next_page). Wire keys are snake_case."
   ([client] (vaults-list client nil))
@@ -211,11 +234,11 @@
   ([client] (vaults-list-all client nil))
   ([client params] (vaults-list-all client params nil))
   ([client params opts]
-   (list-all #(vaults-list client % (dissoc opts :as :query))
-             (merge-query params (:query opts)))))
+   (vault-list-all #(vaults-list client % (dissoc opts :as :query))
+                   (merge-query params (:query opts)))))
 
 (defn vaults-delete
-  "DELETE /v1/vaults/{vault_id}. Returns {id ... type vault_deleted}."
+  "DELETE /v1/vaults/{vault_id}. Returns {:id ... :type vault_deleted}."
   ([client vault-id] (vaults-delete client vault-id nil))
   ([client vault-id opts]
    (send-vault-request! client "vaults-delete"
@@ -245,7 +268,7 @@
 
 (defn vaults-credentials-retrieve
   "GET /v1/vaults/{vault_id}/credentials/{credential_id}. Returns the
-   credential without its secret fields. Optional opts: :workspace-id."
+   credential with keyword keys, without its secret fields. Optional opts: :workspace-id."
   ([client vault-id credential-id] (vaults-credentials-retrieve client vault-id credential-id nil))
   ([client vault-id credential-id opts]
    (send-vault-request! client "vaults-credentials-retrieve"
@@ -266,7 +289,7 @@
 (defn vaults-credentials-list
   "GET /v1/vaults/{vault_id}/credentials — one page. params (optional):
    \"include_archived\", \"limit\" (default 20, max 100), \"page\" (a previous
-   \"next_page\"). Returns {\"data\" [...] \"next_page\" cursor-or-nil}.
+   \"next_page\"). Returns {:data [...] :next-page cursor-or-nil}.
    Optional opts: :workspace-id."
   ([client vault-id] (vaults-credentials-list client vault-id nil))
   ([client vault-id params] (vaults-credentials-list client vault-id params nil))
@@ -281,12 +304,12 @@
   ([client vault-id] (vaults-credentials-list-all client vault-id nil))
   ([client vault-id params] (vaults-credentials-list-all client vault-id params nil))
   ([client vault-id params opts]
-   (list-all #(vaults-credentials-list client vault-id % (dissoc opts :as :query))
-             (merge-query params (:query opts)))))
+   (vault-list-all #(vaults-credentials-list client vault-id % (dissoc opts :as :query))
+                   (merge-query params (:query opts)))))
 
 (defn vaults-credentials-delete
   "DELETE /v1/vaults/{vault_id}/credentials/{credential_id}. Returns
-   {\"id\" \"vcrd_...\" \"type\" \"vault_credential_deleted\"}.
+   {:id \"vcrd_...\" :type \"vault_credential_deleted\"}.
    Optional opts: :workspace-id."
   ([client vault-id credential-id] (vaults-credentials-delete client vault-id credential-id nil))
   ([client vault-id credential-id opts]

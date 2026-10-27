@@ -151,13 +151,16 @@ for the complete SDK parity table, request options and session attachment.
 
 Request maps pass through to JSON verbatim, string keys, snake_case.
 The `vaults-*` functions additionally accept kebab-case keyword fields in
-bodies and list queries; metadata keys stay literal (see
+bodies and list queries and return kebab-case keyword response fields;
+metadata keys stay literal (see
 [Vaults and credentials](anthropic-vaults.md)). Ids are
 URL-encoded into one path segment, and an empty or non-string id throws
 `:tools.agents.anthropic.error/invalid-argument` before any request, as
 `tools.agents.anthropic.batches` does.
 
-**Paging.** Every list returns `{"data" [...] "next_page" cursor-or-null}`,
+**Paging.** Lists return `{"data" [...] "next_page" cursor-or-null}` on the
+wire; `vaults-*` lists expose `{:data [...] :next-page cursor-or-null}`. For
+other resources the string-keyed wire envelope is returned unchanged,
 and the cursor goes back as the `page` query parameter.
 `tools.agents.anthropic/list-all` does not apply, because it follows
 `has_more`/`last_id`, which these endpoints never return; this namespace has
@@ -225,7 +228,8 @@ Create and update accept wire keys or kebab-case keyword fields in `auth`:
 token and MCP server URL, `mcp_oauth` stores an access token and optional
 refresh configuration, and `environment_variable` stores a secret name,
 value and networking configuration. The API omits secret values from
-responses; the client returns the response map unchanged.
+responses; the client returns kebab-case keyword fields, preserving metadata
+keys and response header metadata.
 
 ```clojure
 (def credential
@@ -235,7 +239,7 @@ responses; the client returns the response map unchanged.
              "mcp_server_url" "https://mcp.example.com"
              "token" "my-api-token"}}))
 
-(ma/vaults-credentials-update client "vlt_..." (get credential "id")
+(ma/vaults-credentials-update client "vlt_..." (:id credential)
   {"display_name" "Updated name" "metadata" {"team" "tools" "old-key" nil}})
 
 (ma/vaults-credentials-list-all client "vlt_..."
@@ -244,7 +248,7 @@ responses; the client returns the response map unchanged.
 
 Update preserves omitted fields, merges metadata per key (`nil` deletes a
 key), and cannot change the credential's auth type. `delete` returns
-`{"id" "vcrd_..." "type" "vault_credential_deleted"}`; `archive` returns
+`{:id "vcrd_..." :type "vault_credential_deleted"}`; `archive` returns
 the credential with `archived_at` set. For MCP OAuth credentials,
 `vaults-credentials-mcp-oauth-validate` live-probes the configured MCP server
 and returns a `vault_credential_validation` map, including `status`
