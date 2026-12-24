@@ -430,16 +430,16 @@ Non-status error types:
 |---|---|
 | malformed request/response JSON | `:tools.agents.openai/json-encode-error` / `:tools.agents.openai/json-parse-error` |
 | missing credentials (client construction or a hand-built client map) | `:tools.agents.openai/missing-credentials` |
-| `:credential-source` not a `TokenSource`, or combined with `:api-key`; a key or token that cannot be a header value, or a source that returned none (the value is never shown); invalid `workload-identity-source` options | `:tools.agents.openai/invalid-credentials` |
+| `:credential-source` not a `TokenSource`, or combined with `:api-key`; a key or token that cannot be a header value, or a source that returned none (the value is never shown); an `authorization` header of your own that cannot be sent; invalid `workload-identity-source` options | `:tools.agents.openai/invalid-credentials` |
 | workload identity token exchange: HTTP 400/401/403 (`OAuthError`; `ex-data` `{:type :status :error}`) | `:tools.agents.openai/oauth-error` |
 | workload identity token exchange: other non-2xx, malformed 2xx body, empty subject token, `expires_in` ≤ 0 or above 1e12 (`ex-data` `{:type :status}`, never a token) | `:tools.agents.openai/token-exchange-error` |
 | built-in subject token provider failed (k8s file, Azure IMDS, GCP metadata; `SubjectTokenProviderError`) | `:tools.agents.openai/subject-token-provider-error` |
 | a callable `:api-key` returned a non-string or blank value (value never included) | `:tools.agents.openai/invalid-api-key` |
-| `:http` is not a fn; `:json` is not a `{:read :write}` codec map; `:base-url` is blank, no String or has user information; `:organization` or `:project` cannot be a header value; `:max-retries` is NaN, infinite or beyond a long (at construction, and for the last three after `assoc` too; `:option` in `ex-data`) | `:tools.agents.openai/invalid-options` |
+| `:http` is not a fn; `:json` is not a `{:read :write}` codec map; `:base-url` is blank, no String or has user information; `:organization` or `:project` cannot be a header value; `:max-retries` is NaN, infinite or beyond a long (at construction, and for the last three after `assoc` too; `:option` in `ex-data`); a `:base-url` that is no absolute http(s) URL, or a bad timeout given to `request!` (when the request is built) | `:tools.agents.openai/invalid-options` |
 | `:stream true` requested from a non-streaming function | `:tools.agents.openai/streaming-unsupported` |
 | while reducing a stream: an `error` event, or an event with a top-level `"error"` object (`:error` and `:event` in ex-data, `:body` the raw data, `:status` nil) | `:tools.agents.openai/stream-error` |
 | while reducing a stream: the connection fails mid-body | `:tools.agents.openai/api-connection-error` |
-| request rejected before any I/O (bad `:as`; files/images: missing/unsupported file or required field; a model, file, batch, agent, session or other id that is empty, `.`, `..` or no String — the SDK's `ValueError`; batches: a request that is no map or has a bad `custom_id` in `batch-input-jsonl`, named by its position, no result file id in `batches-results`) | `:tools.agents.openai/invalid-request` |
+| request rejected before any I/O (bad `:as`; files/images: missing/unsupported file or required field; a model, file, batch, agent, session or other id that is empty, `.`, `..` or no String — the SDK's `ValueError`; batches: a request that is no map or has a bad `custom_id` in `batch-input-jsonl`, named by its position, no result file id in `batches-results`), or one that cannot be built: a header (`:header` is its name; the value is not shown), the path, the method or the content type of a part. Never retried | `:tools.agents.openai/invalid-request` |
 | `files-wait-for-processing` gave up after `:max-wait-ms` (the SDK's `RuntimeError`; not an HTTP timeout; never retried) | `:tools.agents.openai/wait-timeout` |
 | response has no `"output"` / `"choices"` array, or an empty `"choices"`; a batch result line without a string `custom_id`, or a repeated one; malformed base64 in an embedding or image; a file, batch or turn list of the wrong shape; a negative, fractional or, for a chat tool call, missing index in a stream | `:tools.agents.openai/invalid-response` |
 | structurally wrong content (non-array `"content"`, non-string `"text"`, non-string non-null `"content"`) | `:tools.agents.openai/invalid-content-shape` |
@@ -485,6 +485,11 @@ tuning, on by default with `:max-retries` 2.
   already broken out); and this library's own typed refusal, the `:stream true`
   rejection — mirroring the SDK re-raising `OpenAIError` out of the send path
   without retrying.
+  A request with an `InputStream` part is sent once, and its first failure
+  surfaces: a second attempt would send what the first one left of it. This
+  holds for the 401 retry too, though the rejected token is still dropped.
+  Pass bytes, a `File` or a `Path` to have retries. An interruption of the
+  calling thread ends the call with `InterruptedException`.
 - **How long it waits.** A `Retry-After` / `retry-after-ms` inside
   `(0, 2 minutes]` is honored verbatim. Otherwise exponential backoff from
   `INITIAL_RETRY_DELAY` 0.5s, doubling per attempt, capped at
@@ -654,7 +659,10 @@ the repo's shared hand-written codec, `tools.agents.json` (see the README's
 maps with **string** keys. The wrappers throw this namespace's own
 `:tools.agents.openai/json-encode-error` / `json-parse-error` with
 `tools.agents.openai/write-json: ` / `tools.agents.openai/read-json: `
-message prefixes.
+message prefixes. The codec is strict both ways: text after the value, a
+number JSON does not know, two spellings of one key in a request
+(`{:model a "model" b}`) and more than 1,000 levels of nesting are errors,
+and an encoding error names the class of the value, never the value.
 
 ### Isolating runtime-specific I/O
 
@@ -673,10 +681,10 @@ classes, so both runtimes send identical bytes. The request map:
 | `:method`, `:url` | required; `:get`/`:post`/`:put`/`:patch`/`:delete` |
 | `:query` | params map, bracket-encoded as openai-python does (`metadata[k]=v`, `image[]=a`) by `encode-params` |
 | `:headers` | name → value map; a vector value sends the header once per element |
-| `:body` | `nil`, String, `byte[]`, `File`, `Path` or `InputStream` |
+| `:body` | `nil`, String, `byte[]`, `File`, `Path` or `InputStream`, which can be sent only once (`one-shot-body?`), so no client retries it |
 | `:multipart` | `[{:name :content :filename :content-type}]` instead of `:body`; File/Path parts stream from disk and the body keeps a Content-Length; names are sent verbatim, so `image[]` twice is two parts |
 | `:as` | `:string` (default), `:bytes` (raw `byte[]`), `:stream` (`InputStream`) |
-| `:timeout-ms` | deadline in ms: the whole response for `:string`/`:bytes`, the response headers only for `:stream` (a stream body is never timed); default 600000 when the key is absent, none when nil |
+| `:timeout-ms` | deadline in ms: the whole response for `:string`/`:bytes`, the response headers only for `:stream` (a stream body is never timed, but the body of a non-2xx answer, read with `error-body`, is); default 600000 when the key is absent, none when nil |
 | `:connect-timeout-ms` | connect timeout in ms; default 5000 when absent, none when nil; ignored with `:client` |
 | `:client` | an `HttpClient`; defaults to one shared, lazily built client per `:connect-timeout-ms` value (`tools.agents.http/client` builds another) |
 
@@ -727,7 +735,8 @@ public function, so there is exactly one copy of the retry loop:
   (`"tools.agents.openai.agents/sessions-create"`) is used verbatim.
 - `:as :stream` returns the whole 2xx response `{:status :headers :body
   InputStream}` (caller closes the body) after the same retry loop; a non-2xx
-  body is read to a String and closed before the retry/error decision. It is
+  body is read to a String within the request's `:timeout-ms` and closed
+  before the retry/error decision. It is
   the `:send!` a streaming function hands to
   `tools.agents.stream/open-event-stream` (see
   `tools.agents.openai.agents/sessions-events-stream`).
@@ -769,7 +778,7 @@ read, which then returns what it accumulated. On JVM the value is also
 `java.io.Closeable` (`with-open`); Babashka's `reify` allows one Java
 interface only, so `close!` is the portable call. There is no read-idle
 timeout (a client's `:timeout-ms` bounds only the wait for the response
-headers); a watchdog calling `close!` is the way to bound a stalled stream.
+headers and the body of an error); a watchdog calling `close!` is the way to bound a stalled stream.
 
 **Truncation is the caller's concern.** EOF without a terminal event
 reduces exactly like a complete stream, and an unterminated final event is

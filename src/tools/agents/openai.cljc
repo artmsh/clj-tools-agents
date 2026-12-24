@@ -746,14 +746,35 @@
         :else         (str body)))
 
 (defn- slurp-error-stream
-  "`:as :stream` only: a non-2xx response's InputStream body read to a String
-   and closed, so the retry and error paths below see a String as for :string."
-  [as {:keys [status body] :as resp}]
+  "`:as :stream` only: a non-2xx response's InputStream body read to a String,
+   within the request's timeout, and closed, so the retry and error paths
+   below see a String as for :string."
+  [as timeout-ms {:keys [status body] :as resp}]
   (cond
     (not= as :stream)            resp
     (and status (<= 200 status 299)) (assoc resp :body (http/stream-body body))
-    :else (assoc resp :body (with-open [^java.io.InputStream in (http/stream-body body)]
-                              (String. (.readAllBytes in) "UTF-8")))))
+    :else (assoc resp :body (http/error-body resp timeout-ms))))
+
+(defn- absolute-http-url? [url]
+  (boolean (try (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))
+                (catch IllegalArgumentException _ nil))))
+
+(defn- refused-request
+  "The error of this namespace for a request tools.agents.http could not
+   build, e. What was wrong is named, its value is not shown."
+  [label base-url e]
+  (let [{:keys [problem header option]} (ex-data e)
+        [type msg extra]
+        (cond
+          option
+          [:invalid-options (str option " must be nil or a positive number of milliseconds up to 1e15") {:option option}]
+          (and (= :url problem) (not (absolute-http-url? base-url)))
+          [:invalid-options ":base-url is not an absolute http(s) URL" {:option :base-url}]
+          (and (= :header problem) (= "authorization" (str/lower-case (str header))))
+          [:invalid-credentials "the authorization header has a character that cannot be sent" nil]
+          :else
+          [:invalid-request (str/replace-first (ex-message e) #"^tools\.agents\.http/[^:]*: " "") (when header {:header header})])]
+    (ex-info (str label ": " msg) (merge {:type (keyword "tools.agents.openai" (name type))} extra))))
 
 (defn- decode-success [codec as body]
   (case as
@@ -761,23 +782,26 @@
     :string body
     :bytes  body))
 
-(defn- out-of-time!
+(defn- out-of-time
   "The deadline `poll-until` put on the client has passed. Never leaves
    `poll-until`."
   [label]
-  (throw (ex-info (str label ": out of time") {:type ::out-of-time})))
+  (ex-info (str label ": out of time") {:type ::out-of-time}))
 
 (defn- send-in-time!
   "(http req), its :timeout-ms cut to what `poll-until` left of the deadline.
-   A timeout at the cut is the end of the deadline, not a slow server."
+   A timeout at the cut is the end of the deadline, not a slow server. A
+   request that cannot be built throws an error of this namespace."
   [label client http req]
   (let [left (when-let [time-left (::time-left client)] (max 1 (long (min (time-left) 1e15))))
-        own  (:timeout-ms req)]
-    (if (and left (or (nil? own) (< left own)))
-      (try (http (assoc req :timeout-ms left))
-           (catch Exception e
-             (if (http/timeout-exception? e) (out-of-time! label) (throw e))))
-      (http req))))
+        own  (:timeout-ms req)
+        cut? (and left (or (nil? own) (< left own)))]
+    (try (http (if cut? (assoc req :timeout-ms left) req))
+         (catch Exception e
+           (throw (cond
+                    (= :tools.agents.http/invalid-request (:type (ex-data e))) (refused-request label (:base-url client) e)
+                    (and cut? (http/timeout-exception? e)) (out-of-time label)
+                    :else e))))))
 
 (defn request!
   "The one OpenAI transport every resource method uses: tools.agents.openai,
@@ -802,14 +826,17 @@
                  tools.agents.http/encode-params
      :body       optional JSON value (map, vector, ...), encoded by `write-json`
      :multipart  optional tools.agents.http multipart parts, instead of :body;
-                 no JSON content-type is sent
+                 no JSON content-type is sent. With an InputStream in a part
+                 the request is sent once: no retry, also not after a 401,
+                 and the first failure surfaces. Pass a byte[], File or Path
+                 to have retries
      :headers    extra headers merged over the defaults on every attempt,
                  e.g. {\"openai-beta\" \"agents=v1\"}
      :as         :json (default: decode a 2xx body, empty body -> nil) |
                  :string (raw String, no decode) | :bytes (raw byte[]) |
                  :stream (return the whole 2xx response {:status :headers
                  :body InputStream}; the caller owns and must close the body;
-                 a non-2xx body is read and closed here)
+                 a non-2xx body is read, within :timeout-ms, and closed here)
      :timeout-ms / :connect-timeout-ms
                  per-request override of the client's values (nil disables)
                  a distinct :connect-timeout-ms selects a cached shared
@@ -828,6 +855,11 @@
      - no response after the budget: :tools.agents.openai/api-connection-error
      - malformed 2xx JSON: :tools.agents.openai/json-parse-error, not retried
        (the SDK decodes after its retry loop)
+     - a request that cannot be built, never retried, its value never shown:
+       :tools.agents.openai/invalid-options for the base URL or a timeout,
+       invalid-credentials for the authorization header, else invalid-request
+   An interruption of the calling thread ends the call with
+   InterruptedException.
 
    401: with a :credential-source client, every 401 invalidates the token
    that attempt sent (`_client.py:582`); the first also retries once, outside
@@ -845,30 +877,33 @@
      (let [url         (endpoint-url (checked-base-url label (:base-url client)) path)
            codec       (client-codec client)
            body-str    (when (some? body) ((:write codec) body))
-           max-retries (resolve-max-retries label (:max-retries client))]
+           max-retries (resolve-max-retries label (:max-retries client))
+           one-shot?   (http/one-shot-body? req)
+           http-req    (cond-> (http/with-timeouts {:method method
+                                                    :url    url
+                                                    :query  query
+                                                    :as     (case as (:bytes :stream) as :string)}
+                                                   client req)
+                         body-str  (assoc :body body-str)
+                         multipart (assoc :multipart multipart))]
        (retry/with-retries
-        {:max-retries           max-retries
+        {:max-retries           (if one-shot? 0 max-retries)
          ;; Outside the try: a token fetch failure is not a connection failure.
          :prepare               (fn [_]
                                   (when-let [time-left (::time-left client)]
-                                    (when-not (pos? (time-left)) (out-of-time! label)))
+                                    (when-not (pos? (time-left)) (throw (out-of-time label))))
                                   (attempt-credential label client))
          :attempt               (fn [credential]
-                                  (slurp-error-stream as (send-in-time!
-                                                          label client (or (:http client) http/request!)
-                                                          (cond-> (http/with-timeouts
-                                                                   {:method  method
-                                                                    :url     url
-                                                                    :query   query
-                                                                    :headers (request-headers label credential client (some? multipart) headers)
-                                                                    :as      (case as (:bytes :stream) as :string)}
-                                                                   client req)
-                                                            body-str  (assoc :body body-str)
-                                                            multipart (assoc :multipart multipart)))))
+                                  (slurp-error-stream
+                                   as (:timeout-ms http-req)
+                                   (send-in-time! label client (or (:http client) http/request!)
+                                                  (assoc http-req :headers (request-headers label credential client (some? multipart) headers)))))
          :rethrow?              own-error?
          :unauthorized?         (fn [{:keys [response]}] (= 401 (:status response)))
-         ;; Invalidate first, on every 401; retry only once.
-         :on-unauthorized       (fn [{:keys [prepared]}] (invalidate-credentials! client prepared))
+         ;; Invalidate first, on every 401; retry only once, and only a body
+         ;; that can be sent again.
+         :on-unauthorized       (fn [{:keys [prepared]}]
+                                  (and (invalidate-credentials! client prepared) (not one-shot?)))
          :invalidate-every-401? true
          ;; No response at all (DNS, connection refused, TLS handshake,
          ;; timeout): the SDK retries these without consulting _should_retry.

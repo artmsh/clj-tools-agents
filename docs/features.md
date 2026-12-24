@@ -97,7 +97,7 @@ Details: [openai](openai.md), [openai-agents](openai-agents.md).
 - **O6** authenticate with a workload identity token from Kubernetes, Azure or Google Cloud, in order to run without a stored key. The token is refreshed 1200 s before expiry, or halfway through a shorter life, and errors never contain it, not even when the token server quotes it. (`4bd8c50` → `e85c9af`, #38)
 - **O7** have a retry follow the server's headers, in order to wait as long as it asks. The wait is `retry-after-ms`, then `retry-after` in seconds or as a date; above 120 s nothing is retried. Otherwise `x-should-retry` decides, then the status. A value that makes no sense is passed over. (`f8b71eb`, `471e72a`)
 - **O8** find the headers, request id and retry count in an error, in order to report it or read what a gateway put there. (`d08a4a1`, #54)
-- **O9** call an endpoint that has no function yet with `request!`, in order not to wait for one. It has the same retries, credentials and errors, and returns JSON, text, bytes or a stream. (`217ecbe`, #41)
+- **O9** call an endpoint that has no function yet with `request!`, in order not to wait for one. It has the same retries, credentials and errors, and returns JSON, text, bytes or a stream. An `InputStream` can be read only once, so a request with one is sent once. (`217ecbe`, #41)
 
 ### Other resources
 
