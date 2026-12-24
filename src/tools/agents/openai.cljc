@@ -1150,11 +1150,16 @@
 (def ^:private snapshot-response-types
   #{"response.created" "response.in_progress" "response.queued"})
 
-(defn- assoc-grow
-  "assoc at index i, padding with nil when i is past the end."
-  [v i x]
-  (let [v (if (vector? v) v [])]
-    (if (< i (count v)) (assoc v i x) (conj (into v (repeat (- i (count v)) nil)) x))))
+(defn- event-index
+  "The output_index or content_index of a Responses event. The events are
+   placed by it, so one that is missing, negative or no integer throws."
+  [event k]
+  (let [i (get event k)]
+    (when-not (and (integer? i) (not (neg? i)))
+      (throw (ex-info (str "tools.agents.openai/accumulate-response-event: " (get event "type") " needs a non-negative integer \""
+                           k "\", got: " (pr-str i))
+                      {:type :tools.agents.openai/invalid-response :status nil :body nil})))
+    i))
 
 (defn- response-items [acc] (or (::items (meta acc)) (sorted-map)))
 
@@ -1169,20 +1174,30 @@
    is in `types` (nil: any type)."
   [acc idx types f]
   (let [items (response-items acc)
-        item  (when (integer? idx) (get items idx))]
+        item  (get items idx)]
     (if (and (map? item) (or (nil? types) (contains? types (get item "type"))))
       (with-items acc (assoc items idx (f item)))
       acc)))
 
 (defn- update-part
   "Apply f to content part ci of a message item, starting from `default`
-   when no content_part.added created it."
+   when no content_part.added created it. The parts are kept by index in the
+   item's metadata and \"content\" rebuilt from them in index order, so an
+   index is neither a position nor a size."
   [item ci default f]
-  (if (integer? ci)
-    (let [content (get item "content")
-          part    (get content ci)]
-      (assoc item "content" (assoc-grow content ci (f (if (map? part) part default)))))
-    item))
+  (let [content (get item "content")
+        parts   (or (::parts (meta item))
+                    (into (sorted-map) (map-indexed vector) (when (sequential? content) content)))
+        part    (get parts ci)
+        parts   (assoc parts ci (f (if (map? part) part default)))]
+    (vary-meta (assoc item "content" (vec (vals parts))) assoc ::parts parts)))
+
+(defn- without-side-state
+  "acc without the metadata the fold keeps; ::stream-complete? stays."
+  [acc]
+  (let [clean (fn [item] (if (::parts (meta item)) (vary-meta item dissoc ::parts) item))]
+    (cond-> (vary-meta acc dissoc ::items ::done-items)
+      (vector? (get acc "output")) (update "output" #(mapv clean %)))))
 
 (defn accumulate-response-event
   "Reducing fn folding Responses stream events into the final Response map
@@ -1202,7 +1217,10 @@
        content_index; output_text.delta / refusal.delta append to a message
        part and function_call_arguments.delta to a function_call item's
        \"arguments\"; every *.done replaces the accumulated value. A delta for
-       an item never added is ignored (the SDK raises).
+       an item never added is ignored (the SDK raises). Items and parts are
+       kept by index and returned in index order, whatever order they arrive
+       in, and a gap in the indexes is not filled. An index that is missing,
+       negative or no integer throws :tools.agents.openai/invalid-response.
      - `error` event, or a top-level \"error\" object:
        throws :tools.agents.openai/stream-error.
      - other event types: ignored.
@@ -1211,13 +1229,13 @@
    partial and final results. Arities: [] -> nil, [acc] -> acc,
    [acc event] -> acc."
   ([] nil)
-  ([acc] (when acc (vary-meta acc dissoc ::items ::done-items)))
+  ([acc] (when acc (without-side-state acc)))
   ([acc event]
    (when-let [e (stream-event-error "accumulate-response-event" event nil)] (throw e))
    (let [acc (or acc {})
          t   (when (map? event) (get event "type"))
-         idx (when (map? event) (get event "output_index"))
-         ci  (when (map? event) (get event "content_index"))
+         idx #(event-index event "output_index")
+         ci  #(event-index event "content_index")
          s   (fn [k] (let [v (get event k)] (when (string? v) v)))]
      (cond
        (or (nil? t) (stream-complete? acc)) acc
@@ -1247,48 +1265,48 @@
        (case t
          ("response.output_item.added" "response.output_item.done")
          (let [item (get event "item")]
-           (if (and (map? item) (integer? idx))
-             (cond-> (with-items acc (assoc (response-items acc) idx item))
+           (if (map? item)
+             (cond-> (with-items acc (assoc (response-items acc) (idx) item))
                (= t "response.output_item.done")
-               (vary-meta update ::done-items (fnil assoc (sorted-map)) idx item))
+               (vary-meta update ::done-items (fnil assoc (sorted-map)) (idx) item))
              acc))
 
          ("response.content_part.added" "response.content_part.done")
          (let [part (get event "part")]
            (if (map? part)
-             (update-item acc idx nil #(update-part % ci part (constantly part)))
+             (update-item acc (idx) nil #(update-part % (ci) part (constantly part)))
              acc))
 
          "response.output_text.delta"
-         (update-item acc idx #{"message"}
-                      #(update-part % ci {"type" "output_text" "text" "" "annotations" []}
+         (update-item acc (idx) #{"message"}
+                      #(update-part % (ci) {"type" "output_text" "text" "" "annotations" []}
                                     (fn [p] (update p "text" str (s "delta")))))
 
          "response.output_text.done"
          (if-let [text (s "text")]
-           (update-item acc idx #{"message"}
-                        #(update-part % ci {"type" "output_text" "text" "" "annotations" []}
+           (update-item acc (idx) #{"message"}
+                        #(update-part % (ci) {"type" "output_text" "text" "" "annotations" []}
                                       (fn [p] (assoc p "text" text))))
            acc)
 
          "response.refusal.delta"
-         (update-item acc idx #{"message"}
-                      #(update-part % ci {"type" "refusal" "refusal" ""}
+         (update-item acc (idx) #{"message"}
+                      #(update-part % (ci) {"type" "refusal" "refusal" ""}
                                     (fn [p] (update p "refusal" str (s "delta")))))
 
          "response.refusal.done"
          (if-let [refusal (s "refusal")]
-           (update-item acc idx #{"message"}
-                        #(update-part % ci {"type" "refusal" "refusal" ""}
+           (update-item acc (idx) #{"message"}
+                        #(update-part % (ci) {"type" "refusal" "refusal" ""}
                                       (fn [p] (assoc p "refusal" refusal))))
            acc)
 
          "response.function_call_arguments.delta"
-         (update-item acc idx #{"function_call"} #(update % "arguments" str (s "delta")))
+         (update-item acc (idx) #{"function_call"} #(update % "arguments" str (s "delta")))
 
          "response.function_call_arguments.done"
          (if-let [args (s "arguments")]
-           (update-item acc idx #{"function_call"} #(assoc % "arguments" args))
+           (update-item acc (idx) #{"function_call"} #(assoc % "arguments" args))
            acc)
 
          acc)))))
