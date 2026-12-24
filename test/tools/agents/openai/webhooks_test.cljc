@@ -109,15 +109,19 @@
   ;; HMAC pads a key with zeros to the block size, so anybody can sign for an
   ;; empty key. The SDK accepts it; this library does not, on purpose.
   (let [forged {"webhook-id" "evt_synthetic" "webhook-timestamp" (str now)
-                "webhook-signature" (str "v1," (hmac-b64 (byte-array 64) (str "evt_synthetic." now "." payload)))}]
+                "webhook-signature" (str "v1," (hmac-b64 (byte-array 64) (str "evt_synthetic." now "." payload)))}
+        resolve-secret wh/resolve-webhook-secret
+        ;; "" falls through to the environment: an empty one, not this process's.
+        without-env    (fn [f]
+                         (with-redefs-fn {#'wh/resolve-webhook-secret (fn [opts _] (resolve-secret opts (constantly nil)))}
+                           #(err-type f)))]
     (doseq [secret ["" "whsec_" "whsec_=" "whsec_***" "whsec_ä!" "whsec_\r\n"]
-            :let [;; "" falls through to the environment of this process.
-                  want (if (= "" secret)
-                         #{:tools.agents.openai/missing-webhook-secret :tools.agents.openai/invalid-webhook-signature-error}
-                         #{:tools.agents.openai/invalid-webhook-secret})]]
+            :let [want (if (= "" secret)
+                         :tools.agents.openai/missing-webhook-secret
+                         :tools.agents.openai/invalid-webhook-secret)]]
       (testing (pr-str secret)
-        (is (contains? want (err-type #(wh/verify-signature payload forged {:secret secret :now-s now}))))
-        (is (contains? want (err-type #(wh/unwrap payload forged {:client {:webhook-secret secret} :now-s now})))
+        (is (= want (without-env #(wh/verify-signature payload forged {:secret secret :now-s now}))))
+        (is (= want (without-env #(wh/unwrap payload forged {:client {:webhook-secret secret} :now-s now})))
             "as the client's secret")
         (is (= :tools.agents.openai/invalid-webhook-secret
                (err-type #(wh/compute-signature payload "evt_synthetic" "1" secret))))))))
