@@ -72,7 +72,7 @@ Details: [anthropic](anthropic.md), [anthropic-agents](anthropic-agents.md), [an
 
 - **A10** have credentials found in the Python SDK's order, in order to move between the two without reconfiguring. The order is explicit option, environment key or token, named profile, workload identity, then the default profile. A blank variable is unset. An API key wins over a token; only `:credential-source` and `:profile` conflict with other credentials and throw. A credential that no header can carry is refused without showing it. (`f8b71eb`, `221ef42`, `700b6f5`, #14)
 - **A11** authenticate with a workload identity token, in order to run in CI without a stored key. The identity file is read again for each exchange, the exchange goes only to HTTPS or to a host that really is loopback, and errors never contain a token. (`221ef42`, #35)
-- **A12** use a profile written by `ant auth login`, in order to share that login. A refreshed token is written back atomically with mode 0600, and a credentials file that is a symlink or readable by others is refused. No lock guards two processes that refresh together. (`700b6f5`, #36)
+- **A12** use a profile written by `ant auth login`, in order to share that login. A refreshed token is written back atomically with mode 0600, also when the caller that began the refresh is interrupted, and a credentials file that is a symlink or readable by others is refused. No lock guards two processes that refresh together. (`700b6f5`, #36)
 
 ### Managed agents
 

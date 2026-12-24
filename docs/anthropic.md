@@ -312,13 +312,18 @@ On POSIX a symlink or any group/other permission bit is refused
   no usable string makes the reply an error and the file stays as it was.
   Non-200 is an error. A refresh is posted once, also on a 401: the refresh
   token may be used up by then.
+- Once it has begun, a refresh, POST and write-back together, runs to its end
+  on a daemon thread of its own, within the exchange timeout. A caller that is
+  interrupted gets its `InterruptedException` at once; every other caller of the
+  client joins the refresh that is running, and one that comes later finds its
+  result in the file. A failure goes to those who wait for it and is not kept.
+  A caller interrupted before the refresh begins posts nothing. The end of the
+  process does end a refresh.
 - Write-back (`_providers.py:447-487,608-615`): the existing file map with
   `version`, `type`, `access_token`, `expires_at` (seconds) and
   `refresh_token` updated, unknown fields kept. A temp file is created
   **0600** in the same directory (parent created 0700 if missing), written,
-  fsynced, then renamed over the target with `ATOMIC_MOVE`. An
-  interruption of the thread does not stop the write and is handed on
-  afterwards. On failure the
+  fsynced, then renamed over the target with `ATOMIC_MOVE`. On failure the
   temp file is removed, the original is untouched, and the call **throws**
   `profile`: the server may already have rotated the refresh token. No file
   lock (the SDK has none): two processes refreshing at once can invalidate
@@ -329,7 +334,9 @@ On POSIX a symlink or any group/other permission bit is refused
 `oidc_federation` (`_providers.py:634-680`): the Workload Identity Federation
 exchange above, with `credentials/<profile>.json` as a cross-process cache.
 A disk token is reused while `now < expires_at - 30 s`. After an exchange the
-file is rewritten the same atomic way, but an I/O failure is ignored.
+file is rewritten the same atomic way, but an I/O failure is ignored. An
+interruption during the write does not stop it and is handed on afterwards; one
+during the exchange ends it, and the next caller exchanges again.
 
 401 and force (`_cache.py:76-103,177-185`): a 401 on an API request
 invalidates the token and arms a one-shot force flag, so the next fetch skips

@@ -891,45 +891,93 @@
 ;; Token fetchers, one per authentication.type (_providers.py:494-733)
 ;; ---------------------------------------------------------------------------
 
-(defn- fetch-user-oauth
-  "_providers.py:509-617. Without client_id the file is externally rotated:
-   return what it holds, never refresh. With client_id: the disk token while
-   now < expires_at (strict; the cache owns proactive refresh), unless
-   force?; otherwise a refresh_token grant whose result is written back
-   atomically before it is returned. A failed write-back THROWS: the refresh
-   token may already have rotated server-side."
-  [{:keys [credentials-file profile config base-url http-fn timeout-ms now-ms]} force?]
+(defn- stored-login
+  "What the credentials file has to offer: {:token :expires-at}, or
+   {:creds :client-id} when a refresh is due. Without client_id the file is
+   externally rotated: what it holds, never a refresh. With client_id: the
+   disk token while now < expires_at (strict; the cache owns proactive
+   refresh), unless force?."
+  [{:keys [credentials-file profile config now-ms]} force?]
   (let [f         credentials-file
-        auth      (get config "authentication")
         creds     (read-credentials! f profile auth-type-user-oauth)
         access    (stored-access-token! creds f)
-        client-id (get auth "client_id")]
+        client-id (get-in config ["authentication" "client_id"])]
     (if-not (truthy? client-id)
       {:token access :expires-at (some-> (coerce-expires-at (get creds "expires_at") f) (* 1000))}
-      (let [refresh (get creds "refresh_token")]
-        (when-not (non-blank-string? refresh)
+      (do
+        (when-not (non-blank-string? (get creds "refresh_token"))
           (exchange-error! (str "credentials file for profile " (pr-str profile) " (authentication.type "
                                 (pr-str auth-type-user-oauth) " with client_id) must include 'refresh_token': " f)))
         (let [exp (coerce-expires-at (get creds "expires_at") f)]
           (if (and (not force?) exp (< (now-ms) (* 1000 exp)))
             {:token access :expires-at (* 1000 exp)}
-            (let [{:keys [token expires-at-s refresh-token]}
-                  (refresh-access-token! {:base-url base-url :refresh-token refresh
-                                          :old-access-token access :client-id client-id :http-fn http-fn
-                                          :timeout-ms timeout-ms :now-ms now-ms})]
-              (try
-                (write-credentials! f (assoc creds
-                                             "version"       credentials-file-version
-                                             "type"          credentials-file-type
-                                             "access_token"  token
-                                             "expires_at"    expires-at-s
-                                             "refresh_token" refresh-token))
-                (catch Exception e
-                  (profile-error! (str "refreshed credentials could not be written back to " f ": "
-                                       (.getName (class e)) "; the refresh token may have rotated "
-                                       "server-side and been lost.")
-                                  f)))
-              {:token token :expires-at (* 1000 expires-at-s)})))))))
+            {:creds creds :client-id client-id}))))))
+
+(defn- refresh-login!
+  "The refresh_token grant for creds, whose result is written back atomically
+   before it is returned. A failed write-back THROWS: the refresh token may
+   already have rotated server-side."
+  [{:keys [credentials-file base-url http-fn timeout-ms now-ms]} {:keys [creds client-id]}]
+  (let [f credentials-file
+        {:keys [token expires-at-s refresh-token]}
+        (refresh-access-token! {:base-url base-url :refresh-token (get creds "refresh_token")
+                                :old-access-token (get creds "access_token") :client-id client-id :http-fn http-fn
+                                :timeout-ms timeout-ms :now-ms now-ms})]
+    (try
+      (write-credentials! f (assoc creds
+                                   "version"       credentials-file-version
+                                   "type"          credentials-file-type
+                                   "access_token"  token
+                                   "expires_at"    expires-at-s
+                                   "refresh_token" refresh-token))
+      (catch Exception e
+        (profile-error! (str "refreshed credentials could not be written back to " f ": "
+                             (.getName (class e)) "; the refresh token may have rotated "
+                             "server-side and been lost.")
+                        f)))
+    {:token token :expires-at (* 1000 expires-at-s)}))
+
+(defn- begin-refresh!
+  "The promise of {:value} or {:error} of the refresh that is running, or of a
+   new one on a daemon thread of its own: once the grant is posted the refresh
+   token is used up, so an interruption of a caller must not stop it. refresh
+   holds the promise until a caller has taken the result; a failure is not
+   kept. The file is read again there, it may have changed since."
+  [{:keys [refresh] :as ctx} force?]
+  (when (Thread/interrupted)
+    (throw (InterruptedException. "interrupted before the refresh began")))
+  (locking refresh
+    (or @refresh
+        (let [p   (promise)
+              run (bound-fn []
+                    (let [result (try {:value (let [login (stored-login ctx force?)]
+                                                (if (:token login) login (refresh-login! ctx login)))}
+                                      (catch Throwable e {:error e}))]
+                      (when (:error result) (reset! refresh nil))
+                      (deliver p result)))]
+          (reset! refresh p)
+          (doto (Thread. ^Runnable run) (.setDaemon true) (.start))
+          p))))
+
+(defn- fetch-user-oauth
+  "_providers.py:509-617: the token of the credentials file, or of a refresh
+   when that is due (stored-login). One refresh runs at a time and every
+   caller joins it. One that has ended after its callers were interrupted has
+   left its result in the file: that is used, also when force? is true, which
+   was meant for the token before it."
+  [{:keys [refresh] :as ctx} force?]
+  (let [begun @refresh
+        ended (when (and begun (realized? begun)) begun)
+        take! (fn [p]
+                (let [{:keys [value error]} @p]
+                  (compare-and-set! refresh p nil)
+                  (if error (throw error) value)))]
+    (if (and begun (not ended))
+      (take! begun)
+      (let [force? (and force? (nil? ended))
+            login  (stored-login ctx force?)]
+        (when ended (compare-and-set! refresh ended nil))
+        (if (:token login) login (take! (begin-refresh! ctx force?)))))))
 
 (defn- federation-delegate
   "_providers.py:682-733: the jwt-bearer inputs for an oidc_federation
@@ -1120,6 +1168,7 @@
                       :config           config
                       :getenv           getenv
                       :delegate         (atom nil)
+                      :refresh          (atom nil) ; see begin-refresh!
                       :base-url         token-base
                       :http-fn          http-fn
                       :timeout-ms       timeout-ms
