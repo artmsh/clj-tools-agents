@@ -157,12 +157,14 @@ Session create accepts `:environment-id`, `:vault-ids` and `:initial-events`;
 session create/retrieve/update/list/archive/delete responses use keyword fields too.
 Metadata contents and tool `input_schema`/`output_schema` contents keep
 literal keys in both directions, preserving property names and required
-field references. String request keys remain literal. Environment and session
+field references. String request keys remain literal. Two spellings of one
+field in a map, or a namespaced keyword, throw `invalid-argument`; a response
+key that would not turn back into itself (`"a-b"`, `"x/y"`) stays a string. Environment and session
 event methods (send, list and stream) retain snake_case wire keys.
 See [Vaults and credentials](anthropic-vaults.md)
 for vault examples. Ids are
-URL-encoded into one path segment, and an empty or non-string id throws
-`:tools.agents.anthropic.error/invalid-argument` before any request, as
+URL-encoded into one path segment, and an id that is empty, `"."`, `".."` or no
+string throws `:tools.agents.anthropic.error/invalid-argument` before any request, as
 `tools.agents.anthropic.batches` does.
 
 **Paging.** Lists return `{"data" [...] "next_page" cursor-or-null}` on the
@@ -314,8 +316,9 @@ without extra newlines, and prints each `agent.tool_use` name as
 `sessions-retrieve` every 250 ms for up to 5000 ms, absorbing the race where
 the end-turn event arrives before retrieve reports idle and an immediate
 archive would fail. `(ma/wait-for-idle-status client sid max-wait-ms)`
-overrides that deadline; expiration returns nil too. An in-flight request
-or the final sleep can overrun the deadline.
+overrides that deadline; expiration returns nil too. At least one poll is
+made, and the deadline bounds the whole call: a poll's timeout and its retries
+are cut to the time left. Only a token exchange keeps its own 30 s.
 
 As in the Python helper, termination returns nil immediately without
 polling, EOF proceeds to the idle poll, and other idle reasons (including
@@ -366,11 +369,16 @@ the history, so `await-idle` on the tail would wait for an idle that is not
 coming. `await-resumed` settles from the history first: when the history's
 last session status event is an idle, `session.status_terminated` or
 `session.deleted`, it closes the stream and runs `await-idle` over the
-history since the previous status event, so a `retries_exhausted` idle
-throws `turn-failed` with the `session.error` before it, a termination
+history since the previous idle or termination, so a `retries_exhausted` idle
+throws `turn-failed` with the last `session.error` of that turn (also when the
+session was rescheduled after it), a termination
 throws `session-terminated`, and a paused `requires_action` is returned with
 the `event_ids` the guide names as the calls still to answer. Otherwise it
-awaits the stream. `current-idle` is the bare locator (the last status event
+awaits the stream, and also when a user event that starts work (a message, a
+tool result, a confirmation; not an interrupt) follows the last idle: a turn is
+pending then. A `session.error` the history already has for the turn in
+progress counts as if the stream had brought it, a terminal one at once;
+`:on-event` sees only the events of the stream. `current-idle` is the bare locator (the last status event
 when it is an idle, whatever its stop reason).
 
 ```clojure
@@ -401,7 +409,10 @@ workspace selection, auth maps, nested ids, cursor paging and HTTP errors)
 and `agents_stream_test.cljc` (stream, cookbook printing and idle settling,
 `await-idle`, the
 `requires_action` round trip with two blocking ids, `resume-stream`
-dropping duplicates) run against `tools.agents.test-support/start-server!`
+dropping duplicates), `turns_test.cljc` (closed streams, exceptions in
+`:on-event`, failing history pages), `resume_test.cljc` (what `await-resumed` settles from
+the history, cursors and the idle poll's deadline) and `fields_test.cljc`
+(keyword and wire spellings, there and back) run against `tools.agents.test-support/start-server!`
 in the anthropic suite on both runtimes:
 
 ```sh

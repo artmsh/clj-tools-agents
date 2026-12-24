@@ -1,0 +1,255 @@
+(ns tools.agents.anthropic.wire-test
+  "What one call puts on the wire, how often, and what it makes of each
+   status: the scenarios of docs/qa/anthropic.md that need no socket.
+   Injected :http fn."
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
+            [tools.agents.anthropic :as a]
+            [tools.agents.anthropic.agents :as ma]
+            [tools.agents.anthropic.batches :as batches]
+            [tools.agents.anthropic.credentials :as creds]
+            [tools.agents.anthropic.support :refer [default-source err-type expired-creds json-reply leaks? oauth-config
+                                                    oidc-config profile-dir profile-file recorder thrown]]
+            [tools.agents.token :as token]))
+
+(defn- run
+  "(call client) over a transport that answers with replies in order, the last
+   one for ever; a Throwable among them is thrown. Returns {:value or :error,
+   :requests, :slept}."
+  [replies opts call]
+  (let [left  (atom replies)
+        [http requests] (recorder (fn [_]
+                                    (let [r (first @left)]
+                                      (when (next @left) (swap! left next))
+                                      (if (instance? Throwable r) (throw r) r))))
+        slept (atom [])
+        value (atom nil)
+        e     (binding [a/*sleep-fn* #(swap! slept conj %)]
+                (thrown #(reset! value (call (a/client (merge {:api-key "k" :http http :base-url "https://x.example"} opts))))))]
+    {:value @value :error e :requests @requests :slept @slept}))
+
+(defn- body-of [r] (a/read-json (:body (first (:requests r)))))
+
+;; ---------------------------------------------------------------------------
+;; Requests
+;; ---------------------------------------------------------------------------
+
+(deftest body-is-the-request-map-as-it-is ; ANT-1
+  (doseq [[op call path] [["messages-create" a/messages-create "/v1/messages"]
+                          ["count-tokens" a/count-tokens "/v1/messages/count_tokens"]]]
+    (testing op
+      (let [r (run [(json-reply {"ok" 1})] {}
+                #(call % {:model "m" :max_tokens 5 :max-tokens 6 "future_field" {:a_b [nil {"c-d" nil}]} "n" nil}))]
+        (is (= {"model" "m" "max_tokens" 5 "max-tokens" 6 "future_field" {"a_b" [nil {"c-d" nil}]} "n" nil} (body-of r)))
+        (is (= [[:post (str "https://x.example" path)]] (map (juxt :method :url) (:requests r))))
+        (is (not (str/includes? (:body (first (:requests r))) "\"k\"")) "no credential in the body")))))
+
+(deftest one-credential-header-and-each-beta-flag-once ; ANT-2
+  (doseq [[opts expected]
+          {{:api-key "k"}                                         {"x-api-key" "k"}
+           {:api-key "k" :betas ["a" "b"]}                        {"x-api-key" "k" "anthropic-beta" "a,b"}
+           {:api-key "k" :auth-token "t"}                         {"x-api-key" "k"}
+           {:api-key nil :auth-token "t"}                         {"authorization" "Bearer t" "anthropic-beta" "oauth-2025-04-20"}
+           {:api-key nil :auth-token "t" :betas ["a" "oauth-2025-04-20"]}
+           {"authorization" "Bearer t" "anthropic-beta" "oauth-2025-04-20,a"}}]
+    (is (= expected (select-keys (:headers (first (:requests (run [(json-reply {})] opts #(a/messages-create % {})))))
+                                 ["x-api-key" "authorization" "anthropic-beta"]))
+        (pr-str opts))))
+
+(deftest stream-flag ; ANT-3
+  (doseq [k [:stream "stream"]]
+    (let [r (run [(json-reply {})] {} #(a/messages-create % {k true}))]
+      (is (= [:tools.agents.anthropic.error/streaming-unsupported []] [(err-type (:error r)) (:requests r)])))
+    (is (= {"stream" false} (body-of (run [(json-reply {})] {} #(a/messages-create % {k false})))))
+    (doseq [v [true false nil]]
+      (let [body (:body (first (:requests (run [{:status 200 :headers {} :body ""}] {} #(a/messages-stream % {k v})))))]
+        (is (= [{"stream" true} 1] [(a/read-json body) (count (re-seq #"stream" body))]) (pr-str k v))))))
+
+(def ^:private message-calls
+  {"messages-create" #(a/messages-create % {}) "messages-stream" #(a/messages-stream % {})
+   "agents-update" #(ma/agents-update % "a" {"version" 1})})
+
+(deftest batch-and-model-requests ; ANT-24
+  (doseq [[call method path]
+          [[#(batches/batches-create % {}) :post "/v1/messages/batches"]
+           [#(batches/batches-retrieve % "b") :get "/v1/messages/batches/b"]
+           [#(batches/batches-list % {"limit" 5}) :get "/v1/messages/batches"]
+           [#(batches/batches-cancel % "b") :post "/v1/messages/batches/b/cancel"]
+           [#(batches/batches-delete % "b") :delete "/v1/messages/batches/b"]
+           [#(doall (batches/batches-results % "b")) :get "/v1/messages/batches/b/results"]
+           [#(a/models-list % {"limit" 5}) :get "/v1/models"]
+           [#(a/models-retrieve % "m") :get "/v1/models/m"]]]
+    (testing path
+      (let [{:keys [requests error]} (run [(json-reply {})] {} call)]
+        (is (nil? error))
+        (is (= [[method (str "https://x.example" path) nil]]
+               (map (juxt :method :url #(get-in % [:headers "anthropic-beta"])) requests)))))))
+
+;; ---------------------------------------------------------------------------
+;; Answers
+;; ---------------------------------------------------------------------------
+
+(deftest body-that-is-no-json-is-a-parse-error-after-one-request ; ANT-6, ANT-35
+  (doseq [body      ["" "  " "{\"a\":" "<html>"]
+          [op call] {"messages-create" #(a/messages-create % {}) "agents-list" ma/agents-list "vaults-retrieve" #(ma/vaults-retrieve % "v")}]
+    (let [r (run [(json-reply body)] {} call)]
+      (is (= [:tools.agents.anthropic.error/json-parse 1 []] [(err-type (:error r)) (count (:requests r)) (:slept r)])
+          (str op " " (pr-str body))))))
+
+(deftest every-status-has-its-type-and-its-number-of-attempts ; ANT-7, ANT-35
+  (doseq [[status type attempts] [[302 "api-status" 1] [400 "bad-request" 1] [401 "authentication" 1]
+                                  [403 "permission-denied" 1] [404 "not-found" 1] [408 "api-status" 3] [409 "api-status" 3]
+                                  [413 "api-status" 1] [422 "unprocessable-entity" 1] [429 "rate-limit" 3]
+                                  [500 "internal-server" 3] [503 "internal-server" 3] [529 "internal-server" 3]]
+          [op call] message-calls]
+    (testing (str op " " status)
+      (let [body  (a/write-json {"error" {"type" "t" "message" "the reason"}})
+            reply {:status status :headers {"request-id" "r"} :body body}
+            {:keys [error requests slept]} (run [reply] {} call)]
+        (is (= [(keyword "tools.agents.anthropic.error" type) status body {"request-id" "r"}]
+               ((juxt :type :status :body :headers) (ex-data error))))
+        (is (str/ends-with? (str (ex-message error)) (str "HTTP " status " the reason")))
+        (is (= [attempts (dec attempts)] [(count requests) (count slept)]))
+        (is (= 1 (count (distinct requests))) "the same request each time")
+        (is (= 1 (count (:requests (run [reply] {:max-retries 0} call)))))
+        (when (= 3 attempts)
+          (is (= [nil 3] ((juxt :error (comp count :requests)) (run [reply reply (json-reply {})] {} call)))
+              "the third attempt succeeds"))))))
+
+(deftest lost-connection-is-retried-and-then-typed ; ANT-35
+  (doseq [[op call] message-calls]
+    (let [{:keys [error requests]} (run [(java.net.ConnectException. "refused")] {} call)]
+      (is (= [:tools.agents.anthropic.error/api-connection 3] [(err-type error) (count requests)]) op))))
+
+(deftest error-text-is-the-message-else-the-body-else-the-status ; ANT-7
+  (doseq [[body text] {"{\"error\":{\"message\":\"m\"}}" "HTTP 400 m" "{\"error\":\"m\"}" "HTTP 400 {\"error\":\"m\"}"
+                       "plain" "HTTP 400 plain" "" "HTTP 400"}]
+    (is (str/ends-with? (ex-message (:error (run [(json-reply 400 body)] {} #(a/messages-create % {})))) text))))
+
+(deftest retry-after-decides-the-pause ; ANT-36
+  (doseq [[value ok?] {"7" #(== 7 %) "0" #(== 0 %) "0.5" #(== 0.5 %) "60" #(== 60 %) "61" #(== 60 %) "86400" #(== 60 %)
+                       "Infinity" #(== 60 %) ["3" "9"] #(== 3 %)
+                       "-5" #(<= 0.375 % 0.5) "NaN" #(<= 0.375 % 0.5) "soon" #(<= 0.375 % 0.5) "" #(<= 0.375 % 0.5)
+                       "Wed, 21 Oct 2026 07:28:00 GMT" #(<= 0.375 % 0.5)}]
+    (testing (pr-str value)
+      (let [reply {:status 429 :headers {"retry-after" value} :body "{}"}
+            {:keys [slept error]} (run [reply] {:max-retries 1} #(a/messages-create % {}))]
+        (is (= 1 (count slept)))
+        (is (ok? (first slept)) (pr-str slept))
+        (is (= :tools.agents.anthropic.error/rate-limit (err-type error)))))))
+
+;; ---------------------------------------------------------------------------
+;; Many answers in one
+;; ---------------------------------------------------------------------------
+
+(deftest batch-results-cut-in-the-last-line ; ANT-25
+  (let [r (run [(json-reply (str "{\"custom_id\":\"b\",\"result\":{\"type\":\"succeeded\"}}\r\n\n"
+                                 "{\"custom_id\":\"a\",\"result\":{\"type\":\"errored\"}}\n{\"custom_id\":\"c\",\"re"))]
+            {} #(batches/batches-results % "b"))
+        s (:value r)]
+    (is (= [["b" "succeeded"] ["a" "errored"]] (map (juxt #(get % "custom_id") #(get-in % ["result" "type"])) (take 2 s))))
+    (is (= [:tools.agents.anthropic.error/json-parse 4] ((juxt :type :line) (ex-data (thrown #(dorun s))))))
+    (is (= 1 (count (:requests r))))))
+
+(def ^:private list-alls
+  "[call wire-cursor-page], the page saying that \"i2\" comes next."
+  (let [ids  {"data" [{"id" "i1"} {"id" "i2"}] "has_more" true "first_id" "i1" "last_id" "i2"}
+        next {"data" [{"id" "i1"} {"id" "i2"}] "next_page" "p2"}]
+    {"models" [#(a/models-list-all %) ids] "batches" [#(batches/batches-list-all %) ids]
+     "agents" [#(ma/agents-list-all %) next] "agent versions" [#(ma/agents-versions-list-all % "a") next]
+     "environments" [#(ma/environments-list-all %) next] "sessions" [#(ma/sessions-list-all %) next]
+     "events" [#(ma/sessions-events-list-all % "s") next] "vaults" [#(ma/vaults-list-all %) next]
+     "credentials" [#(ma/vaults-credentials-list-all % "v") next]}))
+
+(deftest failure-on-the-second-page-comes-after-the-first ; ANT-27
+  (doseq [[what [call page]] list-alls]
+    (testing what
+      (let [{:keys [value error]} (run [(json-reply page) (json-reply 400 {"error" {"message" "no"}})] {} call)
+            seen (atom [])]
+        (is (nil? error))
+        (is (= :tools.agents.anthropic.error/bad-request
+               (err-type (thrown #(doseq [item value] (swap! seen conj (or (get item "id") (:id item))))))))
+        (is (= ["i1" "i2"] @seen))))))
+
+;; ---------------------------------------------------------------------------
+;; Requests that cannot be built, answers that do not end, interruption
+;; ---------------------------------------------------------------------------
+
+(deftest request-that-cannot-be-built-is-the-callers-error-and-sent-once ; R74
+  (doseq [[what opts req expected]
+          [["a base URL with a space" {:base-url "http://127.0.0.1:1/a b"} {} [:invalid-options :base-url nil]]
+           ["a base URL without a scheme" {:base-url "127.0.0.1"} {} [:invalid-options :base-url nil]]
+           ["a header value" {} {:headers {"x-mine" "SECRET\n"}} [:invalid-request nil "x-mine"]]
+           ["a header name" {} {:headers {"x mine" "SECRET"}} [:invalid-request nil "x mine"]]
+           ["a header the JDK sets itself" {} {:headers {"host" "SECRET"}} [:invalid-request nil "host"]]
+           ["a credential header" {} {:headers {"X-Api-Key" "SECRET\n"}} [:invalid-credentials nil "x-api-key"]]
+           ["the other credential header" {} {:headers {"authorization" "SECRET\n"}} [:invalid-credentials nil "authorization"]]
+           ["a method" {} {:method "GE T"} [:invalid-request nil nil]]
+           ["a timeout of the request" {} {:timeout-ms ##Inf} [:invalid-options :timeout-ms nil]]]]
+    (testing what
+      (let [slept (atom 0)
+            e     (binding [a/*sleep-fn* (fn [_] (swap! slept inc))]
+                    ;; The built-in transport: it fails before it connects.
+                    (thrown #(a/request! (a/client (merge {:api-key "k" :base-url "http://127.0.0.1:1"} opts)) "t"
+                                         (merge {:path "/v1/x"} req))))
+            [type & more] expected]
+        (is (= (into [(keyword "tools.agents.anthropic.error" (name type))] more) ((juxt :type :option :header) (ex-data e))))
+        (is (str/starts-with? (str (ex-message e)) "t: "))
+        (is (= 0 @slept) "not retried")
+        (is (not (leaks? e "SECRET")))))))
+
+(deftest error-body-of-a-stream-has-to-end-in-time ; R75
+  (doseq [[op call] {"messages-stream" #(a/messages-stream % {}) "events-stream" #(ma/sessions-events-stream % "s")}]
+    (let [writer (java.io.PipedOutputStream.)
+          reader (java.io.PipedInputStream. writer)
+          client (a/client {:api-key "k" :max-retries 0 :timeout-ms 100
+                            :http (constantly {:status 400 :headers {} :body reader})})
+          e      (deref (future (thrown #(call client))) 10000 nil)]
+      (is (= [:tools.agents.anthropic.error/api-connection true] ((juxt :type :timeout?) (ex-data e))) op)
+      (.close writer))))
+
+(deftest interruption-reaches-the-caller-and-nothing-is-sent-again ; R24
+  (doseq [[what opts] {"a request" {:api-key "k"}
+                       "a token exchange" {:credential-source nil}}
+          [op call] message-calls]
+    (testing (str what " " op)
+      (let [[http requests] (recorder (fn [_] (throw (InterruptedException. "stop"))))
+            opts (cond-> opts
+                   (contains? opts :credential-source)
+                   (assoc :credential-source (creds/workload-identity-source
+                                              {:federation-rule-id "r" :organization-id "o" :http-fn http
+                                               :identity-token-fn (constantly "jwt")})))]
+        (is (instance? InterruptedException
+                       (try (call (a/client (assoc opts :http http))) nil
+                            (catch Exception e e)
+                            (finally (Thread/interrupted)))))
+        (is (= 1 (count @requests)))))))
+
+(deftest interruption-does-not-cost-the-login ; R24
+  (testing "between the refresh and the write-back: the rotated token is stored"
+    (doseq [config [oauth-config (oidc-config)]]
+      (let [dir   (profile-dir config expired-creds)
+            src   (default-source dir (fn [_]
+                                        (.interrupt (Thread/currentThread))
+                                        (json-reply {"access_token" "new" "refresh_token" "rotated" "expires_in" 600})))
+            token (try (token/token! src) (catch Exception e e))
+            flag  (Thread/interrupted)]
+        (is (= ["new" true] [token flag]) "the caller still learns that it was interrupted")
+        (is (= "new" (get (a/read-json (slurp (profile-file dir "credentials"))) "access_token"))))))
+  (testing "before the file is read"
+    (let [src (default-source (profile-dir oauth-config (assoc expired-creds "expires_at" 99999999999)) (constantly nil))]
+      (.interrupt (Thread/currentThread))
+      (let [token (try (token/token! src) (catch Exception e e))]
+        (is (= ["OLDACCESSSECRET" true] [token (Thread/interrupted)]))))))
+
+(deftest request-body-that-is-no-json-is-refused-before-any-request ; R67, and one spelling per field
+  (doseq [body   [{:messages (java.io.ByteArrayInputStream. (byte-array 1))} (java.io.ByteArrayInputStream. (byte-array 1))
+                  {:model "a" "model" "b"}]
+          [op call] {"messages-create" #(a/messages-create %1 %2) "request!" #(a/request! %1 "t" {:path "/v1/x" :body %2})}]
+    (let [{:keys [error requests]} (run [(json-reply {})] {} #(call % body))]
+      (is (= [:tools.agents.anthropic.error/json-encode []] [(err-type error) requests]) (str op " " (type body))))))
+
+(deftest interrupted-refresh-of-a-profile ; R24
+  (let [dir (profile-dir oauth-config expired-creds)
+        src (default-source dir (fn [_] (throw (InterruptedException. "stop"))))]
+    (is (instance? InterruptedException (try (token/token! src) nil (catch Exception e e) (finally (Thread/interrupted)))))))

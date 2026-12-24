@@ -218,7 +218,7 @@
 
 ;; Regression guard: unlike messages-create, count-tokens had exactly one
 ;; test (the happy path above) -- a copy-paste slip dropping its
-;; :max-retries pass-through, or breaking its decode-or-throw!/post-json!
+;; :max-retries pass-through, or breaking its decode-or-throw!/send-http!
 ;; error wiring, would have passed the suite clean. Mirrors messages-
 ;; create's non-2xx-throws-with-status-and-extracted-message.
 (deftest count-tokens-non-2xx-throws-with-status-and-extracted-message

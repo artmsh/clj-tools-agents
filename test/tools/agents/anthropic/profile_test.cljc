@@ -427,7 +427,7 @@
           (is (= "fresh" (token/token! src)) "force still armed after the failed attempt")
           (is (= 2 @posts)))))))
 
-(deftest token-endpoint-401-is-retried-once-then-throws-redacted
+(deftest refresh-401-is-not-retried-and-throws-redacted
   (let [dir   (temp-dir "cfg")
         posts (atom 0)]
     (write-config! dir "p" (oauth-config))
@@ -441,7 +441,7 @@
         (let [src (:credential-source (creds/profile-source {:profile "p" :config-dir dir :getenv (env-fn {})
                                                              :base-url (local port)}))
               e   (thrown #(token/token! src))]
-          (is (= 2 @posts))
+          (is (= 1 @posts) "the refresh token may be used up")
           (is (= {:type :tools.agents.anthropic.error/token-exchange :status 401 :request-id "req_rt"
                   :body {"error" "invalid_grant" "error_description" "bad [REDACTED]"}}
                  (ex-data e)))
@@ -524,7 +524,7 @@
         (.delete link)))
     (doseq [[content re] [[(str "{\"access_token\": \"" access-secret "\", ") #"is not valid JSON"]
                           [(str "\"" access-secret "\"") #"must contain a JSON object, not str"]
-                          [(a/write-json {"type" "private_key" "access_token" access-secret}) #"has type \"private_key\""]
+                          [(a/write-json {"type" "private_key" "access_token" access-secret}) #"unexpected 'type'"]
                           [(a/write-json {"expires_at" 1 "refresh_token" refresh-secret}) #"missing 'access_token'"]
                           [(a/write-json {"access_token" access-secret "expires_at" "2026-01-01T00:00:00Z"
                                           "refresh_token" refresh-secret})

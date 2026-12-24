@@ -49,8 +49,11 @@ or kebab-case keyword fields: `:display-name` becomes `"display_name"`,
 `:include-archived` becomes `"include_archived"`, and nested auth fields
 such as `:mcp-server-url` become `"mcp_server_url"`. String keys are literal.
 Metadata contents are also literal, including keyword keys: a metadata key
-`:team-name` remains `"team-name"`. This convenience applies to the
-`vaults-*` functions; the shared JSON codec retains its verbatim contract.
+`:team-name` remains `"team-name"`. Two spellings of one field in the same
+map, or a namespaced keyword, throw
+`:tools.agents.anthropic.error/invalid-argument` before any request. The
+[agent and session functions](anthropic-agents.md#endpoints) convert the same
+way; the shared JSON codec retains its verbatim contract.
 
 ```clojure
 (v/vaults-create client {:display-name "Cookbook demo user"
@@ -60,7 +63,9 @@ Metadata contents are also literal, including keyword keys: a metadata key
 
 Omitted fields stay omitted and nil becomes JSON null, including metadata
 patches. JSON responses use kebab-case keyword fields, including nested auth
-and list page envelopes. Metadata keys remain literal and dates stay RFC
+and list page envelopes; a key that would not turn back into itself (it is
+empty or has a `-` or `/`) stays a string, so a response can be sent back as an
+update. Metadata keys remain literal and dates stay RFC
 3339 strings. Response headers stay attached as metadata, so `a/request-id`
 continues to work.
 A vault has `:id` (`vlt_…`), `:type` `"vault"`, `:display-name`, `:metadata`,
@@ -113,7 +118,7 @@ Deletes return `{:id ... :type "vault_deleted"}` or
 `"unknown"`), `:credential-id`, `:vault-id`, `:has-refresh-token`, `:mcp-probe`,
 `:refresh`, `:validated-at`. A negative verdict remains ordinary response data.
 
-Ids must be non-empty strings. Invalid ids throw
+Ids must be non-empty strings other than `"."` and `".."`. Invalid ids throw
 `:tools.agents.anthropic.error/invalid-argument` before any request;
 each valid id is URL-encoded as one path segment.
 
@@ -124,7 +129,8 @@ Their optional `params` map accepts `include_archived` (default false),
 `limit` (default 20, maximum 100) and `page` (the previous `:next-page`).
 `vaults-list-all` and `vaults-credentials-list-all` take the same arguments
 and return lazy sequences, using `anthropic.agents/list-all`'s cursor loop.
-They stop on an absent/null cursor or an empty page and retain filters and
+They stop on an absent/null cursor or an empty page, throw `invalid-response`
+when the server repeats a cursor, and retain filters and
 request options across pages. Messages' `anthropic/list-all` follows a
 different pagination contract and does not apply here.
 
@@ -133,7 +139,7 @@ The optional final `opts` map provides:
 | Option | Meaning |
 |---|---|
 | `:workspace-id` | SDK `workspace_id`; sends `anthropic-workspace-id`, overriding the profile workspace for this request |
-| `:headers` | SDK `extra_headers`; lower-case string names, merged over workspace and auth headers |
+| `:headers` | SDK `extra_headers`; merged over workspace and auth headers, whatever the case of their names; an `anthropic-beta` is joined with the flags the request needs |
 | `:query` | SDK `extra_query`; merged over list parameters; string, snake_case keyword and kebab-case keyword spellings address the same wire parameter |
 | `:timeout-ms`, `:connect-timeout-ms` | Per-request transport deadlines; nil disables either |
 | `:as` | Default `:json` returns keywordized fields; `:response` returns the successful raw response map, `:stream` returns a response with an InputStream the caller must close |

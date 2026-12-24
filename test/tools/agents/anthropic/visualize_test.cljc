@@ -387,3 +387,58 @@
     ;; still usable afterward
     (viz/capture! v {"role" "user" "content" []})
     (is (= 1 (count @(:responses v))))))
+
+;; ---------------------------------------------------------------------------
+;; Whatever the client accepted can be shown
+;; ---------------------------------------------------------------------------
+
+(defn- plain [response] (viz/render-message (viz/parse-response response) {:color? false}))
+
+(deftest render-message-shows-values-of-an-unexpected-type
+  (doseq [[block shown]
+          [[{"type" "tool_use" "id" 5 "name" 6 "input" {}} ["ID: 5" "Tool Use: 6"]]
+           [{"type" "tool_use" "id" nil "name" nil "input" nil} ["Tool Use: unknown"]]
+           [{"type" "tool_use" "id" ["a"] "name" "n" "input" "raw"} ["ID: [\"a\"]"]]
+           [{"type" "server_tool_use" "id" 5 "input" {"code" 7}} ["ID: 5" "1 | 7"]]
+           [{"type" "server_tool_use" "input" "zz"} ["Server Tool Use"]]
+           [{"type" "tool_result" "tool_use_id" 5 "content" 9} ["Tool Use ID: 5" "9"]]
+           [{"type" "tool_result" "tool_use_id" "t" "content" [{"type" "text" "text" 8} {"type" "text" "text" nil}]} ["8"]]
+           [{"type" "code_execution_tool_result" "content" {"stdout" 5 "stderr" {"a" 1} "return_code" "x"}}
+            ["Error (exit x)" "5" "{\"a\" 1}"]]
+           [{"type" "code_execution_tool_result" "content" {"stdout" nil "stderr" nil "return_code" 0}}
+            ["Success (exit 0)" "(no output)"]]
+           [{"type" 5} ["Unknown Type: 5"]]
+           [nil ["Unknown Type: unknown"]]]
+          :let [out (plain {"content" [block]})]
+          text shown]
+    (is (str/includes? out text) (pr-str block))))
+
+(deftest render-message-accepts-odd-usage-and-content
+  (doseq [[response text] [[{"usage" {"input_tokens" "x" "output_tokens" 7}} "0 in, 7 out, 7 total"]
+                           [{"usage" {"input_tokens" 1.5 "output_tokens" 1e30}} "1 in, 1,000,000,000,000,000,000,000,000,000,000 out"]
+                           [{"usage" 5 "model" "m"} "Model: m"]
+                           [{"content" "plain text"} "plain text"]
+                           [{"content" 5} "Unknown Type"]]]
+    (is (str/includes? (plain response) text) (pr-str response))))
+
+(deftest long-values-are-cut-at-the-documented-length ; ANT-31
+  (doseq [[limit block] [[1000 #(hash-map "type" "text" "text" %)]
+                         [1000 #(hash-map "type" "tool_result" "content" %)]
+                         [1000 #(hash-map "type" "server_tool_use" "input" {"code" %})]
+                         [2000 #(hash-map "type" "code_execution_tool_result" "content" {"stdout" %})]
+                         [2000 #(hash-map "type" "code_execution_tool_result" "content" {"stderr" % "return_code" 1})]]
+          [n cut?] [[limit false] [(inc limit) true] [(* 3 limit) true]]]
+    (let [out (plain {"content" [(block (str/join (repeat n "~")))]})]
+      (is (= [(min n limit) cut?] [(count (filter #{\~} out)) (str/includes? out "... (truncated)")]) (str limit " " n)))))
+
+(deftest session-prints-replies-in-capture-order ; ANT-31
+  (let [reply #(hash-map "content" [{"type" "text" "text" %}])
+        v     (viz/visualizer {:auto-show? false :color? false})
+        shown #(re-seq #"reply-\d" (with-out-str (viz/show-all! v)))]
+    (is (= "" (with-out-str (doseq [i (range 3)] (viz/capture! v (reply (str "reply-" i)))))))
+    (is (= ["reply-0" "reply-1" "reply-2"] (shown)))
+    (viz/clear! v)
+    (is (nil? (shown)))
+    (let [auto (viz/visualizer {:color? false})]
+      (is (= (viz/render-message (viz/parse-response (reply "x")) {:color? false})
+             (str/trim-newline (with-out-str (viz/capture! auto (reply "x")))))))))

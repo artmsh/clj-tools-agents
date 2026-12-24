@@ -37,6 +37,7 @@
             [tools.agents.retry :as retry]
             [tools.agents.stream :as stream]
             [tools.agents.token :as token]
+            [tools.agents.validate :as validate]
             [tools.agents.anthropic.credentials :as credentials]))
 
 (def default-base-url "https://api.anthropic.com")
@@ -110,7 +111,7 @@
 
 ;; ---------------------------------------------------------------------------
 ;; Process boundary — `getenv` is the env-var seam. Network I/O is
-;; tools.agents.http/request!, called from post-json! below.
+;; tools.agents.http/request!, called from send-http! below.
 ;; ---------------------------------------------------------------------------
 
 (defn- getenv [name]
@@ -125,6 +126,15 @@
 ;; Credentials / client construction
 ;; ---------------------------------------------------------------------------
 
+(defn- check-credential!
+  "value, a key or token, when it can be sent as a header; else throws
+   :invalid-credentials naming what it is, never showing it."
+  [what value]
+  (when-let [problem (validate/credential-problem value)]
+    (throw (ex-info (str "tools.agents.anthropic: " what " " problem)
+                    {:type :tools.agents.anthropic.error/invalid-credentials})))
+  value)
+
 (defn resolve-credentials
   "Pure credential-resolution logic, factored out for testability (mirrors
    the original Zig builtin's `resolveApiKeyValue` split — process env vars
@@ -133,8 +143,15 @@
 
    Precedence: explicit :api-key > explicit :auth-token > ANTHROPIC_API_KEY
    env var > ANTHROPIC_AUTH_TOKEN env var > throw. Returns {:api-key s} or
-   {:auth-token s}."
+   {:auth-token s}.
+
+   A credential that cannot be sent as a header (blank, not a String, a line
+   break or another control character in it) throws
+   :tools.agents.anthropic.error/invalid-credentials, which does not show
+   it. A blank env var is unset."
   [{:keys [api-key auth-token]} getenv-fn]
+  (when (some? api-key) (check-credential! ":api-key" api-key))
+  (when (some? auth-token) (check-credential! ":auth-token" auth-token))
   (cond
     api-key {:api-key api-key}
     auth-token {:auth-token auth-token}
@@ -142,8 +159,8 @@
     (let [env-key   (getenv-fn "ANTHROPIC_API_KEY")
           env-token (getenv-fn "ANTHROPIC_AUTH_TOKEN")]
       (cond
-        (seq env-key) {:api-key env-key}
-        (seq env-token) {:auth-token env-token}
+        (not (str/blank? env-key)) {:api-key (check-credential! "ANTHROPIC_API_KEY" env-key)}
+        (not (str/blank? env-token)) {:auth-token (check-credential! "ANTHROPIC_AUTH_TOKEN" env-token)}
         :else
         (throw (ex-info (str "tools.agents.anthropic/client: no credentials found — pass :api-key or "
                               ":auth-token, or set the ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN env var")
@@ -202,8 +219,9 @@
        {:credential-source src})
 
      ;; Steps 1-2: explicit args, then ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN.
-     (or (:api-key opts) (:auth-token opts)
-         (seq (getenv-fn "ANTHROPIC_API_KEY")) (seq (getenv-fn "ANTHROPIC_AUTH_TOKEN")))
+     (or (some? (:api-key opts)) (some? (:auth-token opts))
+         (not (str/blank? (getenv-fn "ANTHROPIC_API_KEY")))
+         (not (str/blank? (getenv-fn "ANTHROPIC_AUTH_TOKEN"))))
      (resolve-credentials opts getenv-fn)
 
      :else
@@ -314,7 +332,12 @@
                    {:type :tools.agents.anthropic.error/invalid-options}."
   ([] (client {}))
   ([opts]
-   (let [explicit    (or (:base-url opts) (getenv "ANTHROPIC_BASE_URL"))
+   (let [_           (when-not (or (nil? (:base-url opts))
+                                   (and (string? (:base-url opts)) (not (str/blank? (:base-url opts)))))
+                       (throw (ex-info "tools.agents.anthropic/client: :base-url must be a non-blank String"
+                                       {:type :tools.agents.anthropic.error/invalid-options :option :base-url})))
+         env-url     (getenv "ANTHROPIC_BASE_URL")
+         explicit    (or (:base-url opts) (when-not (str/blank? env-url) env-url))
          http-opt    (:http opts)
          _           (when (and (contains? opts :http) (not (http/request-fn? http-opt)))
                        (throw (ex-info (str "tools.agents.anthropic/client: :http must be a request fn "
@@ -330,6 +353,9 @@
                        (throw (ex-info (str "tools.agents.anthropic/client: " k " must be nil or a positive "
                                             "number of milliseconds, got: " (pr-str (get opts k)))
                                        {:type :tools.agents.anthropic.error/invalid-options :option k})))
+         _           (when-let [problem (validate/userinfo-problem explicit)]
+                       (throw (ex-info (str "tools.agents.anthropic/client: the base URL " problem)
+                                       {:type :tools.agents.anthropic.error/invalid-options :option :base-url})))
          creds       (resolve-client-credentials opts getenv (or explicit default-base-url)
                                                  (or http-opt http/request!))
          ;; kwarg > ANTHROPIC_BASE_URL > profile base_url > default (_client.py:231-240,260-274)
@@ -472,7 +498,7 @@
 (defn request-with-retries!
   "Calls (attempt-fn) up to (inc max-retries) times total. attempt-fn performs
    one full attempt and either returns the decoded response map or throws a
-   typed ex-info (see status->type / post-json!). Retries only on
+   typed ex-info (see status->type). Retries only on
    :tools.agents.anthropic.error/api-connection and on retryable-status? HTTP
    statuses, honoring a Retry-After header (ex-data :headers) when present.
    Any other error — including the permanent refusals like
@@ -490,12 +516,18 @@
                        means the credential was invalidated: attempt-fn runs
                        once more at once, without backoff and without
                        consuming a retry. A second 401, or a falsy return,
-                       throws. Absent (the 2-arity), a 401 is never retried."
+                       throws. Absent (the 2-arity), a 401 is never retried.
+     :prepare          (fn []), called before every attempt; attempt-fn then
+                       takes what it returned as its one argument. An
+                       exception it throws is never retried: a token
+                       exchange that failed is not a failed request, and a
+                       refresh token must not be sent twice."
   ([max-retries attempt-fn] (request-with-retries! max-retries attempt-fn nil))
-  ([max-retries attempt-fn {:keys [on-unauthorized]}]
+  ([max-retries attempt-fn {:keys [on-unauthorized prepare]}]
    (retry/with-retries
     {:max-retries     max-retries
-     :attempt         (fn [_] (attempt-fn))
+     :prepare         (fn [_] (when prepare (prepare)))
+     :attempt         (fn [prepared] (if prepare (attempt-fn prepared) (attempt-fn)))
      :unauthorized?   (fn [{:keys [error]}] (= 401 (:status (ex-data error))))
      :on-unauthorized (when on-unauthorized (fn [_] (on-unauthorized)))
      :retryable?      (fn [{:keys [error]}]
@@ -519,17 +551,28 @@
     (str base-url path)))
 
 (defn- beta-header-value
-  "Join required (a single flag string, or nil) with client's :betas (a seq
-   of additional flag strings, or nil/absent) into one comma-separated
-   `anthropic-beta` header value, or nil if there's nothing to send. Used so
-   an opt-in feature flag like PTC's \"advanced-tool-use-2025-11-20\" COMBINES
-   with the OAuth path's mandatory oauth-2025-04-20 flag instead of
-   clobbering it — a naive last-write-wins merge here would silently drop
-   oauth-2025-04-20 off an :auth-token client's header and break auth the
-   moment :betas was also set."
+  "Join required (a flag or a comma-separated list of them, or nil) with
+   betas (a seq of the same, or nil) into one comma-separated
+   `anthropic-beta` header value without repetitions, or nil if there's
+   nothing to send. Joined, never replaced: without oauth-2025-04-20 an
+   :auth-token client's requests are refused."
   [required betas]
-  (let [all (cond-> [] required (conj required) (seq betas) (into betas))]
-    (when (seq all) (str/join "," all))))
+  (let [flags (->> (cons required betas)
+                   (mapcat #(str/split (str %) #","))
+                   (map str/trim)
+                   (remove str/blank?)
+                   distinct)]
+    (when (seq flags) (str/join "," flags))))
+
+(defn- merge-headers
+  "A caller's extra headers over the client's own: names are compared in
+   lower case, and an anthropic-beta is joined with the client's flags,
+   which the request needs."
+  [own extra]
+  (let [extra (into {} (map (fn [[k v]] [(str/lower-case (name k)) v])) extra)
+        beta  (beta-header-value (get own "anthropic-beta") [(get extra "anthropic-beta")])]
+    (cond-> (merge own (dissoc extra "anthropic-beta"))
+      beta (assoc "anthropic-beta" beta))))
 
 (defn- bearer-headers [client token]
   {"authorization" (str "Bearer " token)
@@ -540,7 +583,9 @@
 (defn- auth-headers
   "Headers for ONE attempt. A :credential-source client fetches its token
    here (a fetch failure propagates as-is) and reports it via `on-token`, so
-   a 401 can invalidate exactly the token that attempt sent."
+   a 401 can invalidate exactly the token that attempt sent. The credential
+   is checked here, at every attempt: java.net.http would refuse an unusable
+   one with an exception that quotes it."
   ([client] (auth-headers client (fn [_])))
   ([client on-token]
    (merge
@@ -548,23 +593,37 @@
     (:credential-headers client)
    (cond
      (:api-key client)
-     (cond-> {"x-api-key" (:api-key client)
+     (cond-> {"x-api-key" (check-credential! ":api-key" (:api-key client))
               "anthropic-version" anthropic-version
               "content-type" "application/json"}
        (seq (:betas client)) (assoc "anthropic-beta" (beta-header-value nil (:betas client))))
 
      (:auth-token client)
-     (bearer-headers client (:auth-token client))
+     (bearer-headers client (check-credential! ":auth-token" (:auth-token client)))
 
      (:credential-source client)
      (let [tok (token/token! (:credential-source client))]
        (on-token tok)
-       (bearer-headers client tok))
+       (bearer-headers client (check-credential! "the token from :credential-source" tok)))
 
      :else
      (throw (ex-info (str "tools.agents.anthropic: client has neither :api-key nor "
                            ":auth-token — build it via tools.agents.anthropic/client")
                       {:type :tools.agents.anthropic.error/missing-credentials}))))))
+
+(defn- cannot-send!
+  "Throw this client's error for a request tools.agents.http could not build
+   (its :tools.agents.http/invalid-request, data its ex-data): the caller
+   has to change something, so it is never retried. Names the header or
+   option, never its value."
+  [caller-name msg {:keys [problem header option]}]
+  (let [[type more] (cond
+                      option           [:tools.agents.anthropic.error/invalid-options {:option option}]
+                      (= :url problem) [:tools.agents.anthropic.error/invalid-options {:option :base-url}]
+                      (and header (contains? #{"x-api-key" "authorization"} (str/lower-case (str header))))
+                      [:tools.agents.anthropic.error/invalid-credentials {:header header}]
+                      :else            [:tools.agents.anthropic.error/invalid-request (when header {:header header})])]
+    (throw (ex-info (str caller-name ": " msg) (merge {:type type :status nil :body nil} more)))))
 
 (defn- send-http!
   "One exchange for req through the client's :http fn (default
@@ -574,77 +633,65 @@
    \"tools.agents.anthropic/messages-create\") prefixes that error's message.
    A timeout adds :timeout? true; the transport exception is the cause.
    An already-typed tools.agents.anthropic.error/* ex-info surfaces verbatim
-   instead — those are permanent, not connection failures.
+   instead — those are permanent, not connection failures — and so is a
+   request that cannot be built, see cannot-send!. An interruption is passed on
+   as it is.
+
+   With :as :stream the body of a non-2xx answer is read here, to a String and
+   within the timeout, since it is part of the exchange.
 
    req gets the client's :timeout-ms / :connect-timeout-ms unless it already
    carries them (a per-request override)."
   [client caller-name req]
   (try
-    ((or (:http client) http/request!) (http/with-timeouts req client req))
+    (let [{:keys [timeout-ms] :as req} (http/with-timeouts req client req)
+          {:keys [status] :as resp}    ((or (:http client) http/request!) req)]
+      (if (and (= :stream (:as req)) (not (and status (<= 200 status 299))))
+        (assoc resp :body (http/error-body resp timeout-ms))
+        resp))
     (catch Exception e
-      (let [data (ex-data e)]
-        (if (and data (keyword? (:type data)) (= "tools.agents.anthropic.error" (namespace (:type data))))
+      (let [{:keys [type] :as data} (ex-data e)]
+        (cond
+          (and (keyword? type) (= "tools.agents.anthropic.error" (namespace type)))
           (throw e)
+
+          (= :tools.agents.http/invalid-request type)
+          (cannot-send! caller-name (ex-message e) data)
+
+          (http/interruption e)
+          (throw (http/interruption e))
+
+          :else
           (let [timeout? (http/timeout-exception? e)]
             (throw (ex-info (str caller-name ": " (if timeout? "request timed out" "connection failed") ": " e)
                             (cond-> {:type :tools.agents.anthropic.error/api-connection :status nil :body nil}
                               timeout? (assoc :timeout? true))
                             e))))))))
 
-(defn- post-json!
-  "POST body-str to url with headers — send-http! with :method :post."
-  [client caller-name url headers body-str]
-  (send-http! client caller-name {:method :post :url url :headers headers :body body-str}))
-
 (defn- decode-or-throw!
   "Shared response handling for every request: 2xx decodes the body and
-   attaches resp's :headers as metadata (see request-id below) — or, with
-   as :response, returns resp itself untouched — anything else throws a typed
-   ex-info with :status/:body/:headers in ex-data (:headers feeds
-   request-with-retries!'s Retry-After handling)."
-  ([codec caller-name resp] (decode-or-throw! codec caller-name resp :json))
-  ([codec caller-name resp as]
+   attaches resp's :headers as metadata (see request-id below; a scalar
+   cannot carry any) — or, with as :response, returns resp itself untouched —
+   anything else throws a typed ex-info with :status/:body/:headers in
+   ex-data (:headers feeds request-with-retries!'s Retry-After handling).
+   With object? a decoded body that is no map throws :invalid-response."
+  ([codec caller-name resp] (decode-or-throw! codec caller-name resp :json false))
+  ([codec caller-name resp as object?]
    (let [status    (:status resp)
          resp-body (:body resp)]
      (if (and status (>= status 200) (< status 300))
        (if (= as :response)
          resp
-         (with-meta ((:read codec) resp-body) {::headers (:headers resp)}))
+         (let [value ((:read codec) resp-body)]
+           (when (and object? (not (map? value)))
+             (throw (ex-info (str caller-name ": the response body is JSON, but not an object")
+                             {:type :tools.agents.anthropic.error/invalid-response
+                              :status status :body resp-body :headers (:headers resp)})))
+           (if (coll? value) (with-meta value {::headers (:headers resp)}) value)))
        (let [err-msg (extract-error-message codec resp-body)
              detail  (cond err-msg err-msg (seq resp-body) resp-body :else nil)]
          (throw (ex-info (str caller-name ": HTTP " status (when detail (str " " detail)))
                           {:type (status->type status) :status status :body resp-body :headers (:headers resp)})))))))
-
-(defn- attempt-request!
-  "One HTTP round trip: build headers, POST body-str to url, decode-or-throw!
-   the response. Shared by messages-create/count-tokens.
-
-   headers-fn is called at the start of EVERY attempt, so credentials that
-   change between attempts (a refreshed token) land on the retry. url and
-   body-str are computed ONCE by the caller before entering
-   request-with-retries! — re-serializing the whole request via write-json
-   on every retry would be wasted work identical across attempts."
-  [client caller-name url headers-fn body-str]
-  (let [headers (headers-fn)]
-    (decode-or-throw! (client-codec client) caller-name (post-json! client caller-name url headers body-str))))
-
-(defn- post-request!
-  "Shared body of every resource method: build the URL, encode the request,
-   POST it under the client's retry policy with headers rebuilt per attempt.
-   A :credential-source client's first 401 invalidates the token it sent and
-   retries once outside :max-retries; static credentials never retry a 401.
-   caller-name prefixes any error message; path is appended to the client's
-   base-url."
-  [client caller-name path request]
-  (let [url        (api-url (:base-url client) path)
-        src        (:credential-source client)
-        used-token (volatile! nil)
-        headers-fn #(auth-headers client (fn [tok] (vreset! used-token tok)))
-        body-str   ((:write (client-codec client)) request)]
-    (request-with-retries! (or (:max-retries client) default-max-retries)
-                           #(attempt-request! client caller-name url headers-fn body-str)
-                           (when src
-                             {:on-unauthorized #(boolean (token/invalidate! src @used-token))}))))
 
 (defn request!
   "The general request function every Anthropic resource method can build on
@@ -660,8 +707,12 @@
      :query    optional query-params map (tools.agents.http/encode-params)
      :body     optional request map, JSON-encoded ONCE before the retry loop;
                nil sends no body
-     :headers  optional extra headers (lower-case string names), merged over
-               the auth headers
+     :headers  optional extra headers, merged over the auth headers whatever
+               the case of their names; an anthropic-beta is joined with the
+               flags the client sends, not put in their place
+     :object?  true when the caller needs a JSON object: a 2xx body that is
+               other JSON throws :tools.agents.anthropic.error/invalid-response.
+               By default whatever was decoded is returned
      :as       :json (default) -> the decoded 2xx body with response headers
                as metadata (request-id works on it);
                :response -> the 2xx response map {:status :headers :body} with
@@ -678,7 +729,7 @@
 
    `content-type: application/json` is sent on bodyless requests too, as
    anthropic-sdk-python's default_headers do."
-  [client caller-name {:keys [method path query body headers as] :or {method :post as :json} :as opts}]
+  [client caller-name {:keys [method path query body headers as object?] :or {method :post as :json} :as opts}]
   (let [url        (api-url (:base-url client) path)
         codec      (client-codec client)
         body-str   (when (some? body) ((:write codec) body))
@@ -686,24 +737,18 @@
         used-token (volatile! nil)]
     (request-with-retries!
      (or (:max-retries client) default-max-retries)
-     (fn []
-       (let [auth (auth-headers client (fn [tok] (vreset! used-token tok)))
-             resp (send-http! client caller-name
+     (fn [auth]
+       (let [resp (send-http! client caller-name
                               (cond-> (merge (select-keys opts [:timeout-ms :connect-timeout-ms])
                                              {:method method :url url :query query
-                                              :headers (merge auth headers)
+                                              :headers (merge-headers auth headers)
                                               :body body-str})
                                 (= as :stream) (assoc :as :stream)))]
-         (if (= as :stream)
-           (let [in (http/stream-body (:body resp))]
-             (if (and (:status resp) (<= 200 (:status resp) 299))
-               (assoc resp :body in)
-               (decode-or-throw! codec caller-name
-                                 (assoc resp :body (with-open [^java.io.InputStream in in]
-                                                     (String. (.readAllBytes in) "UTF-8"))))))
-           (decode-or-throw! codec caller-name resp as))))
-     (when src
-       {:on-unauthorized #(boolean (token/invalidate! src @used-token))}))))
+         (if (and (= as :stream) (:status resp) (<= 200 (:status resp) 299))
+           (assoc resp :body (http/stream-body (:body resp)))
+           (decode-or-throw! codec caller-name resp as object?))))
+     {:prepare         #(auth-headers client (fn [tok] (vreset! used-token tok)))
+      :on-unauthorized (when src #(boolean (token/invalidate! src @used-token)))})))
 
 (defn messages-create
   "POST request (a plain map, passed through to JSON almost verbatim — model,
@@ -722,7 +767,7 @@
    a Retry-After header — see request-with-retries!. Permanent refusals
    (:streaming-unsupported, 4xx other than 408/409/429)
    are never retried, except a :credential-source client's first 401,
-   retried once after invalidating its token (see post-request!).
+   retried once after invalidating its token (see request!).
 
    Throws ex-info on any failure, message prefixed
    \"tools.agents.anthropic/messages-create: \", ex-data
@@ -734,7 +779,7 @@
     (throw (ex-info (str "tools.agents.anthropic/messages-create: :stream true is not supported — "
                           "use tools.agents.anthropic/messages-stream. See docs/anthropic.md.")
                      {:type :tools.agents.anthropic.error/streaming-unsupported})))
-  (post-request! client "tools.agents.anthropic/messages-create" "/v1/messages" request))
+  (request! client "tools.agents.anthropic/messages-create" {:path "/v1/messages" :body request :object? true}))
 
 (defn count-tokens
   "POST request (same shape as messages-create's request map — model,
@@ -745,7 +790,7 @@
 
    Same retry policy, error hierarchy and ex-data shape as messages-create."
   [client request]
-  (post-request! client "tools.agents.anthropic/count-tokens" "/v1/messages/count_tokens" request))
+  (request! client "tools.agents.anthropic/count-tokens" {:path "/v1/messages/count_tokens" :body request :object? true}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — Models (client.models.list/retrieve, resources/models.py)
@@ -767,29 +812,69 @@
         (when-let [id (get page "first_id")] (assoc base "before_id" id))
         (when-let [id (get page "last_id")] (assoc base "after_id" id))))))
 
+(defn page-items
+  "data, the items of one list page, when it is a list or absent; else throws
+   :tools.agents.anthropic.error/invalid-response. Public for sibling
+   namespaces."
+  [caller-name data]
+  (when-not (or (nil? data) (sequential? data))
+    (throw (ex-info (str caller-name ": \"data\" of the page is no list")
+                    {:type :tools.agents.anthropic.error/invalid-response :status nil :body nil})))
+  data)
+
+(defn page-seq
+  "Lazy seq of the items of every page. (fetch position) gives {:items
+   :next}, :next the position after it, {:cursor c ...}, or nil at the end. A
+   cursor already followed throws :tools.agents.anthropic.error/invalid-response
+   where the next page would begin, instead of asking for ever. Public for
+   sibling namespaces."
+  [caller-name fetch position]
+  (letfn [(from [position seen]
+            (lazy-seq
+             (let [{:keys [items next]} (fetch position)]
+               (concat items
+                       (when next
+                         (if (contains? seen (:cursor next))
+                           (lazy-seq
+                            (throw (ex-info (str caller-name ": the server repeated the page cursor "
+                                                 (pr-str (:cursor next)))
+                                            {:type :tools.agents.anthropic.error/invalid-response
+                                             :status nil :body nil})))
+                           (from next (conj seen (:cursor next)))))))))]
+    (from position #{(:cursor position)})))
+
 (defn list-all
   "Lazy seq of every item across the pages (list-page-fn params) returns,
    fetching the next page only when the seq is realized that far — the SDK's
    auto-paging iteration over a SyncPage. Pages follow next-page-params; an
-   empty page also ends the seq."
+   empty page also ends the seq. A page whose \"data\" is no list, or a
+   cursor already followed, throws :invalid-response."
   [list-page-fn params]
-  (lazy-seq
-   (let [page  (list-page-fn params)
-         data  (get page "data")
-         nextp (when (seq data) (next-page-params params page))]
-     (concat data (when nextp (list-all list-page-fn nextp))))))
+  (let [caller-name "tools.agents.anthropic/list-all"
+        position    (fn [params]
+                      {:params params
+                       :cursor (some #(get params %) ["before_id" :before_id "after_id" :after_id])})]
+    (page-seq caller-name
+              (fn [{:keys [params]}]
+                (let [page (list-page-fn params)
+                      data (page-items caller-name (get page "data"))]
+                  {:items data
+                   :next  (when (seq data) (some-> (next-page-params params page) position))}))
+              (position params))))
 
-(defn- model-path
-  "\"/v1/models/{model_id}\", id URL-encoded. An empty or non-string id throws
-   :tools.agents.anthropic.error/invalid-argument BEFORE any request — the
-   SDK's `Expected a non-empty value for model_id` ValueError; \"\" would
-   otherwise turn retrieve into a list."
-  [fn-name id]
-  (when-not (and (string? id) (seq id))
-    (throw (ex-info (str "tools.agents.anthropic/" fn-name ": expected a non-empty model id, got: " (pr-str id))
+(defn path-segment
+  "id as one URL path segment, percent-encoded. An id that is no String or is
+   \"\", \".\" or \"..\" throws :tools.agents.anthropic.error/invalid-argument
+   BEFORE any request (the SDK's `Expected a non-empty value for model_id`
+   ValueError covers \"\" only): it would address the collection or, behind a
+   proxy that normalises paths, the resource above. Public for sibling
+   namespaces."
+  [caller-name what id]
+  (when-let [problem (validate/path-id-problem id)]
+    (throw (ex-info (str caller-name ": the " what " id " problem ", got: " (pr-str id))
                     {:type :tools.agents.anthropic.error/invalid-argument :status nil :body nil})))
   ;; URLEncoder is form encoding (space -> +); a path segment needs %20.
-  (str "/v1/models/" (str/replace (http/url-encode id) "+" "%20")))
+  (str/replace (http/url-encode id) "+" "%20"))
 
 (defn models-list
   "GET /v1/models — one page of ModelInfo, most recently released first; the
@@ -802,7 +887,7 @@
    and error typing as messages-create."
   ([client] (models-list client nil))
   ([client params]
-   (request! client "tools.agents.anthropic/models-list" {:method :get :path "/v1/models" :query params})))
+   (request! client "tools.agents.anthropic/models-list" {:method :get :path "/v1/models" :query params :object? true})))
 
 (defn models-list-all
   "Lazy seq of every ModelInfo across pages (see list-all) — the SDK's
@@ -818,7 +903,9 @@
    :tools.agents.anthropic.error/invalid-argument before any request."
   [client model-id]
   (request! client "tools.agents.anthropic/models-retrieve"
-            {:method :get :path (model-path "models-retrieve" model-id)}))
+            {:method  :get
+             :path    (str "/v1/models/" (path-segment "tools.agents.anthropic/models-retrieve" "model" model-id))
+             :object? true}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — streaming
@@ -919,15 +1006,15 @@
         open!       (fn [attempt]
                       (let [resp (request-with-retries!
                                   (or (:max-retries client) default-max-retries)
-                                  (fn []
-                                    (vreset! headers (auth-headers client (fn [tok] (vreset! used-token tok))))
+                                  (fn [auth]
+                                    (vreset! headers auth)
                                     (let [resp (attempt)]
                                       (if (and (:status resp) (<= 200 (:status resp) 299))
                                         resp
                                         ;; non-2xx :body is already a String
                                         (decode-or-throw! codec caller-name resp))))
-                                  (when src
-                                    {:on-unauthorized #(boolean (token/invalidate! src @used-token))}))]
+                                  {:prepare         #(auth-headers client (fn [tok] (vreset! used-token tok)))
+                                   :on-unauthorized (when src #(boolean (token/invalidate! src @used-token)))})]
                         (vreset! resp-hdrs (:headers resp))
                         resp))]
     (stream/open-event-stream
@@ -974,19 +1061,38 @@
   (ex-info (str "tools.agents.anthropic/accumulate-event: " msg)
            {:type :tools.agents.anthropic.error/invalid-response :status nil :body nil}))
 
-(defn- assoc-grow
-  "assoc x at index i of vector v, nil-padding when i is past the end."
-  [v i x]
-  (let [v (vec v)]
-    (if (< i (count v))
-      (assoc v i x)
-      (conj (into v (repeat (- i (count v)) nil)) x))))
+(defn- check-shape!
+  "x, field `what` of an event of type etype, when it is absent or ok?."
+  [ok? etype what x]
+  (when-not (or (nil? x) (ok? x))
+    (throw (invalid-stream (str etype " has a malformed \"" what "\""))))
+  x)
 
 (defn- event-index [ev]
   (let [i (get ev "index")]
     (when-not (and (integer? i) (>= i 0))
       (throw (invalid-stream (str (get ev "type") " has no valid \"index\": " (pr-str i)))))
     i))
+
+(defn- start-message [ev]
+  (let [m (get ev "message")]
+    (when-not (map? m) (throw (invalid-stream "message_start has no \"message\" map")))
+    (check-shape! map? "message_start" "usage" (get m "usage"))
+    (assoc m "content" (vec (check-shape! sequential? "message_start" "content" (get m "content"))))))
+
+(defn- start-block
+  "Blocks start in order, each once: a gap or a repeated index means that
+   events were lost or belong to another message."
+  [acc ev]
+  (let [i     (event-index ev)
+        n     (count (get acc "content"))
+        block (get ev "content_block")]
+    (when-not (= i n)
+      (throw (invalid-stream (str "content_block_start for content index " i
+                                  (if (< i n) ", which has already started" (str ", expected " n))))))
+    (when-not (map? block)
+      (throw (invalid-stream "content_block_start has no \"content_block\" map")))
+    (update acc "content" conj block)))
 
 (defn- block-at [acc ev]
   (let [i     (event-index ev)
@@ -1012,7 +1118,8 @@
 
       "citations_delta"
       (if (= "text" btype)
-        (update-in acc ["content" i "citations"] (fnil conj []) (get delta "citation"))
+        (do (check-shape! vector? "content_block_start" "citations" (get block "citations"))
+            (update-in acc ["content" i "citations"] (fnil conj []) (get delta "citation")))
         acc)
 
       "thinking_delta"
@@ -1041,22 +1148,27 @@
             (vary-meta update ::json-bufs dissoc i)))
       acc)))
 
-(def ^:private optional-usage-keys
-  ["input_tokens" "cache_creation_input_tokens" "cache_read_input_tokens"
+(def ^:private usage-keys
+  ["output_tokens" "input_tokens" "cache_creation_input_tokens" "cache_read_input_tokens"
    "server_tool_use" "output_tokens_details"])
 
-(defn- apply-message-delta [acc ev]
-  (let [delta (get ev "delta")
-        usage (get ev "usage")
-        acc   (reduce (fn [a k]
-                        ;; SDK assigns these unconditionally (None when absent);
-                        ;; a key neither side has stays absent.
-                        (if (or (contains? delta k) (contains? a k)) (assoc a k (get delta k)) a))
-                      acc ["stop_reason" "stop_sequence" "stop_details"])
-        acc   (if (some? (get delta "container")) (assoc acc "container" (get delta "container")) acc)
-        acc   (assoc-in acc ["usage" "output_tokens"] (get usage "output_tokens"))]
+(defn- apply-message-delta
+  "What the event does not mention keeps its earlier value (the SDK sets
+   stop_* and output_tokens to None then)."
+  [acc ev]
+  (let [delta (check-shape! map? "message_delta" "delta" (get ev "delta"))
+        usage (check-shape! map? "message_delta" "usage" (get ev "usage"))
+        acc   (merge acc (select-keys delta ["stop_reason" "stop_sequence" "stop_details"]))
+        acc   (if (some? (get delta "container")) (assoc acc "container" (get delta "container")) acc)]
     (reduce (fn [a k] (if (some? (get usage k)) (assoc-in a ["usage" k] (get usage k)) a))
-            acc optional-usage-keys)))
+            acc usage-keys)))
+
+(defn stream-complete?
+  "True iff the accumulated message saw message_stop. A stream cut off before
+   it (connection closed cleanly at an event boundary) accumulates normally
+   and reads false here; so does a hand-built or non-streamed message."
+  [message]
+  (true? (::complete (meta message))))
 
 (defn accumulate-event
   "Reducing fn rebuilding the final Message map from messages-stream events,
@@ -1067,8 +1179,12 @@
                             A content_block_*/message_* event before it throws
                             :invalid-response (the SDK's RuntimeError); ping
                             and unknown types before it are ignored.
-     - content_block_start  the block assoc'ed at \"index\" (the SDK appends).
-     - content_block_delta  text_delta appends \"text\"; citations_delta conjs
+     - content_block_start  the block appended; \"index\" must be the next one, a
+                            gap or an index already started throws
+                            :invalid-response (the SDK appends whatever the
+                            index says).
+     - content_block_delta  for a block not started throws :invalid-response;
+                            text_delta appends \"text\"; citations_delta conjs
                             \"citation\" onto \"citations\" (text blocks);
                             thinking_delta appends \"thinking\";
                             signature_delta sets \"signature\" (thinking
@@ -1084,13 +1200,14 @@
                             partial JSON is never parsed, so a truncated
                             tool_use never throws and keeps its start input
                             (the SDK instead keeps a jiter partial-mode snapshot).
-     - message_delta        stop_reason/stop_sequence/stop_details overwritten,
-                            container when non-nil; usage is cumulative, so
-                            output_tokens is overwritten and input_tokens,
+     - message_delta        overwrites stop_reason/stop_sequence/stop_details
+                            when it has them, container and the usage counts
+                            (cumulative: output_tokens, input_tokens,
                             cache_creation_input_tokens, cache_read_input_tokens,
-                            server_tool_use, output_tokens_details only when
-                            non-nil.
-     - message_stop         marks the message complete (`stream-complete?`).
+                            server_tool_use, output_tokens_details) when
+                            non-nil; the rest keeps its earlier value.
+     - message_stop         marks the message complete (`stream-complete?`);
+                            whatever comes after it is ignored.
      - error                throws the same typed ex-info as messages-stream.
      - ping, unknown types  ignored.
 
@@ -1102,15 +1219,16 @@
   ([acc ev]
    (let [etype (get ev "type")]
      (cond
+       (stream-complete? acc)
+       acc
+
        (error-event? ev)
        (throw (stream-error "tools.agents.anthropic/accumulate-event" ev nil nil))
 
        (nil? acc)
        (cond
          (= "message_start" etype)
-         (let [m (get ev "message")]
-           (when-not (map? m) (throw (invalid-stream "message_start has no \"message\" map")))
-           (assoc m "content" (vec (get m "content"))))
+         (start-message ev)
 
          (contains? message-event-types etype)
          (throw (invalid-stream (str "unexpected event order, got " (pr-str etype) " before \"message_start\"")))
@@ -1121,8 +1239,7 @@
 
        :else
        (case etype
-         "content_block_start" (assoc acc "content"
-                                      (assoc-grow (get acc "content") (event-index ev) (get ev "content_block")))
+         "content_block_start" (start-block acc ev)
          "content_block_delta" (apply-delta acc ev)
          "content_block_stop"  (stop-block acc ev)
          "message_delta"       (apply-message-delta acc ev)
@@ -1140,13 +1257,6 @@
     (if (and m (satisfies? stream/EventStream events))
       (vary-meta m assoc ::headers (:headers (stream/response events)))
       m)))
-
-(defn stream-complete?
-  "True iff the accumulated message saw message_stop. A stream cut off before
-   it (connection closed cleanly at an event boundary) accumulates normally
-   and reads false here; so does a hand-built or non-streamed message."
-  [message]
-  (true? (::complete (meta message))))
 
 (defn request-id
   "The `request-id` response header for a successful messages-create/
@@ -1168,8 +1278,10 @@
    \"id\" field (e.g. \"msg_...\") — it needs no accessor and, unlike this
    header, is also present on every retried request's final response."
   [response]
-  (let [headers (::headers (meta response))]
-    (or (get headers "request-id") (get headers "Request-Id"))))
+  (let [headers (::headers (meta response))
+        id      (or (get headers "request-id") (get headers "Request-Id"))]
+    ;; A header sent twice is a vector.
+    (if (sequential? id) (first id) id)))
 
 (defn output-text
   "Concatenate the \"text\" fields of response's top-level \"content\" array
