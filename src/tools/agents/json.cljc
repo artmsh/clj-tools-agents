@@ -16,6 +16,11 @@
    string, and the MCP stdio transport's newline framing depends on an
    encoded message never containing a raw newline.
 
+   STRICT both ways (RFC 8259): what is no JSON is refused and never guessed
+   at, and nothing but JSON is written. Arrays and objects may be nested 1,000
+   levels deep (`max-depth`), on every thread of both runtimes: neither
+   direction recurses, so the size of the stack does not matter.
+
    ERROR CONTRACT. Every failure is an ex-info whose message starts with
    `<prefix>/write-json: `, `<prefix>/read-json: ` or `<prefix>/read-jsonl: `
    and whose ex-data carries `:type` — `:encode-type` for encoding,
@@ -40,9 +45,18 @@
 ;; Encoding
 ;; ---------------------------------------------------------------------------
 
-(defn- encode-error! [{:keys [prefix encode-type]} v]
-  (throw (ex-info (str prefix "/write-json: unsupported value: " (pr-str v))
-                  {:type encode-type})))
+(def max-depth
+  "How many arrays and objects may be nested in one another, for reading and
+   for writing, on both runtimes. One level more is a typed error."
+  1000)
+
+(defn- encode-error! [{:keys [prefix encode-type]} msg]
+  (throw (ex-info (str prefix "/write-json: " msg) {:type encode-type})))
+
+(defn- unsupported!
+  "Names the class and never the value: it may hold a credential."
+  [opts v]
+  (encode-error! opts (str "unsupported value: " (if (nil? v) "nil" (.getName (class v))))))
 
 (defn json-key->str
   "Coerce a map key (string/keyword/symbol) to its wire string form, verbatim
@@ -54,52 +68,98 @@
      (string? k) k
      (keyword? k) (name k)
      (symbol? k) (name k)
-     :else (encode-error! opts k))))
+     :else (unsupported! opts k))))
 
-(defn- control-char? [c] (< (int c) 0x20))
-
-(defn- escape-controls
-  "Slow path: \\u00XX-escape every remaining character below 0x20. Entered
-   only when one is actually present, so an ordinary string pays a single
-   linear scan and no allocation."
-  [s]
-  (str/join (map (fn [c] (if (control-char? c) (format "\\u%04x" (int c)) (str c))) s)))
+(def ^:private unwritable-char
+  "What is left to escape after the short escapes: the other characters below
+   0x20, and a surrogate without its other half, which no encoding of the text
+   could carry. Java matches by code point, so a complete pair is no match."
+  #"[\x00-\x1f\x{D800}-\x{DFFF}]")
 
 (defn- encode-string [s]
-  (let [escaped (-> s
-                    (str/replace "\\" "\\\\")   ;; MUST run first — later rules insert backslashes
-                    (str/replace "\"" "\\\"")
-                    (str/replace "\n" "\\n")
-                    (str/replace "\r" "\\r")
-                    (str/replace "\t" "\\t")
-                    (str/replace "\b" "\\b")
-                    (str/replace "\f" "\\f"))]
-    (str "\""
-         (if (some control-char? escaped) (escape-controls escaped) escaped)
-         "\"")))
+  (str "\""
+       (-> s
+           (str/replace "\\" "\\\\")   ;; MUST run first — later rules insert backslashes
+           (str/replace "\"" "\\\"")
+           (str/replace "\n" "\\n")
+           (str/replace "\r" "\\r")
+           (str/replace "\t" "\\t")
+           (str/replace "\b" "\\b")
+           (str/replace "\f" "\\f")
+           (str/replace unwritable-char #(format "\\u%04x" (int (first %)))))
+       "\""))
+
+(defn- encode-number [opts v]
+  (cond
+    (ratio? v) (unsupported! opts v)
+    (and (float? v) (or (Double/isNaN (double v)) (Double/isInfinite (double v))))
+    (encode-error! opts "unsupported value: a number that is not finite")
+    :else (str v)))
+
+(defn- members
+  "The [encoded-key value] pairs of a map, whose keys must differ as text."
+  [opts m]
+  (let [names (mapv #(json-key->str opts %) (keys m))]
+    (when-not (or (every? string? (keys m)) (= (count names) (count (set names))))
+      (encode-error! opts "two keys of one object have the same text, as :a and \"a\" do"))
+    (map vector (map encode-string names) (vals m))))
+
+(defn- write-value
+  "Encode v without recursion: a stack of [closing-bracket rest-of-the-items
+   first?] frames, one for each open container. An item of an object is a
+   pair."
+  [opts v]
+  (let [out (StringBuilder.)]
+    (loop [v v, stack ()]
+      (let [object? (map? v)
+            array?  (and (not object?) (or (vector? v) (seq? v)))
+            stack   (if (or object? array?)
+                      (do (when (= max-depth (count stack))
+                            (encode-error! opts (str "nested deeper than " max-depth " levels")))
+                          (.append out (if object? "{" "["))
+                          (conj stack (if object? ["}" (members opts v) true] ["]" v true])))
+                      (do (.append out ^String (cond
+                                                 (string? v)  (encode-string v)
+                                                 (nil? v)     "null"
+                                                 (true? v)    "true"
+                                                 (false? v)   "false"
+                                                 (number? v)  (encode-number opts v)
+                                                 (keyword? v) (encode-string (name v))
+                                                 :else        (unsupported! opts v)))
+                          stack))
+            ;; Close every container that has no item left.
+            stack   (loop [stack stack]
+                      (let [[close items] (first stack)]
+                        (if (or (nil? close) (seq items))
+                          stack
+                          (do (.append out ^String close) (recur (rest stack))))))]
+        (if-let [[close items first?] (first stack)]
+          (let [item (first items)
+                object? (= "}" close)]
+            (when-not first? (.append out ","))
+            (when object? (.append out ^String (first item)) (.append out ":"))
+            (recur (if object? (second item) item)
+                   (conj (rest stack) [close (rest items) false])))
+          (str out))))))
 
 (defn write-json
   "Encode a Clojure value as a JSON string. Map keys may be strings, keywords
-   or symbols (encoded via `name`, verbatim). Keyword values are encoded the
-   same way as strings. A ratio is rejected rather than emitted as invalid
-   `n/d`. The output never contains a raw character below 0x20."
+   or symbols (encoded via `name`, verbatim, so without a namespace). Keyword
+   values are encoded the same way as strings.
+
+   Only valid JSON leaves this function. Refused with the typed encode
+   ex-info, which names the class of a value and never the value: a ratio, NaN
+   and the infinities, two keys of one map with the same text (:a and \"a\",
+   :x/id and :y/id), nesting deeper than `max-depth`, and any type not listed
+   in the ns docstring. The output never contains a raw character below 0x20,
+   and a surrogate without its other half is written as an escape."
   ([v] (write-json default-opts v))
   ([opts v]
-   (cond
-     (nil? v) "null"
-     (true? v) "true"
-     (false? v) "false"
-     (string? v) (encode-string v)
-     (keyword? v) (encode-string (name v))
-     (and (number? v) (ratio? v)) (encode-error! opts v)
-     (number? v) (str v)
-     (map? v) (str "{"
-                   (str/join "," (map (fn [[k val]]
-                                        (str (encode-string (json-key->str opts k)) ":" (write-json opts val)))
-                                      v))
-                   "}")
-     (or (vector? v) (list? v) (seq? v)) (str "[" (str/join "," (map #(write-json opts %) v)) "]")
-     :else (encode-error! opts v))))
+   (try
+     (write-value opts v)
+     ;; Not from the nesting; a lazy seq of the caller can still overflow.
+     (catch StackOverflowError _
+       (encode-error! opts "the value is too deeply nested")))))
 
 ;; ---------------------------------------------------------------------------
 ;; Decoding. Every helper takes `fail`, a fn of one message that throws the
@@ -333,6 +393,8 @@
   (fn [x]
     (try
       (f x)
+      (catch StackOverflowError _
+        (throw (ex-info (str prefix "/" fn-name ": nested too deeply for this codec") {:type type})))
       (catch Exception e
         (if (= type (:type (ex-data e)))
           (throw e)
@@ -342,8 +404,9 @@
 
 (defn wrap-codec
   "Bind a caller-supplied codec {:read (fn [s]) :write (fn [v])} to one error
-   contract (opts as for `codec`), returning a full codec map. Any exception
-   the caller's fns throw becomes this contract's typed ex-info (message
+   contract (opts as for `codec`), returning a full codec map. Any exception,
+   and any stack overflow, of the caller's fns becomes this contract's typed
+   ex-info (message
    `<prefix>/read-json: ` / `<prefix>/write-json: `, the original as cause);
    one already carrying the contract's :type passes through. :read-jsonl is
    derived from :read with `read-jsonl`'s laziness, blank-line and `:line`
