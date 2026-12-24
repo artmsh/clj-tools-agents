@@ -133,6 +133,7 @@ Decisions made where the documents, the code and the vendors' SDKs disagreed. Mi
 | R114 | The test runner lets no request leave the machine unless a `*_LIVE` variable is 1, also when a suite is started directly. A test on the built-in transport names a loopback base URL. |
 | R115 | MCP: a `:log!` value JSON cannot hold is the tool's own failure on stdio, and a 500 with -32603 over HTTP, where notifications are written with the response. Accepted limit. |
 | R116 | nil as `:http` or `:json` put on a client with `assoc` means the built-in one, in all four clients; in the options of the constructor it is `invalid-options`. |
+| R118 | MCP: an encoded header value is strictly the Base64 of UTF-8 text, else `invalid-base64` and 400; missing padding is accepted. |
 
 ## Open
 
