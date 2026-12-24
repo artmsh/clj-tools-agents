@@ -57,6 +57,8 @@ Smaller ones:
   exception is now the cause.
 - `http/serve!` limits a request body to 4 MiB. A larger one needs
   `:max-body-bytes`.
+- `http/serve!` answers on `:path` only. On the JVM, paths below it (`/mcp/x`)
+  were served as well, on JDK 21 also `/mcpx`.
 - `http/connect!` refuses `:headers` that follow from the message
   (`Content-Type`, `Accept`, `MCP-Protocol-Version`, `Mcp-Method`,
   `Mcp-Name`, `Mcp-Param-*`). After `:close!`, its `:send!` throws.
@@ -162,8 +164,8 @@ comes out of the `:send!` on whose thread it ran.
 Clojure hosts on the JDK's `com.sun.net.httpserver`, Babashka on the
 `org.httpkit.server` compiled into the bb binary. Both bind `127.0.0.1` by
 default, take `:port` 0 for an OS-assigned port (read it back from `:port`),
-and answer 404 off `:path` (default `/mcp`). `:path` is prefix-matched on the
-JVM and matched exactly under bb. Handlers run in parallel, each request on a
+and answer 404 off `:path` (default `/mcp`). It is compared exactly, without the
+query: `/mcp/x` and `/mcp/` get 404 too. Handlers run in parallel, each request on a
 virtual thread of its own. A JDK before 24 gets at most 200 platform threads
 instead, because a virtual thread that waits for a slow client would hold its
 carrier there; 200 silent connections keep the others waiting. `:stop!`

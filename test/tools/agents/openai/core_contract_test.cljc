@@ -70,6 +70,49 @@
                               (:client (fake (fn [_] {:status 200 :headers {} :body (input-stream (str "data: " (deep 100000) "\n\n"))})))
                               {}))))))
 
+(defn- on-new-thread
+  "What f returns, or the :type or class of what it throws, on a Thread with
+   the default stack."
+  [f]
+  (let [out (promise)]
+    (.start (Thread. (fn [] (deliver out (try (f) (catch Throwable t (:type (ex-data t) (class t))))))))
+    (deref out 20000 :no-end)))
+
+(deftest what-json-reads-the-accumulators-and-accessors-take
+  ;; R111, R107: 990 levels, in a part that is read and in one that is refused.
+  (let [deep    (reduce (fn [v _] {"a" v}) 1 (range 990))
+        lists   (reduce (fn [v _] {"index" 0 "a" [v]}) {"index" 0 "a" "x"} (range 490))
+        chunk   (fn [delta] {"object" "chat.completion.chunk" "choices" [{"index" 0 "delta" delta}]})
+        twice   (fn [delta] (oai/accumulate-chat-completion-stream [(chunk delta) (chunk delta)]))
+        invalid :tools.agents.openai/invalid-response
+        shape   :tools.agents.openai/invalid-content-shape
+        message (fn [m] {"choices" [{"message" m}]})]
+    (is (= 2 (loop [v (get-in (on-new-thread #(twice deep)) ["choices" 0 "message"])] (if (map? v) (recur (get v "a")) v))))
+    (is (= "xx" (loop [v (get-in (on-new-thread #(twice lists)) ["choices" 0 "message"])] (if (map? v) (recur (let [a (get v "a")] (if (vector? a) (first a) a))) v))))
+    (doseq [[what type f]
+            [["a chat delta" invalid #(twice {"content" deep})]
+             ["a tool call" invalid #(twice {"tool_calls" [{"index" deep}]})]
+             ["an output index" invalid #(oai/accumulate-response-stream [{"type" "response.output_item.added" "output_index" deep "item" {}}])]
+             ["the content of a message" shape #(oai/output-text {"output" [{"type" "message" "content" deep}]})]
+             ["a text" shape #(oai/output-text {"output" [{"type" "message" "content" [{"type" "output_text" "text" deep}]}]})]
+             ["the content of a completion" shape #(oai/completion-text (message {"content" deep}))]
+             ["the text of an item" shape #(agents/items-output-text {"data" [{"type" "message" "role" "assistant"
+                                                                              "content" [{"type" "output_text" "text" deep}]}]})]
+             ["a failed session" :tools.agents.openai/session-failed
+              #(agents/await-root-turn [{"type" "agent.session.failed" "session" {"error" deep}}])]
+             ["a failed environment" :tools.agents.openai/session-failed
+              #(agents/await-root-turn [{"type" "agent.session.environment.failed" "environment" {"error" {"message" deep}}}])]
+             ["a failed turn" :tools.agents.openai/turn-failed
+              #(agents/await-root-turn [{"type" "agent.session.turn.failed" "turn" {"error" {"message" deep}}}])]
+             ["a result line" invalid
+              #(batches/batches-results (:client (fake (fn [_] {:status 200 :headers {} :body (.getBytes ^String (oai/write-json deep) "UTF-8")})))
+                                        {"output_file_id" "f"})]
+             ["the id of a batch" :tools.agents.openai/invalid-request #(batches/batches-results (:client (fake (fn [_]))) {"id" deep "status" deep})]]]
+      (testing what (is (= type (on-new-thread f)))))
+    (doseq [f [#(oai/tool-calls (message {"tool_calls" [{"type" "function" "function" {"arguments" deep}}]}))
+               #(oai/response-tool-calls {"output" [{"type" "function_call" "arguments" deep}]})]]
+      (is (= [true] (map #(string? (:error %)) (on-new-thread f)))))))
+
 (deftest one-field-under-two-keys-is-not-sent
   (let [{:keys [client calls]} (fake (fn [_] {:status 200 :headers {} :body "{}"}))]
     (is (= :tools.agents.openai/json-encode-error (err-type #(oai/responses-create client {:model "a" "model" "b"}))))

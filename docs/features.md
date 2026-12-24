@@ -95,7 +95,7 @@ Details: [openai](openai.md), [openai-agents](openai-agents.md).
 - **O4** ask typed questions through the Decisions API with the accessors of C14, in order to swap it with TypeSafe. A refusal is returned as data. (`e433f73`, #60)
 - **O5** give the key as a string or as a function, in order to rotate it. The function is called for every attempt and its value is not cached. A key that no header can carry throws before any request, without printing it. (`f73e893`, #37)
 - **O6** authenticate with a workload identity token from Kubernetes, Azure or Google Cloud, in order to run without a stored key. The token is refreshed 1200 s before expiry, or halfway through a shorter life, and errors never contain it, not even when the token server quotes it. It is exchanged only over https or on this machine. (`4bd8c50` → `e85c9af`, #38)
-- **O7** have a retry follow the server's headers, in order to wait as long as it asks. The wait is `retry-after-ms`, then `retry-after` in seconds or as a date; above 120 s nothing is retried. Otherwise `x-should-retry` decides, then the status. A value that makes no sense is passed over. (`f8b71eb`, `471e72a`)
+- **O7** have a retry follow the server's headers, in order to wait as long as it asks. The wait is `retry-after-ms`, then `retry-after` in seconds or as a date; above 120 s nothing is retried. Otherwise `x-should-retry` decides, then the status. A value that makes no sense, or is longer than 64 characters, is passed over. (`f8b71eb`, `471e72a`)
 - **O8** find the headers, request id and retry count in an error, in order to report it or read what a gateway put there. (`d08a4a1`, #54)
 - **O9** call an endpoint that has no function yet with `request!`, in order not to wait for one. It has the same retries, credentials and errors, and returns JSON, text, bytes or a stream. An `InputStream` can be read only once, so a request with one is sent once. (`217ecbe`, #41)
 
@@ -148,7 +148,7 @@ Details: [mcp](mcp.md).
 
 - **Stdio server:** it handles one message at a time, so a slow tool holds up the next request, a `ping` and a cancellation. (`cbb0346`)
 - **Older MCP handshake:** such a client is not told of list changes or resource updates, because it cannot open a listen stream, and a JSON-RPC batch is refused. (`75cc149`, #64, #65)
-- **HTTP server streams:** notifications are collected and sent with the response, so progress is not live and a listen stream ends after its acknowledgment. The JVM matches `:path` as a prefix and Babashka exactly. (`b8bf4c3`, `678ec02`)
+- **HTTP server streams:** notifications are collected and sent with the response, so progress is not live and a listen stream ends after its acknowledgment. (`b8bf4c3`, `678ec02`)
 - **MCP Tasks and other revisions** are not implemented, apart from the older handshake over stdio. (`926c979`)
 - **Anthropic profile write-back:** a process killed during it can leave a temporary file with tokens, mode 0600, beside the credentials file. (`700b6f5`)
 - **Not verified live:** Anthropic workload identity, profiles and vaults; OpenAI workload identity and Azure, and in its Agents API event streaming, vaults, templates, subagents and session updates; TypeSafe's own host, which was reached only through a gateway. They are tested against mock servers built from the vendors' documents. (`221ef42`, `700b6f5`, `6935660`, `4bd8c50`, `21ac3a4`, #49, `e5e53a3`)

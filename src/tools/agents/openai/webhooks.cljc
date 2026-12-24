@@ -65,9 +65,11 @@
 
 (defn- parse-timestamp
   "Python int(): surrounding whitespace, optional sign, digits with single
-   underscores between groups. Anything else → nil."
+   underscores between groups. Anything else → nil, and so is a text of more
+   than 64 characters: it is read before the signature is checked, and the
+   regular expression needs stack for every group."
   [s]
-  (when-let [[_ t] (re-matches #"\s*([+-]?\d+(?:_\d+)*)\s*" s)]
+  (when-let [[_ t] (when (<= (count s) 64) (re-matches #"\s*([+-]?\d+(?:_\d+)*)\s*" s))]
     (parse-long (str/replace (str/replace t "_" "") #"^\+" ""))))
 
 (defn- secret-key-bytes

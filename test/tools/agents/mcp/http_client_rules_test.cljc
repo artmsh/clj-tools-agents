@@ -271,6 +271,47 @@
     (is (= {"authorization" "Bearer x" "x-two" ["a" "b"]} (into {} (filter val) (select-keys @sent ["authorization" "x-two" "x-nil"]))))
     (is (= (count @sent) (count (set (map str/lower-case (keys @sent))))))))
 
+(deftest a-credential-in-a-header-is-in-no-failure
+  (let [failing (fn [url opts]
+                  (let [t (http/connect! url (merge {:headers {"Authorization" (str "Bearer " mark)}} opts))
+                        said (everything-said #((:send! t) (mcp/request 1 "x/y")))]
+                    ((:close! t))
+                    said))]
+    (testing "a refused connection"
+      (let [said (failing url nil)]
+        (is (str/includes? said "ConnectException"))
+        (is (not (str/includes? said mark)))))
+    (doseq [[label answer expected] [["a timeout" "" "timed out"]
+                                     ["a 401" "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 2\r\n\r\nno" "401"]]]
+      (testing label
+        (with-half-server answer
+          (fn [url _]
+            (let [said (failing url {:timeout-ms 500})]
+              (is (str/includes? said expected))
+              (is (not (str/includes? said mark))))))))))
+
+(deftest a-header-of-the-caller-is-one-line-on-the-wire
+  (with-open [server (java.net.ServerSocket. 0 5 (java.net.InetAddress/getByName "127.0.0.1"))]
+    (let [head (in-thread (fn []
+                            (with-open [socket (.accept server)]
+                              (.setSoTimeout socket 10000)
+                              (let [in (.getInputStream socket)
+                                    text (loop [text ""]
+                                           (let [c (if (str/ends-with? text "\r\n\r\n") -1 (.read in))]
+                                             (if (neg? c) text (recur (str text (char c))))))]
+                                (doto (.getOutputStream socket)
+                                  (.write (.getBytes "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n" "UTF-8"))
+                                  (.flush))
+                                (str/split-lines text)))))
+          t (http/connect! (str "http://127.0.0.1:" (.getLocalPort server) "/mcp")
+                           {:headers {:AUTHORIZATION "Bearer x" "X-Two" ["a" "b"] "X-Nil" nil}})]
+      (is (nil? ((:send! t) (mcp/notification "notifications/x"))))
+      (let [lines (map str/lower-case (rest (deref head 10000 [])))
+            values (fn [n] (keep #(when (str/starts-with? % (str n ": ")) (subs % (+ 2 (count n)))) lines))]
+        (is (= [["bearer x"] ["a" "b"] []] (map values ["authorization" "x-two" "x-nil"])))
+        (doseq [n ["content-type" "accept" "mcp-method" "mcp-protocol-version"]]
+          (is (= 1 (count (values n))) n))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Interruptions, :close! before a request, a cancellation that is lost
 ;; (R101, R103, R104)

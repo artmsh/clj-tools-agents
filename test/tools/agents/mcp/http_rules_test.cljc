@@ -92,6 +92,12 @@
     (is (= [400 -32602] (ask "tools/list" {"cursor" "zz"} nil)))
     (is (= [400 -32602] (ask "tools/call" {"name" "nobody"} nil)))))
 
+(deftest an-empty-body-is-a-parse-error-whatever-the-headers
+  (doseq [body ["" "  " "\r\n" nil]
+          headers [{} (http/request-headers (call "echo")) {"MCP-Protocol-Version" "wrong" "Mcp-Method" "wrong"}]
+          :let [[status code r] (handle :post headers body)]]
+    (is (= [400 -32700 false] [status code (contains? (mcp/read-json (:body r)) "id")]) (pr-str body headers))))
+
 (deftest a-notification-with-line-ends-is-one-event
   (let [message (call "noisy" {mcp/meta-log-level "debug" "progressToken" 0})
         [status _ r] (handle :post (http/request-headers message) (mcp/write-json message))
@@ -116,14 +122,32 @@
       (let [message (call "echo")
             status (fn [path] (:status (transport/request! {:method :post :url (str "http://127.0.0.1:" port path) :timeout-ms 20000
                                                             :headers (http/request-headers message) :body (mcp/write-json message)})))]
-        (doseq [[path expected] [["/mcp" 200] ["/mcp?a=1" 200] ["/other" 404] ["/" 404]
-                                 ;; the JDK's server matches a prefix (documented)
-                                 ["/mcp/x" #?(:bb 404 :clj 200)]]]
+        (doseq [[path expected] [["/mcp" 200] ["/mcp?a=1" 200] ["/other" 404] ["/" 404] ["/mcpx" 404] ["/mcpx/mcp" 404]
+                                 ["/mcp/x" 404] ["/mcp/" 404] ["/MCP" 404] ["/%6dcp" 404]]]
           (is (= expected (status path)) path)))
       (is (instance? java.io.IOException
                      (try (let [again (http/serve! srv {:port port})] ((:stop! again)) nil)
                           (catch Exception e (if (instance? java.io.IOException e) e (ex-cause e)))))
           "a port in use"))))
+
+(defn- connects? [host port]
+  (try (with-open [socket (java.net.Socket.)]
+         (.connect socket (java.net.InetSocketAddress. ^String host (int port)) 2000)
+         true)
+       (catch java.io.IOException _ false)))
+
+(deftest serve!-listens-on-one-address-only
+  ;; ::1 is another address of this machine: it answers when a server is bound
+  ;; to it, or to all of them.
+  (with-server
+    (fn [port]
+      (is (true? (connects? "127.0.0.1" port)))
+      (is (false? (connects? "::1" port)))))
+  (let [{:keys [port stop!]} (http/serve! srv {:host "::1"})]
+    (try
+      (is (true? (connects? "::1" port)))
+      (is (false? (connects? "127.0.0.1" port)))
+      (finally (stop!)))))
 
 (deftest a-callback-that-throws-reaches-the-caller-and-the-transport-goes-on
   (with-server

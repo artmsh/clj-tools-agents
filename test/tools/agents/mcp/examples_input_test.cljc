@@ -18,10 +18,12 @@
      [(or (get-in response ["error" "code"]) (if (get-in response ["result" "isError"]) :is-error :ok)) (count notifications)])))
 
 (deftest a-resource-id-is-a-positive-integer-in-plain-digits
-  (doseq [id ["0" "-1" "1abc" "1 2" "1%20" " 1" "1 " "1.5" "1.0" "1e2" "+1" "01" "" "abc" "[1]"]
+  (doseq [id ["0" "-1" "1abc" "1 2" "1%20" " 1" "1 " "1.5" "1.0" "1e2" "+1" "01" "" "abc" "[1]"
+              ;; more digits than a long is sure to hold
+              "9999999999999999999" "123456789012345678901234567890"]
           uri [(everything/text-resource-uri id) (everything/blob-resource-uri id)]]
     (is (= [-32602 0] (ask "resources/read" {"uri" uri})) uri))
-  (doseq [id ["1" "100" "101" "999999999"]]
+  (doseq [id ["1" "100" "101" "999999999" "999999999999999999"]]
     (is (= [:ok 0] (ask "resources/read" {"uri" (everything/text-resource-uri id)})) id)))
 
 (deftest a-tool-refuses-arguments-its-schema-does-not-allow
