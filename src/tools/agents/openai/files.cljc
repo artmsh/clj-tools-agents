@@ -19,7 +19,8 @@
    file (images, JSONL). openai-python's deprecated `retrieve_content`
    (`resources/files.py:331`, the same GET decoded as `str`) is not ported:
    `(String. (files-content c id) \"UTF-8\")` is its equivalent."
-  (:require [tools.agents.http :as http]
+  (:require [clojure.string :as str]
+            [tools.agents.http :as http]
             [tools.agents.openai :as oai]))
 
 ;; ---------------------------------------------------------------------------
@@ -58,6 +59,27 @@
 
 (defn- streamable? [x]
   (or (instance? java.io.File x) (instance? java.nio.file.Path x)))
+
+(defn local-file-problem
+  "Why content, a java.io.File or java.nio.file.Path, cannot be read as a
+   file, or nil. nil for anything else. Asks the file system, so the pure
+   part builders do not call it. Public (not ^:private) for the sibling
+   namespaces only."
+  [content]
+  (when-let [[exists? directory? readable?]
+             (cond
+               (instance? java.io.File content)
+               (let [^java.io.File f content] [(.exists f) (.isDirectory f) (.canRead f)])
+               (instance? java.nio.file.Path content)
+               (let [^java.nio.file.Path p content
+                     options (make-array java.nio.file.LinkOption 0)]
+                 [(java.nio.file.Files/exists p options)
+                  (java.nio.file.Files/isDirectory p options)
+                  (java.nio.file.Files/isReadable p)]))]
+    (cond
+      (not exists?)   (str "the file " (pr-str (str content)) " does not exist")
+      directory?      (str (pr-str (str content)) " is a directory")
+      (not readable?) (str "the file " (pr-str (str content)) " cannot be read"))))
 
 (defn file-part
   "The multipart part for the `file` field. `file` is one of:
@@ -99,11 +121,14 @@
    \"created_at\" \"seconds\" 3600}` → parts `expires_after[anchor]` and
    `expires_after[seconds]`), with no filename and no Content-Type; then the
    `file` part (`file-part`). httpx also emits data fields before files.
-   Keys may be strings or keywords."
+   Keys may be strings or keywords. A missing \"file\", or a \"purpose\" that
+   is missing or blank, throws :tools.agents.openai/invalid-request."
   ([request] (create-parts "files-create" request))
   ([fn-name request]
    (let [file (field request "file")]
      (when (nil? file) (invalid! fn-name "request needs \"file\""))
+     (when (let [p (field request "purpose")] (or (nil? p) (and (string? p) (str/blank? p))))
+       (invalid! fn-name "request needs a \"purpose\", e.g. \"batch\""))
      (conj (mapv (fn [[n v]] {:name n :content v})
                  (http/flatten-params (dissoc request "file" :file)))
            (file-part fn-name file)))))
@@ -131,13 +156,16 @@
    the `FileObject`: \"id\", \"object\" \"file\", \"bytes\", \"created_at\",
    \"expires_at\", \"filename\", \"purpose\", \"status\" (deprecated).
 
-   Throws :tools.agents.openai/invalid-request before any I/O for a missing
-   or unsupported \"file\"; otherwise ex-info with the same
+   Throws :tools.agents.openai/invalid-request before any request for a
+   missing or unsupported \"file\", a File or Path that does not exist, is a
+   directory or cannot be read, and a missing or blank \"purpose\"; otherwise ex-info with the same
    `:type`/`:status`/`:body` contract as `tools.agents.openai/request!`,
    message prefix \"tools.agents.openai.files/files-create: \"."
   [client request]
-  (send! client "files-create"
-         {:method :post :path "/files" :multipart (create-parts "files-create" request)}))
+  (let [parts (create-parts "files-create" request)]
+    (when-let [problem (some (comp local-file-problem :content) parts)]
+      (invalid! "files-create" problem))
+    (send! client "files-create" {:method :post :path "/files" :multipart parts})))
 
 (defn files-retrieve
   "GET {base-url}/files/{file-id} — the analogue of

@@ -97,6 +97,7 @@
   (:require [clojure.string :as str]
             [tools.agents.http :as http]
             [tools.agents.openai :as oai]
+            [tools.agents.openai.files :as files]
             [tools.agents.stream :as stream]))
 
 ;; The one header this API adds on top of everything tools.agents.openai/client
@@ -1046,19 +1047,28 @@
 (defn- base64-data
   "An inline file's \"data\": a String passes through as already
    standard-base64; a byte[], java.io.File or java.nio.file.Path is read and
-   encoded with java.util.Base64's standard encoder."
+   encoded with java.util.Base64's standard encoder. A file that cannot be
+   read throws :tools.agents.openai/invalid-request."
   [data]
-  (let [encode (fn [^bytes bs] (.encodeToString (java.util.Base64/getEncoder) bs))]
+  (let [encode   (fn [^bytes bs] (.encodeToString (java.util.Base64/getEncoder) bs))
+        invalid! (fn [msg cause]
+                   (throw (ex-info (str "tools.agents.openai.agents/environments-files-create: " msg)
+                                   {:type :tools.agents.openai/invalid-request :status nil :body nil}
+                                   cause)))
+        slurp-it (fn [^java.nio.file.Path path]
+                   (try (encode (java.nio.file.Files/readAllBytes path))
+                        (catch java.io.IOException e
+                          (invalid! (str "the file " (pr-str (str path)) " cannot be read") e))))]
+    (when-let [problem (files/local-file-problem data)] (invalid! problem nil))
     (cond
       (string? data)                       data
       (bytes? data)                        (encode data)
-      (instance? java.io.File data)        (encode (java.nio.file.Files/readAllBytes (.toPath ^java.io.File data)))
-      (instance? java.nio.file.Path data)  (encode (java.nio.file.Files/readAllBytes data))
+      (instance? java.io.File data)        (slurp-it (.toPath ^java.io.File data))
+      (instance? java.nio.file.Path data)  (slurp-it data)
       :else
-      (throw (ex-info (str "tools.agents.openai.agents/environments-files-create: \"data\" must be a "
-                           "base64 String, byte[], java.io.File or java.nio.file.Path, got "
-                           (some-> data class .getName))
-                      {:type :tools.agents.openai/invalid-request :status nil :body nil})))))
+      (invalid! (str "\"data\" must be a base64 String, byte[], java.io.File or java.nio.file.Path, got "
+                     (some-> data class .getName))
+                nil))))
 
 (defn environments-files-create
   "POST {base-url}/agents/environments/{environment-id}/files — copy a file
@@ -1072,7 +1082,8 @@
    \"path\" is the absolute destination inside `/workspace`. \"data\" is
    either a ready standard-base64 String (sent verbatim) or raw content — a
    `byte[]`, `java.io.File` or `java.nio.file.Path` — that this function reads
-   and base64-encodes before sending. Any other \"data\" throws
+   and base64-encodes before sending. Any other \"data\", and a file that does
+   not exist or cannot be read, throws
    `:tools.agents.openai/invalid-request` before any network I/O. Every
    other field passes through verbatim.
 
