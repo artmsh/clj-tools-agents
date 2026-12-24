@@ -115,9 +115,10 @@
                               "Invalid webhook timestamp format"))
          now       (long (or (:now-s opts) (quot (System/currentTimeMillis) 1000)))
          tolerance (long (or (:tolerance opts) default-tolerance-s))]
-     (when (> (- now ts) tolerance)
+     ;; ts is not authenticated yet and may be any long: -' and +' promote.
+     (when (> (-' now ts) tolerance)
        (fail! :tools.agents.openai/invalid-webhook-signature-error "Webhook timestamp is too old"))
-     (when (> ts (+ now tolerance))
+     (when (> ts (+' now tolerance))
        (fail! :tools.agents.openai/invalid-webhook-signature-error "Webhook timestamp is too new"))
      (let [expected (.getBytes ^String (compute-signature payload id-hdr ts-hdr secret) "UTF-8")
            sigs     (->> (str/split sig-hdr #"\s+")
