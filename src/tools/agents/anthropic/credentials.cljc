@@ -744,7 +744,8 @@
                         f))
       (let [actual (get parsed "type")]
         (when (and (some? actual) (not= actual credentials-file-type))
-          (profile-error! (str "credentials file has type " (pr-str (str actual)) "; expected "
+          ;; The value is not shown: a token pasted into the wrong field.
+          (profile-error! (str "Credentials file at " f " has an unexpected 'type'; expected "
                                (pr-str credentials-file-type) " for authentication.type " (pr-str auth-type))
                           f)))
       parsed)))
@@ -785,8 +786,8 @@
   [v ^java.io.File f]
   (when (some? v)
     (or (when-not (boolean? v) (parse-expires-in v))
-        (profile-error! (str "credentials file at " f " has invalid 'expires_at' " (pr-str v)
-                             "; expected an integer Unix timestamp in seconds. ISO8601 is not parsed.")
+        (profile-error! (str "Credentials file at " f " has an invalid 'expires_at' (a JSON " (json-type-name v)
+                             "); expected an integer Unix timestamp in seconds. ISO8601 is not parsed.")
                         f))))
 
 ;; ---------------------------------------------------------------------------
@@ -796,10 +797,10 @@
 (defn- refresh-access-token!
   "One refresh_token POST. Returns {:token :expires-at-s :refresh-token}
    where :refresh-token is the rotated one when the response carries it,
-   else the one sent."
-  [{:keys [base-url refresh-token client-id http-fn timeout-ms now-ms]}]
+   else the one sent. old-access-token is only scrubbed from errors."
+  [{:keys [base-url refresh-token old-access-token client-id http-fn timeout-ms now-ms]}]
   (let [url     (str base-url token-endpoint)
-        secrets [refresh-token]
+        secrets [refresh-token old-access-token]
         resp    (try
                   (http-fn {:method     :post
                             :url        url
@@ -883,7 +884,7 @@
             {:token access :expires-at (* 1000 exp)}
             (let [{:keys [token expires-at-s refresh-token]}
                   (refresh-access-token! {:base-url base-url :refresh-token (str refresh)
-                                          :client-id client-id :http-fn http-fn
+                                          :old-access-token access :client-id client-id :http-fn http-fn
                                           :timeout-ms timeout-ms :now-ms now-ms})]
               (try
                 (write-credentials! f (assoc creds

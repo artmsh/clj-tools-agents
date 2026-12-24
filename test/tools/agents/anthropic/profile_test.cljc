@@ -524,7 +524,7 @@
         (.delete link)))
     (doseq [[content re] [[(str "{\"access_token\": \"" access-secret "\", ") #"is not valid JSON"]
                           [(str "\"" access-secret "\"") #"must contain a JSON object, not str"]
-                          [(a/write-json {"type" "private_key" "access_token" access-secret}) #"has type \"private_key\""]
+                          [(a/write-json {"type" "private_key" "access_token" access-secret}) #"unexpected 'type'"]
                           [(a/write-json {"expires_at" 1 "refresh_token" refresh-secret}) #"missing 'access_token'"]
                           [(a/write-json {"access_token" access-secret "expires_at" "2026-01-01T00:00:00Z"
                                           "refresh_token" refresh-secret})
