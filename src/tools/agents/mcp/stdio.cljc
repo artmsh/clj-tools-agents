@@ -4,10 +4,7 @@
 
    THE SERVER HALF IS PORTABLE WITH NO LEAF AT ALL. It needs `read-line`,
    `println`, `*err*` and `flush`, every one of which is plain clojure.core
-   on JVM Clojure and Babashka alike — so unlike tools.agents.anthropic and
-   tools.agents.openai, which each isolate an HTTP leaf behind a reader
-   conditional, this namespace's server path has nothing runtime-specific in
-   it at all.
+   on JVM Clojure and Babashka alike.
 
    THE CLIENT HALF LAUNCHES A SUBPROCESS via java.lang.ProcessBuilder, which
    both runtimes provide.

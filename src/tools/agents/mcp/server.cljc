@@ -118,9 +118,8 @@
                       {:type :tools.agents.mcp.error/invalid-options :option :page-size})))))
 
 (defn server
-  "Build a server. Returns a plain map — the same 'client object is a plain
-   map' choice tools.agents.anthropic makes: a server is data you can print,
-   diff and assemble, not an opaque record.
+  "Build a server. Returns a plain map: a server is data you can print,
+   diff and assemble.
 
    Identity — :name (required), :version (default \"0.0.0\"), :title,
    :description, :website-url, :icons, :instructions.
@@ -146,8 +145,9 @@
                  the TypeScript SDK's per-argument `completable()` wrapper.
 
    :methods      {\"some/method\" (fn [ctx request] result)} — an escape hatch
-                 (its result has to be a map) for extension methods (`io.modelcontextprotocol/tasks` and
+                 for extension methods (`io.modelcontextprotocol/tasks` and
                  the like), which this revision moved out of the core.
+                 The result has to be a map.
 
    Notification and cache options:
 

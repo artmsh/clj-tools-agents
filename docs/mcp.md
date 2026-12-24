@@ -12,14 +12,14 @@ its exception classes.
 
 Runs unmodified on **JVM Clojure** and **Babashka**.
 
-Third sibling of [tools.agents.anthropic](anthropic.md) and
-[tools.agents.openai](openai.md) in this repo — same architecture (single
-leaf for I/O, hand-rolled portable JSON codec, `ex-info`-with-`:type` error
-hierarchy, plain maps rather than records, two-runtime test matrix). The
-one architectural difference is forced by the problem: those two are clients
-of an HTTP API, this one is a *protocol* implementation, so its core is a
-**pure function** — `server/handle` takes a message and returns everything it
-produced, and the transports are thin shells around it.
+It shares its architecture with the provider clients in this repo, such as
+[tools.agents.anthropic](anthropic.md) and [tools.agents.openai](openai.md):
+a single leaf for HTTP I/O, a hand-rolled portable JSON codec, `ex-info` errors
+with a `:type`, and tests on both runtimes. Two things differ, because those
+are clients of an HTTP API and this is a *protocol* implementation. Its core is
+a **pure function**: `server/handle` takes a message and returns everything it
+produced, and the transports are thin shells around it. And its server and
+client are plain maps, where the provider clients are records.
 
 | Namespace | What it is |
 |---|---|
@@ -28,6 +28,33 @@ produced, and the transports are thin shells around it.
 | `tools.agents.mcp.client` | `client`, typed requests, MRTR retry loop, pagination walkers, the backward-compatibility probe |
 | `tools.agents.mcp.stdio` | stdio transport, both halves (`serve!`, `connect!`) |
 | `tools.agents.mcp.http` | Streamable HTTP transport, both halves (`handle-http`/`serve!`, `connect!`) |
+
+## Changed behaviour
+
+Three changes of December 2026 can affect a server that worked before:
+
+| Changed | Before | Now | What to do |
+|---|---|---|---|
+| `Origin` over HTTP | Every origin was served unless `:allowed-origins` was set | Without the option, only a page from a loopback host (`localhost`, `127.0.0.1`, `[::1]`) is served; any other `Origin` gets 403. A request without `Origin`, which is every client but a browser, is not affected | Name the origins your pages come from: `:allowed-origins #{"https://app.example"}`, or a predicate. `:any` turns the check off |
+| `http/serve!` handlers | One request at a time on the JVM, up to four on Babashka | Requests run beside each other, each on a thread of its own | Keep state that handlers share in an atom or behind a lock. A handler that must not run twice at once needs a lock of its own |
+| Variables of a `:uri-template` | A variable could match text with a `/` in it | A variable is one path segment: never empty, no `/`, never `.` or `..` | Use one variable per segment (`docs://{folder}/{name}`), or register the resources one by one |
+
+Smaller ones:
+
+- An HTTP server checks `Mcp-Param-*` headers against its own tools'
+  `x-mcp-header` annotations. Before, it did so only with `:tools-by-name`,
+  which now overrides them. A client that leaves such a header out gets -32020.
+- What a handler prints with `println` goes to stderr on stdio, no longer into
+  the protocol stream.
+- `server/server` refuses more at construction: resources without a `:uri` or
+  with the same one, a `:page-size` that is not positive, and URI templates it
+  cannot match (operators such as `{+path}`, a repeated variable, two variables
+  side by side).
+- `stdio/connect!` no longer returns `:reader` and `:writer`. Its `:close!` ends
+  a server that ignores the end of its input, after `:close-timeout-ms`.
+- `http/connect!` applies `:timeout-ms` to a JSON body too, and throws
+  `::error/transport` where the original exception came through before. That
+  exception is now the cause.
 
 ## Usage
 
@@ -58,6 +85,24 @@ produced, and the transports are thin shells around it.
 A tool handler returns a string, a vector of content blocks, or a full result
 map — `mcp/tool-result`, `mcp/tool-error` and `mcp/text`/`mcp/image`/
 `mcp/audio`/`mcp/resource-link`/`mcp/embedded-resource` build the latter two.
+Arguments always arrive as a map, but are not checked against the input schema.
+
+Whatever a handler does, the request gets one answer and the server goes on. A
+tool that throws, an `Error` included, gives a result with `isError` and the
+message of the exception, never its `ex-data`. In a resource, prompt, completion
+or `:methods` handler the same gives -32603. So does a value that JSON cannot
+hold, such as a date, a set or a ratio.
+
+`stdio/serve!` handles one message at a time, in the order they arrive. A slow
+tool keeps the next request waiting, also a `ping` or a cancellation. A server
+with slow tools and an impatient client is better off on HTTP.
+
+A URI template takes plain `{variable}`s. Each matches one path segment and
+reaches the handler as it stands in the URI, still percent-encoded.
+
+> **Decode with care.** After decoding, `a%2Fb` is `a/b` and `%2e%2e%2fsecret` is
+> `../secret`. A handler that decodes a variable and opens a file with it has to
+> check the result against its root directory itself.
 
 ### A client
 
@@ -73,7 +118,16 @@ map — `mcp/tool-result`, `mcp/tool-error` and `mcp/text`/`mcp/image`/
 (client/discover! c)                                  ;; server/discover
 (client/list-all-tools! c)                            ;; walks nextCursor
 (client/call-tool! c "get_alerts" {"state" "CA"})
+((:close! transport))                                 ;; ends the server, returns its exit code
 ```
+
+`stdio/connect!` returns `{:send! :process :close!}`. `:close!` closes the
+server's input and waits `:close-timeout-ms` (default 2000) for it to exit; then
+it sends SIGTERM to the server and everything it started, waits as long again,
+and sends SIGKILL to what is left. It may be called at any time and again. A
+server that cannot be started, or that ends while a call waits, throws
+`::error/transport`. A line that is not a JSON object is skipped, since some
+servers print to their stdout.
 
 ### Over Streamable HTTP
 
@@ -89,34 +143,63 @@ map — `mcp/tool-result`, `mcp/tool-error` and `mcp/text`/`mcp/image`/
 Clojure hosts on the JDK's `com.sun.net.httpserver`, Babashka on the
 `org.httpkit.server` compiled into the bb binary. Both bind `127.0.0.1` by
 default, take `:port` 0 for an OS-assigned port (read it back from `:port`),
-answer 404 off `:path` (default `/mcp`), and return once the port is free
-when `:stop!` is called. `:path` is prefix-matched on the JVM and matched
-exactly under bb. A `subscriptions/listen` answer is one buffered SSE body on
-both, so the stream ends after the acknowledgment. `http/handle-http` is a
-pure function from an HTTP request map to an HTTP response map, so plugging
-it into a server you already run instead is the whole integration.
+and answer 404 off `:path` (default `/mcp`). `:path` is prefix-matched on the
+JVM and matched exactly under bb. Handlers run in parallel, each request on a
+virtual thread of its own (at most 200 threads on a JDK before 21). `:stop!`
+interrupts the ones still running, returns once the port is free, and may be
+called again.
+
+A request body may have `:max-body-bytes` (default 64 MiB). A longer one is
+answered with 413 and a JSON-RPC error, and no handler runs. Beyond twice the
+limit the rest is not read: httpkit answers 413 in plain text, the JDK's
+server closes the connection.
+
+A `subscriptions/listen` answer is one buffered SSE body on both runtimes, so
+the stream ends after the acknowledgment; progress and log notifications too
+are sent together with the response. `http/handle-http` is a function from an
+HTTP request map to an HTTP response map, so plugging it into a server you
+already run is the whole integration.
 
 `http/connect!` returns `{:url :send! :close!}`. A JSON answer is returned
 as the response, whatever its HTTP status (a 4xx carrying a JSON-RPC error is
-that error, typed by `client/result-of`); a notification POST's 202 returns
+that error, typed by `client/result-of`); any 2xx to a notification returns
 nil. An SSE answer is read incrementally through `tools.agents.stream` and
 the shared `tools.agents.sse` parser: every message other than the response
 to the request's id goes to `:on-notification` the moment its event
-arrives, and the response ends the stream and closes the connection. A
-stream that ends or breaks before the response throws
-`::error/transport`. Cancelling — `notifications/cancelled` for that request
-id, or `:close!` for every in-flight request — closes the connection and
-makes the pending `:send!` return nil.
+arrives, and the response ends the stream and closes the connection.
+Cancelling — `notifications/cancelled` for that request id, or `:close!` for
+every in-flight request — works at any moment, closes the connection and makes
+the pending `:send!` return nil. A typed function such as `call-tool!` throws
+then, since it has no result.
+
+It throws, always with a `:type`:
+
+- `::error/invalid-options`, before anything is sent, for a URL that is not
+  absolute http(s) or has user information in it, a header that cannot be sent,
+  or a call of a rejected tool (below). The message names the option or the
+  header and never shows its value.
+- `::error/transport` when the connection fails, the body is empty, the stream
+  ends before the response, or the answer is no JSON-RPC message and has an
+  error status, with
+  `:status` and the original exception as cause where there are any.
+- `::error/json-parse` for a body that is not JSON, and
+  `::error/protocol-violation` for JSON that is no answer to the request, such
+  as one with another id.
 
 Timeouts: `(http/connect! url {:timeout-ms ms :connect-timeout-ms ms})`,
 defaults 600000 and 5000 (the provider clients' SDK values), nil disables
-either. Every POST is read `:as :stream`, so `:timeout-ms` bounds only the
-wait for the response headers: neither a JSON body nor an SSE stream is
-timed once headers arrive, and a `subscriptions/listen` stream lives as long
-as the server holds it (this revision has no long-lived GET stream). A
-server that holds back the headers longer than `:timeout-ms` throws
-`::error/transport` with `:timeout? true` and the `HttpTimeoutException` as
-cause; other transport failures still propagate unwrapped.
+either. `:timeout-ms` bounds the wait for the response headers and the reading
+of a JSON body. When it runs out, `::error/transport` has `:timeout? true`
+and the exception as cause. An SSE stream is not timed, so a
+`subscriptions/listen` stream lives as long as the server holds it (this
+revision has no long-lived GET stream).
+
+The transport learns from `tools/list`, and so from `list-all-tools!`, which
+arguments a tool wants mirrored in `Mcp-Param-*` headers, and sends them on the
+calls that follow. `:tools-by-name` supplies the definitions of tools that were
+not listed. A tool whose annotations break the rules is left out of the list,
+as the specification requires, and `:on-rejected-tool` is called with
+`{:name :problems :tool}`.
 
 `(http/connect! url {:http f})` sends every POST through `f` instead of
 `tools.agents.http/request!` (same contract, called with `:as :stream`; a
@@ -214,7 +297,7 @@ conformance suite proves this with a deliberately careless handler.
 | `mcp.run(transport="stdio")` | `(stdio/serve! srv)` |
 | `mcp.run(transport="streamable-http")` | `(http/serve! srv {:port ..})` |
 | `mcp.streamable_http_app()` (ASGI app) | `http/handle-http` — a function of a request map |
-| Capabilities inferred from what is registered | Same: `server/capabilities` derives them, so a server cannot advertise `tools` while having none |
+| Capabilities inferred from what is registered | Same: `server/capabilities` derives them, so a server cannot advertise `tools` while having none. The older handshake names the same kinds (see [Legacy-client compatibility](#legacy-client-compatibility)) |
 
 **The deliberate divergence, and it is the tutorial's own headline.** Python
 writes `state: str` plus a docstring and the SDK *derives* the JSON Schema,
@@ -231,7 +314,7 @@ SDK mutates a server object through decorators, this takes one map. Wire
 values inside it are string-keyed and pass through verbatim
 (`"inputSchema"`, `"annotations"`, `"outputSchema"`); config around them is
 keyword-keyed and kebab-cased (`:input-schema`, `:mime-type`). That split is
-the same one both siblings use.
+the same one the provider clients use.
 
 #### Schema constructors
 
@@ -283,7 +366,7 @@ remain reachable through the same `"properties"` chains.
 | Python `Context` | ctx map key | Note |
 |---|---|---|
 | `await ctx.report_progress(p, total, message)` | `(:progress! ctx)` | No-op unless the request carried a `progressToken` |
-| `await ctx.log(level, data)` / `.debug` / `.info` / `.warning` / `.error` | `(:log! ctx)` | Gated on the request's `logLevel`; one function, not five |
+| `await ctx.log(level, data)` / `.debug` / `.info` / `.warning` / `.error` | `(:log! ctx)` | Needs `:logging? true` on the server, and is gated on the request's `logLevel`; one function, not five |
 | `ctx.client_capabilities` | `:client-capabilities` | |
 | `ctx.protocol_version` | `:protocol-version` | |
 | `ctx.request_id` | `(get (:request ctx) "id")` | |
@@ -296,7 +379,9 @@ remain reachable through the same `"properties"` chains.
 
 `:emit!` is also on the ctx map, but `:progress!` and `:log!` are the
 sanctioned way to notify: they are pre-gated, so a handler that ignores the
-spec's MUST-NOTs still obeys them.
+spec's MUST-NOTs still obeys them. Once the request has been answered they do
+nothing, so a thread that outlives its handler cannot send a late
+notification.
 
 #### Client
 
@@ -309,15 +394,21 @@ spec's MUST-NOTs still obeys them.
 | `await client.read_resource(uri)` | `(read-resource! c uri)` |
 | `await client.get_prompt(name, args)` | `(get-prompt! c name args)` |
 | `await client.complete(ref, argument)` | `(complete! c ref argument context)` |
-| `client.listen(...)` | `(client/listen! c filter)` builds the request; sending it over either transport's `:send!` blocks for the life of the stream, with each notification going to that transport's `:on-notification` as it arrives |
+| `client.listen(...)` | `(client/listen! c filter)` builds the request; sending it over either transport's `:send!` blocks for the life of the stream, with each notification going to that transport's `:on-notification` as it arrives. Give it a thread of its own; other threads go on using the same client |
 | `client.server_capabilities` / `server_info` / `instructions` | Fields of `(discover! c)` — there is no cached handshake to read them from |
 | `@deprecated send_ping`, `set_logging_level`, `subscribe_resource`, `unsubscribe_resource` | **Not exposed.** The Python SDK keeps them, marked deprecated, to drive 2025-era servers; this library implements one revision |
 | `input_handlers` for elicitation/sampling/roots | `:input-handlers {"elicitation/create" (fn [req] result)}` |
 
 Everything is synchronous. There is no `async`/`await` to mirror: `:send!` is
 one function of a request map to a response map, and a caller who wants
-concurrency has `future` and their own thread pool. This is the same choice
-both siblings make.
+concurrency has `future` and their own thread pool: one client, and one
+transport, may be used from many threads at once. The provider clients are
+synchronous too.
+
+An answer is checked before it is returned. One with another id or an unknown
+`resultType`, and a list whose `nextCursor` repeats, throw
+`::error/protocol-violation`; without the last check `list-all-tools!` would
+never end.
 
 ### Multi round-trip requests (MRTR)
 
@@ -362,6 +453,12 @@ notifications are tagged. Request-scoped notifications (`progress`,
 `message`) are deliberately *not* deliverable on a listen stream: the spec
 confines them to the response stream of the request they belong to.
 
+The filter is required: a listen without `notifications`, or with a malformed
+one, is -32602 and opens no stream. On stdio a second listen under the id of an
+open stream is -32600, and `stdio/notify!` may be called from any thread: a stream
+gets every change after its acknowledgment once, and none after its
+cancellation.
+
 On stdio, `notifications/cancelled` closes the stream. On Streamable HTTP
 the stream is the listen request's own SSE response, read live by
 `http/connect!`: the server ends it gracefully with the closure response,
@@ -380,20 +477,30 @@ parsing JSON:
 - `Mcp-Param-{Name}` for any tool argument the tool's schema marks with an
   `x-mcp-header` annotation
 
+`serve!` and `handle-http` find the annotated tools on the server itself;
+`:tools-by-name` overrides them. `http/validate-x-mcp-headers` lists what is wrong
+with the annotations of a schema, among it one that no header can come from,
+such as an annotation under `items` or `oneOf`.
+
 Any mismatch between a header and the body is `-32020` + HTTP 400 — the
 server never resolves the disagreement in the body's favour. Non-ASCII header
 values use the spec's `=?base64?<b64>?=` sentinel, which is why this library
 carries its own portable UTF-8 and Base64 (`http/utf8-bytes`,
 `http/base64-encode`) rather than reaching for a runtime's.
 
-`handle-http` also validates `Origin` (403 on a disallowed one), answers a
-notification POST with 202 and no body, sets `X-Accel-Buffering: no` on SSE
+A body is checked in a fixed order: its shape (-32700, -32600, -32602), the
+headers against it (-32020), the protocol version (-32022).
+
+`handle-http` also validates `Origin` (403 on a disallowed one; only loopback
+hosts are allowed unless `:allowed-origins` says otherwise), answers a
+notification POST with 202 and no body (400 when a header it does send
+contradicts the body), sets `X-Accel-Buffering: no` on SSE
 responses, and returns 405 for anything but POST.
 
 ### Error hierarchy
 
 Every error is an `ex-info` whose `ex-data` carries a `:type` keyword, the
-same convention both siblings use. Protocol errors additionally carry `:code`
+same convention the provider clients use. Protocol errors additionally carry `:code`
 and, where the schema fixes one, `:data`.
 
 | `:type` | Raised when |
@@ -409,12 +516,13 @@ and, where the schema fixes one, `:data`.
 | `::error/api` | A server error whose code is not one of the above |
 | `::error/protocol` | Internal marker for "this ex-data already holds the wire shape" |
 | `::error/json-parse` / `::error/json-encode` | The codec (`mcp/read-json`/`write-json`, thin wrappers over the shared `tools.agents.json` — see the README's "JSON: one shared hand-rolled codec" section) |
-| `::error/invalid-registration` / `::error/duplicate-name` | `server/server` rejected a bad descriptor |
+| `::error/invalid-registration` / `::error/duplicate-name` | `server/server` rejected a bad descriptor or URI template, or two tools, prompts or resources with the same name or URI |
 | `::error/invalid-input-required` | `mcp/input-required` was given neither `inputRequests` nor `requestState` |
 | `::error/mrtr-exhausted` / `::error/mrtr-unsupported-method` | The client's MRTR loop hit `:max-rounds`, or the server asked for MRTR on a method that may not use it |
 | `::error/undeclared-input-request` / `::error/no-input-handler` | The server asked for a capability the client never declared, or one it declared without wiring a handler |
-| `::error/transport` | The transport failed underneath a request; `:timeout? true` when `http/connect!`'s `:timeout-ms` expired before the response headers |
-| `::error/invalid-options` | `http/connect!` got a non-fn `:http` or a `:timeout-ms`/`:connect-timeout-ms` that is neither nil nor a positive number; `server/server`, `http/connect!` or `stdio/connect!` got a `:json` that is not a `{:read :write}` codec map |
+| `::error/transport` | The transport failed underneath a request: no connection, a server process that cannot be started or has ended, a stream or body cut off, an HTTP error status without a JSON-RPC body (`:status`). The original exception is the cause; `:timeout? true` when `http/connect!`'s `:timeout-ms` ran out |
+| `::error/protocol-violation` | The peer answered with something the protocol does not allow: another id, neither result nor error, an unknown `resultType`, a cursor that repeats |
+| `::error/invalid-options` | `http/connect!` got a URL or header that cannot be used, a non-fn `:http`, a `:timeout-ms`/`:connect-timeout-ms` that is neither nil nor a positive number, or a call of a tool with invalid header annotations; `stdio/connect!` got a command that is no vector of strings; `http/serve!` or `handle-http` got a bad `:allowed-origins` or `:max-body-bytes`, `server/server` a bad `:page-size`; `server/server`, `http/connect!` or `stdio/connect!` got a `:json` that is not a `{:read :write}` codec map |
 
 `:type` values are flat keywords, not a `derive` hierarchy: flat keywords
 compare and pattern-match the same everywhere, and nothing here needs
@@ -440,12 +548,15 @@ this without touching `server/handle` itself:
 
 What it does, all in the transport layer, none of it in the protocol core:
 
-- Answers `initialize` locally with a classic `InitializeResult`, echoing
-  back whatever `protocolVersion` the client asked for and taking
-  `serverInfo` from `(:info srv)` — the same map `server/handle` itself
-  advertises. `server/handle` never sees this request.
-- Swallows `notifications/initialized` (a notification; no response is
-  correct either way, but a legacy client sends it unprompted).
+- Answers `initialize` locally with a classic `InitializeResult`.
+  `server/handle` never sees this request. `protocolVersion` is the one the
+  client asked for when it is 2025-11-25, 2025-06-18, 2025-03-26 or
+  2024-11-05, and 2025-11-25 otherwise. `serverInfo` and `instructions` are
+  the server's own. `capabilities` names what is registered of `tools`,
+  `resources`, `prompts` and `completions`; never `subscribe`, `listChanged`
+  or `logging`, which need requests those revisions do not have.
+- Leaves `notifications/initialized` without an answer, like every
+  notification.
 - Answers `ping` with an empty result. `server/handle` has no `"ping"`
   method — the stateless revision has no session to keep alive — but a
   legacy client's keepalive MUST get a prompt response or it may drop the
@@ -467,8 +578,13 @@ for a caller building its own loop instead of using `serve!` directly (e.g.
 one layering additional interception, the way a private deployment's TLS
 setup might sit beside this in the same process). `handle-line-legacy!` is
 to `handle-line!` exactly as `:legacy-handshake? true` is to the default:
-same signature, same return shape, three extra method interceptions and a
-`_meta` repair in front of `handle-message!`.
+same signature, same return shape, with `initialize` and `ping` answered and
+`_meta` repaired in front of `handle-message!`.
+
+Two things of the older revisions are missing. A JSON-RPC batch, which 2025-03-26
+had, is refused with -32600. And list changes and
+resource updates do not reach such a client, since it cannot open a
+`subscriptions/listen` stream.
 
 This is opt-in and additive — plain `serve!` (the default,
 `:legacy-handshake?` unset) is unchanged, and `server/handle` gained no new
