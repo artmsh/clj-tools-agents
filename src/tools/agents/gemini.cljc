@@ -623,21 +623,45 @@
   ([client params]
    (send-json! client "models-list" {:method :get :url (version-url client "models-list" "models") :query params})))
 
+(defn- wrong-shape! [fn-name msg]
+  (throw (ex-info (str "tools.agents.gemini/" fn-name ": " msg)
+                  {:type :tools.agents.gemini/json-parse-error})))
+
+(defn- check-page! [page]
+  (let [{models "models" token "nextPageToken"} (when (map? page) page)]
+    (when-not (and (map? page)
+                   (or (nil? models) (and (sequential? models) (every? map? models)))
+                   (or (nil? token) (string? token)))
+      (wrong-shape! "models-list-all" "the page is not an object with a list of models and a page token"))
+    page))
+
+(defn- models-from
+  "The models of the page params ask for and of all pages after it. `followed`
+   holds the page tokens already sent."
+  [client params followed]
+  (lazy-seq
+   (let [page  (check-page! (models-list client params))
+         token (get page "nextPageToken")]
+     (concat (get page "models")
+             (when (seq token)
+               (lazy-seq
+                (when (contains? followed token)
+                  (wrong-shape! "models-list-all" "the server repeats a page token that was already followed"))
+                (models-from client (assoc (dissoc params :pageToken) "pageToken" token) (conj followed token))))))))
+
 (defn models-list-all
   "Lazy seq of every Model across pages, fetching the next page only when
    the seq is realized that far — python-genai's Pager iteration over
    client.models.list(). Each next page re-sends params with \"pageToken\"
-   set to the previous page's \"nextPageToken\"; an absent or empty token,
-   or an empty page, ends the seq."
+   set to the previous page's \"nextPageToken\"; an absent or empty token
+   ends the seq, a page without models does not.
+
+   A page that is no such page, and a page token that comes back after it was
+   followed (the seq would never end), throw
+   :tools.agents.gemini/json-parse-error."
   ([client] (models-list-all client nil))
   ([client params]
-   (lazy-seq
-    (let [page   (models-list client params)
-          models (get page "models")
-          token  (get page "nextPageToken")]
-      (concat models
-              (when (and (seq models) (string? token) (seq token))
-                (models-list-all client (assoc (dissoc (or params {}) :pageToken) "pageToken" token))))))))
+   (models-from client params (set (vals (select-keys params ["pageToken" :pageToken]))))))
 
 (defn models-get
   "GET {base-url}/{api-version}/models/{model} (or tunedModels/{id}) — the
