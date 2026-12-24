@@ -962,12 +962,13 @@
 (defn- fetch-user-oauth
   "_providers.py:509-617: the token of the credentials file, or of a refresh
    when that is due (stored-login). One refresh runs at a time and every
-   caller joins it. One that has ended after its callers were interrupted has
-   left its result in the file: that is used, also when force? is true, which
-   was meant for the token before it."
+   caller joins it, also in its error. One that has ended with a token after
+   its callers were interrupted has left it in the file: that is used, also
+   when force? is true, which was meant for the token before it."
   [{:keys [refresh] :as ctx} force?]
   (let [begun @refresh
-        ended (when (and begun (realized? begun)) begun)
+        ;; It may end at any moment after it was read, so a failed one is met here too.
+        ended (when (and begun (realized? begun) (contains? @begun :value)) begun)
         take! (fn [p]
                 (let [{:keys [value error]} @p]
                   (compare-and-set! refresh p nil)
