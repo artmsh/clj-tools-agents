@@ -246,6 +246,13 @@
     :else
     (resolve-credentials opts getenv-fn)))
 
+(defn in-short
+  "x as pr-str prints it, for a message, but at most ten levels deep and a
+   hundred elements wide: data from a server may be deep enough to use up the
+   stack. Public (not ^:private) for the sibling namespaces only."
+  [x]
+  (binding [*print-level* 10 *print-length* 100] (pr-str x)))
+
 (defn- invalid-option! [label k msg]
   (throw (ex-info (str label ": " k " " msg) {:type :tools.agents.openai/invalid-options :option k})))
 
@@ -1097,7 +1104,7 @@
     (throw (ex-info (str label ": "
                          (if (or (nil? id) (= "" id))
                            (str "expected a non-empty " arg ", got " (pr-str id))
-                           (str arg " " problem ", got " (pr-str id))))
+                           (str arg " " problem ", got " (in-short id))))
                     {:type :tools.agents.openai/invalid-request})))
   id)
 
@@ -1318,7 +1325,7 @@
   (let [i (get event k)]
     (when-not (or (nil? i) (and (integer? i) (not (neg? i))))
       (throw (ex-info (str "tools.agents.openai/accumulate-response-event: " (get event "type") " needs a non-negative integer \""
-                           k "\", got: " (pr-str i))
+                           k "\", got: " (in-short i))
                       {:type :tools.agents.openai/invalid-response :status nil :body nil})))
     i))
 
@@ -1493,7 +1500,9 @@
   [v]
   (boolean (and (sequential? v) (some #(and (map? %) (contains? % "index")) v))))
 
-(declare accumulate-delta)
+(defn- bad-chunk [msg]
+  (ex-info (str "tools.agents.openai/accumulate-chat-completion-chunk: " msg)
+           {:type :tools.agents.openai/invalid-response :status nil :body nil}))
 
 (defn- entry-index
   "The \"index\" of the entry at position pos of an accumulated list; an
@@ -1501,59 +1510,116 @@
   [pos entry]
   (let [i (when (map? entry) (get entry "index"))] (if (integer? i) i pos)))
 
+(declare merge-key)
+
 (defn- merge-indexed-entry
   "One entry of an indexed list delta (e.g. tool_calls): merged into the
    entry with the same \"index\", or put in index order when there is none
-   yet. DIVERGENCE: _deltas.py uses the index as a list position, so entries
-   that arrive out of order, or whose indexes have a gap, are fused or torn
-   apart there."
+   yet. A step of `accumulate-delta`. DIVERGENCE: _deltas.py uses the index
+   as a list position, so entries that arrive out of order, or whose indexes
+   have a gap, are fused or torn apart there."
   [v entry]
-  (let [bad (fn [msg] (ex-info (str "tools.agents.openai/accumulate-chat-completion-chunk: " msg)
-                               {:type :tools.agents.openai/invalid-response :status nil :body nil}))]
-    (when-not (map? entry)
-      (throw (bad (str "list delta entry is not an object: " (pr-str entry)))))
-    (let [i (get entry "index")]
-      (when-not (and (integer? i) (not (neg? i)))
-        (throw (bad (str "list delta entry has no non-negative integer \"index\": " (pr-str entry)))))
-      (let [indexes (map-indexed entry-index v)
-            pos     (first (keep-indexed (fn [p x] (when (= i x) p)) indexes))]
-        (if (nil? pos)
-          (let [[before after] (split-at (count (take-while #(< % i) indexes)) v)]
-            (-> (vec before) (conj entry) (into after)))
-          (let [existing (nth v pos)]
-            (when-not (map? existing)
-              (throw (bad (str "list entry at index " i " is not an object"))))
-            (assoc v pos (accumulate-delta existing entry))))))))
+  (when-not (map? entry)
+    (throw (bad-chunk (str "list delta entry is not an object: " (in-short entry)))))
+  (let [i (get entry "index")]
+    (when-not (and (integer? i) (not (neg? i)))
+      (throw (bad-chunk (str "list delta entry has no non-negative integer \"index\": " (in-short entry)))))
+    (let [indexes (map-indexed entry-index v)
+          pos     (first (keep-indexed (fn [p x] (when (= i x) p)) indexes))]
+      (if (nil? pos)
+        (let [[before after] (split-at (count (take-while #(< % i) indexes)) v)]
+          {:acc (-> (vec before) (conj entry) (into after))})
+        (let [existing (nth v pos)]
+          (when-not (map? existing)
+            (throw (bad-chunk (str "list entry at index " i " is not an object"))))
+          {:inner {:acc existing :todo (seq entry) :step merge-key :put #(assoc v pos %)}})))))
+
+(defn- merge-key
+  "One key of an object delta merged into the object acc: a step of
+   `accumulate-delta`."
+  [acc [k dv]]
+  (let [av (get acc k)]
+    (cond
+      (and (nil? av) (not (indexed-entries? dv))) {:acc (assoc acc k dv)}
+      (contains? #{"index" "type"} k)            {:acc (assoc acc k dv)}
+      :else
+      (let [av  (if (nil? av) [] av)
+            put #(assoc acc k %)]
+        (cond
+          (and (string? av) (string? dv)) {:acc (put (str av dv))}
+          (and (number? av) (number? dv)) {:acc (put (+' av dv))}
+          (and (map? av) (map? dv))       {:inner {:acc av :todo (seq dv) :step merge-key :put put}}
+          (and (sequential? av) (sequential? dv))
+          (if (and (every? #(or (string? %) (number? %)) av)
+                   (or (seq av) (not (indexed-entries? dv))))
+            {:acc (put (into (vec av) dv))}
+            {:inner {:acc (vec av) :todo (seq dv) :step merge-indexed-entry :put put}})
+          :else {:acc (put av)})))))
 
 (defn- accumulate-delta
-  "_deltas.py `accumulate_delta`: merge a delta object into acc. An absent or
-   null value is set (an indexed list starts from []); \"index\" and \"type\"
-   are replaced; strings concatenate, numbers add, objects merge
-   recursively; a list of scalars is extended; an indexed list merges entry
-   by \"index\". Any other combination keeps acc's value."
+  "_deltas.py `accumulate_delta`: merge the object delta into the object
+   acc. An absent or null value is set (an indexed list starts from []);
+   \"index\" and \"type\" are replaced; strings concatenate, numbers add,
+   objects merge; a list of scalars is extended; an indexed list merges entry
+   by \"index\". Any other combination keeps acc's value.
+
+   The objects and lists being merged are kept in `outer` and not on the
+   stack, which JSON as deep as `read-json` takes would use up. A step takes
+   what is merged so far and the next element, and returns {:acc merged} or
+   {:inner frame}, a merge whose result its :put places."
   [acc delta]
-  (if-not (map? delta)
-    acc
-    (reduce-kv
-     (fn [acc k dv]
-       (let [av (get acc k)]
-         (cond
-           (and (nil? av) (not (indexed-entries? dv))) (assoc acc k dv)
-           (contains? #{"index" "type"} k)            (assoc acc k dv)
-           :else
-           (let [av (if (nil? av) [] av)]
-             (cond
-               (and (string? av) (string? dv)) (assoc acc k (str av dv))
-               (and (number? av) (number? dv)) (assoc acc k (+ av dv))
-               (and (map? av) (map? dv))       (assoc acc k (accumulate-delta av dv))
-               (and (sequential? av) (sequential? dv))
-               (if (and (every? #(or (string? %) (number? %)) av)
-                        (or (seq av) (not (indexed-entries? dv))))
-                 (assoc acc k (into (vec av) dv))
-                 (assoc acc k (reduce merge-indexed-entry (vec av) dv)))
-               :else (assoc acc k av))))))
-     (if (map? acc) acc {})
-     delta)))
+  (loop [{:keys [acc todo step put] :as frame} {:acc acc :todo (seq delta) :step merge-key}
+         outer ()]
+    (cond
+      todo (let [{:keys [inner] :as merged} (step acc (first todo))
+                 frame (assoc frame :todo (next todo))]
+             (if inner
+               (recur inner (conj outer frame))
+               (recur (assoc frame :acc (:acc merged)) outer)))
+      put   (recur (assoc (peek outer) :acc (put acc)) (pop outer))
+      :else acc)))
+
+(defn- check-choice
+  "choice, when each part of it that this library reads has its documented
+   type or is null; else throws :tools.agents.openai/invalid-response. What
+   it does not know is left alone."
+  [choice]
+  (letfn [(check [what expected ok? v]
+            (when-not (or (nil? v) (ok? v))
+              (throw (bad-chunk (str what " is not " expected ": " (in-short v))))))
+          (object [what v] (check what "an object" map? v))
+          (array [what v] (check what "an array" sequential? v))
+          (texts [what m ks] (doseq [k ks] (check (str (pr-str k) " of " what) "a string" string? (get m k))))
+          (index [what m] (check (str "\"index\" of " what) "a non-negative integer" #(and (integer? %) (not (neg? %))) (get m "index")))]
+    (when-not (map? choice)
+      (throw (bad-chunk (str "a choice is not an object: " (in-short choice)))))
+    (index "a choice" choice)
+    (texts "a choice" choice ["finish_reason"])
+    (let [{:strs [delta logprobs]} choice]
+      (object "\"logprobs\"" logprobs)
+      (doseq [k ["content" "refusal"]] (array (str (pr-str k) " of \"logprobs\"") (get logprobs k)))
+      (object "\"delta\"" delta)
+      (texts "\"delta\"" delta ["role" "content" "refusal"])
+      (object "\"function_call\"" (get delta "function_call"))
+      (texts "\"function_call\"" (get delta "function_call") ["name" "arguments"])
+      (array "\"tool_calls\"" (get delta "tool_calls"))
+      (doseq [call (get delta "tool_calls")]
+        (when-not (map? call)
+          (throw (bad-chunk (str "a tool call is not an object: " (in-short call)))))
+        (index "a tool call" call)
+        (texts "a tool call" call ["id" "type"])
+        (doseq [[k fields] {"function" ["name" "arguments"] "custom" ["name" "input"]}]
+          (object (str (pr-str k) " of a tool call") (get call k))
+          (texts (pr-str k) (get call k) fields))))
+    choice))
+
+(defn- chunk-choices
+  "The checked choices of a chunk; null or missing ones are none."
+  [chunk]
+  (let [choices (get chunk "choices")]
+    (when-not (or (nil? choices) (sequential? choices))
+      (throw (bad-chunk (str "\"choices\" is not an array: " (in-short choices)))))
+    (mapv check-choice choices)))
 
 (defn- choice-index [choice]
   (let [i (get choice "index")] (if (integer? i) i 0)))
@@ -1607,7 +1673,11 @@
      - a chunk whose \"object\" is not \"chat.completion.chunk\" (e.g. Azure's
        asynchronous content-filter events) is skipped, as the SDK does;
      - a chunk with a top-level \"error\" object throws
-       :tools.agents.openai/stream-error.
+       :tools.agents.openai/stream-error;
+     - \"choices\" that is no array, or a part of a choice that has the wrong
+       type (a \"delta\" that is no object, a \"content\" that is no string, a
+       negative \"index\"), throws :tools.agents.openai/invalid-response. Null
+       counts as absent.
 
    `completion-text` works on the result. Arities: [] -> nil, [acc] -> acc,
    [acc chunk] -> acc."
@@ -1624,11 +1694,11 @@
             (-> chunk
                 (dissoc "obfuscation")
                 (assoc "object" "chat.completion"
-                       "choices" (reduce fold-choice [] (filter map? (get chunk "choices"))))))
+                       "choices" (reduce fold-choice [] (chunk-choices chunk)))))
 
      :else
      (-> acc
-         (update "choices" #(reduce fold-choice (if (vector? %) % []) (filter map? (get chunk "choices"))))
+         (update "choices" #(reduce fold-choice (if (vector? %) % []) (chunk-choices chunk)))
          (assoc "usage" (get chunk "usage")
                 "system_fingerprint" (get chunk "system_fingerprint"))))))
 
@@ -1683,7 +1753,7 @@
                  (let [content (get item "content")]
                    (when-not (vector? content)
                      (throw (ex-info (str "tools.agents.openai/output-text: \"message\" output item has "
-                                           "a non-array \"content\": " (pr-str content))
+                                           "a non-array \"content\": " (in-short content))
                                       {:type :tools.agents.openai/invalid-content-shape
                                        :status nil :body nil})))
                    (reduce
@@ -1694,7 +1764,7 @@
                          (let [text (get block "text")]
                            (when-not (string? text)
                              (throw (ex-info (str "tools.agents.openai/output-text: \"output_text\" content "
-                                                   "block has a non-string \"text\" value: " (pr-str text))
+                                                   "block has a non-string \"text\" value: " (in-short text))
                                               {:type :tools.agents.openai/invalid-content-shape
                                                :status nil :body nil})))
                            (conj acc text))
@@ -1730,7 +1800,7 @@
       (let [content (get message "content")]
         (when-not (or (nil? content) (string? content))
           (throw (ex-info (str "tools.agents.openai/completion-text: \"message\" has a non-string, "
-                                "non-null \"content\": " (pr-str content))
+                                "non-null \"content\": " (in-short content))
                            {:type :tools.agents.openai/invalid-content-shape :status nil :body nil})))
         content))))
 
@@ -1746,7 +1816,7 @@
         (catch Exception e
           (assoc entry :error (or (ex-message e) (str e)))))
       (assoc entry :error (str "tools.agents.openai/" fn-name ": \"arguments\" is not a string: "
-                               (pr-str arguments))))))
+                               (in-short arguments))))))
 
 (defn tool-calls
   "Chat-Completions tool calls: the function entries of the first choice's
