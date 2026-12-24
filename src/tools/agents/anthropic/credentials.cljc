@@ -754,21 +754,19 @@
       parsed)))
 
 (defn- uninterrupted
-  "(f), channel I/O, run to its end: an interruption would close the channel.
-   One that is there before, or arrives meanwhile and makes f start again, is
-   handed on to the thread afterwards."
+  "(f), channel I/O, run to its end: an interruption would close the channel,
+   so f runs on a daemon thread of its own. Interruptions of the caller while
+   it waits, or from before, are handed on to it afterwards."
   [f]
-  (let [interrupted (volatile! (Thread/interrupted))]
-    (try
-      (loop []
-        (let [result (try {:value (f)}
-                          (catch java.io.IOException e
-                            (when-not (Thread/interrupted) (throw e))
-                            (vreset! interrupted true)
-                            nil))]
-          (if result (:value result) (recur))))
-      (finally
-        (when @interrupted (.interrupt (Thread/currentThread)))))))
+  (let [result (promise)
+        _      (doto (Thread. (fn [] (deliver result (try {:value (f)} (catch Throwable e {:error e})))))
+                 (.setDaemon true)
+                 (.start))]
+    (loop [interrupted (Thread/interrupted)]
+      (if-let [{:keys [value error]} (try @result (catch InterruptedException _ nil))]
+        (do (when interrupted (.interrupt (Thread/currentThread)))
+            (if error (throw error) value))
+        (recur true)))))
 
 (defn- write-credentials!
   "Atomic replace of the credentials file (_providers.py:447-487): parent
