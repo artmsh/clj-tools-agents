@@ -138,6 +138,14 @@
   (let [r (wait 60000 (constantly {:status 500 :body {}}) {:max-retries 1})]
     (is (= [:tools.agents.anthropic.error/internal-server 2] [(err-type (:error r)) (:requests r)]))))
 
+(deftest polls-every-250-ms-for-5-s-by-default ; ANT-89
+  (let [now    (atom 0)
+        pauses (atom [])
+        client (a/client {:api-key "k" :http (constantly (json-reply (:body busy)))})]
+    (with-redefs [ma/nano-time (fn [] (* 1000000 @now)), ma/pause! #(do (swap! pauses conj %) (swap! now + %))]
+      (is (nil? (ma/wait-for-idle-status client "s"))))
+    (is (= (repeat 20 250) @pauses))))
+
 ;; ---------------------------------------------------------------------------
 ;; A cursor that comes back
 ;; ---------------------------------------------------------------------------

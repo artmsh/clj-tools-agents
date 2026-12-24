@@ -6,7 +6,6 @@
             [clojure.test :refer [deftest is testing]]
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.agents :as ma]
-            [tools.agents.anthropic.batches :as batches]
             [tools.agents.anthropic.credentials :as creds]
             [tools.agents.anthropic.support :refer [ch default-source err-type expired-creds leaks? oauth-config profile-dir
                                                     recorder source thrown]]
@@ -208,12 +207,36 @@
         (is (= :tools.agents.anthropic.error/invalid-argument (err-type e)) (str v " argument " i ": " (pr-str bad)))))
     (is (= [] @requests))))
 
-(deftest an-odd-path-id-stays-one-segment
+(deftest an-odd-path-id-stays-one-segment ; ANT-28
   (let [[http requests] (recorder ok)
-        client (a/client {:api-key "k" :http http :base-url "https://x.example"})]
-    (doseq [id ["..." "../x" "a/b?c#d" "%2e%2e" "a b"]]
-      (ma/sessions-retrieve client id)
-      (a/models-retrieve client id)
-      (batches/batches-retrieve client id))
-    (doseq [{:keys [url]} @requests]
-      (is (re-matches #"https://x\.example/v1/(sessions|models|messages/batches)/[^/?#]+" url)))))
+        client (a/client {:api-key "k" :http http :base-url "https://x.example"})
+        call   (fn [[v args i] id]
+                 (reset! requests [])
+                 (let [r (apply v (assoc args i id))] (when (seq? r) (doall r)))
+                 (:url (first @requests)))]
+    (doseq [[v :as position] (id-positions client)
+            :let [plain (call position "ID")]
+            id   ["..." "../x" "a/b?c#d" "%2e%2e" "a%2Fb" "a b" "a+b" (str (ch 0xfc) (ch 0x4e2d))]]
+      (let [url     (call position id)
+            segment (second (re-matches (re-pattern (str/replace plain "/ID" "/([^/?#]+)")) url))]
+        (is (= id (some-> segment (str/replace "+" "%2B") (java.net.URLDecoder/decode "UTF-8"))) (str v " " (pr-str id) " " url))))))
+
+;; ---------------------------------------------------------------------------
+;; Vault secrets
+;; ---------------------------------------------------------------------------
+
+(deftest failed-vault-call-shows-no-secret-of-the-request ; ANT-49
+  (let [secrets ["TOKENSECRET" "ACCESSSECRET" "RTSECRET" "VALUESECRET"]
+        body    {:display-name "d" :secret-value "VALUESECRET"
+                 :auth {:type "mcp_oauth" :token "TOKENSECRET" :access-token "ACCESSSECRET" "refresh" {:refresh-token "RTSECRET"}}}]
+    (doseq [[what body respond type]
+            [["refused" body (fn [_] (throw (java.net.ConnectException. "refused"))) "api-connection"]
+             ["400" body (fn [_] {:status 400 :headers {} :body "{\"error\":{\"message\":\"no\"}}"}) "bad-request"]
+             ["401" body (fn [_] {:status 401 :headers {} :body ""}) "authentication"]
+             ["no json" body (fn [_] {:status 200 :headers {} :body "<html>"}) "json-parse"]
+             ["a value JSON cannot hold" (assoc-in body [:auth :expires-at] (java.io.File. "x")) ok "json-encode"]
+             ["the same beside the secrets" (assoc-in body [:auth "refresh" :x] 2/3) ok "json-encode"]]
+            call [#(ma/vaults-credentials-create %1 "v" %2) #(ma/vaults-credentials-update %1 "v" "c" %2)]]
+      (let [e (thrown #(call (a/client {:api-key "k" :max-retries 0 :base-url "https://x.example" :http (first (recorder respond))}) body))]
+        (is (= (keyword "tools.agents.anthropic.error" type) (err-type e)) what)
+        (is (not-any? #(leaks? e %) secrets) what)))))

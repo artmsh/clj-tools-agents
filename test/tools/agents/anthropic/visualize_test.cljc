@@ -420,3 +420,25 @@
                            [{"content" "plain text"} "plain text"]
                            [{"content" 5} "Unknown Type"]]]
     (is (str/includes? (plain response) text) (pr-str response))))
+
+(deftest long-values-are-cut-at-the-documented-length ; ANT-31
+  (doseq [[limit block] [[1000 #(hash-map "type" "text" "text" %)]
+                         [1000 #(hash-map "type" "tool_result" "content" %)]
+                         [1000 #(hash-map "type" "server_tool_use" "input" {"code" %})]
+                         [2000 #(hash-map "type" "code_execution_tool_result" "content" {"stdout" %})]
+                         [2000 #(hash-map "type" "code_execution_tool_result" "content" {"stderr" % "return_code" 1})]]
+          [n cut?] [[limit false] [(inc limit) true] [(* 3 limit) true]]]
+    (let [out (plain {"content" [(block (str/join (repeat n "~")))]})]
+      (is (= [(min n limit) cut?] [(count (filter #{\~} out)) (str/includes? out "... (truncated)")]) (str limit " " n)))))
+
+(deftest session-prints-replies-in-capture-order ; ANT-31
+  (let [reply #(hash-map "content" [{"type" "text" "text" %}])
+        v     (viz/visualizer {:auto-show? false :color? false})
+        shown #(re-seq #"reply-\d" (with-out-str (viz/show-all! v)))]
+    (is (= "" (with-out-str (doseq [i (range 3)] (viz/capture! v (reply (str "reply-" i)))))))
+    (is (= ["reply-0" "reply-1" "reply-2"] (shown)))
+    (viz/clear! v)
+    (is (nil? (shown)))
+    (let [auto (viz/visualizer {:color? false})]
+      (is (= (viz/render-message (viz/parse-response (reply "x")) {:color? false})
+             (str/trim-newline (with-out-str (viz/capture! auto (reply "x")))))))))

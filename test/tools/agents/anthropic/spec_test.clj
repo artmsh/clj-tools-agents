@@ -182,3 +182,8 @@
                                     {"type" "image" "source" {"type" "url" "url" "http://x/y.png"}}]}]}]
            (a/add-tool-results [] [{:tool-use-id "t1" :content ["hi" (a/image-url "http://x/y.png")]}])))
     (finally (stest/unstrument `a/add-tool-results))))
+
+(deftest requiring-the-specs-checks-nothing-by-itself ; ANT-34
+  (testing "a wrong argument reaches the function, which answers with its own error"
+    (is (= :tools.agents.anthropic.error/invalid-content-block
+           (:type (ex-data (try (a/content-blocks 42) (catch Exception e e))))))))

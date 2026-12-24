@@ -8,7 +8,9 @@
             [tools.agents.anthropic.credentials :as creds]
             [tools.agents.anthropic.support :refer [default-source err-type expired-creds json-reply leaks? oauth-config
                                                     oidc-config profile-dir profile-file recorder thrown]]
-            [tools.agents.token :as token]))
+            [tools.agents.token :as token])
+  (:import [java.nio.file Files]
+           [java.nio.file.attribute PosixFilePermissions]))
 
 (defn- token-request? [req] (str/ends-with? (:url req) "/v1/oauth/token"))
 
@@ -183,3 +185,125 @@
     (is (= "NEWACCESSSECRET" (token/token! src)))
     (is (= "NEWACCESSSECRET" (token/token! src)))
     (is (= 1 (count @requests)))))
+
+;; ---------------------------------------------------------------------------
+;; Files: modes, directories, readers
+;; ---------------------------------------------------------------------------
+
+(def ^:private fresh-creds (assoc expired-creds "expires_at" 99999999999))
+
+(defn- chmod! [f mode]
+  (Files/setPosixFilePermissions (.toPath ^java.io.File f) (PosixFilePermissions/fromString mode)))
+
+(deftest credentials-file-mode-decides-before-its-content ; ANT-48, ANT-66
+  (doseq [[kind config] {"user_oauth" oauth-config "oidc_federation" (oidc-config)}
+          mode ["rw-------" "r--------" "rw-r-----" "rw----r--" "rw-----w-" "rw--w----"]]
+    (testing (str kind " " mode)
+      (let [dir  (profile-dir config fresh-creds)
+            file (profile-file dir "credentials")
+            [http requests] (recorder (constantly (json-reply good-reply)))]
+        (if (str/ends-with? mode "------")
+          (do (chmod! file mode)
+              (is (= "OLDACCESSSECRET" (token/token! (default-source dir http)))))
+          (do (spit file "{not json OLDACCESSSECRET")
+              (chmod! file mode)
+              (let [e (thrown #(token/token! (default-source dir http)))]
+                (is (= [:tools.agents.anthropic.error/profile (str file)] ((juxt :type :path) (ex-data e))))
+                (is (str/includes? (str (ex-message e)) "accessible by group or others"))
+                (is (not (leaks? e "OLDACCESSSECRET"))))))
+        (is (= [] @requests))))))
+
+(deftest credentials-file-that-is-no-usable-file ; ANT-48
+  (doseq [[what make!] {"missing" #(.delete ^java.io.File %)
+                        "a directory" #(do (.delete ^java.io.File %) (.mkdir ^java.io.File %) (chmod! % "rwx------"))
+                        "cut" #(spit % "{\"access_token\":\"OLDACCESSSECRET") "a string" #(spit % "\"OLDACCESSSECRET\"")
+                        "empty" #(spit % "")}]
+    (let [dir  (profile-dir oauth-config fresh-creds)
+          file (profile-file dir "credentials")]
+      (make! file)
+      (let [e (thrown #(token/token! (default-source dir (constantly nil))))]
+        (is (= [:tools.agents.anthropic.error/profile (str file)] ((juxt :type :path) (ex-data e))) what)
+        (is (not (leaks? e "OLDACCESSSECRET")) what)))))
+
+(deftest credentials-directory-may-not-lead-elsewhere ; ANT-58
+  (let [elsewhere (profile-dir oauth-config fresh-creds)
+        dir       (profile-dir oauth-config nil)]
+    (Files/createSymbolicLink (.toPath (java.io.File. dir "credentials")) (.toPath (java.io.File. elsewhere "credentials"))
+                              (make-array java.nio.file.attribute.FileAttribute 0))
+    (let [e (thrown #(token/token! (default-source dir (constantly nil))))]
+      (is (= :tools.agents.anthropic.error/profile (err-type e)))
+      (is (not (leaks? e "OLDACCESSSECRET"))))))
+
+(deftest reader-sees-only-whole-private-files ; ANT-60
+  (let [dir    (profile-dir oauth-config expired-creds)
+        file   (profile-file dir "credentials")
+        now    (atom 1000000)
+        n      (atom 0)
+        http   (fn [_] (json-reply {"access_token" (apply str "T" (repeat 20000 (str (swap! n inc)))) "expires_in" 60}))
+        src    (default-source dir http {:now-ms (fn [] @now)})
+        done   (atom false)
+        reader (future (loop [reads 0, bad []]
+                         (let [stop? @done
+                               text  (slurp file)
+                               mode  (PosixFilePermissions/toString
+                                      (Files/getPosixFilePermissions (.toPath file) (make-array java.nio.file.LinkOption 0)))
+                               ok?   (and (= "rw-------" mode)
+                                          (contains? (try (a/read-json text) (catch Exception _ nil)) "access_token"))
+                               bad   (if ok? bad (conj bad [mode (count text)]))]
+                           (if stop? [(inc reads) bad] (recur (inc reads) bad)))))]
+    (try (dotimes [_ 60] (swap! now + 1000000) (token/token! src))
+         (finally (reset! done true)))
+    (let [[reads bad] (deref reader 20000 [0 :timeout])]
+      (is (pos? reads))
+      (is (= [] bad)))
+    (is (= 60 @n) "every round refreshed")
+    (is (= ["default.json"] (vec (.list (java.io.File. dir "credentials")))) "no temporary file stays")))
+
+;; ---------------------------------------------------------------------------
+;; Lifetimes, sizes and callers of an exchange
+;; ---------------------------------------------------------------------------
+
+(deftest lifetime-of-an-exchanged-token ; ANT-53
+  (doseq [[expires-in second-exchange?] {"600" false "\"600\"" false "600.9" false "0" true "-5" true}]
+    (let [[http requests] (recorder (constantly (json-reply (str "{\"access_token\":\"x\",\"expires_in\":" expires-in "}"))))
+          src (wif-source http)]
+      (is (= ["x" "x"] [(token/token! src) (token/token! src)]))
+      (is (= (if second-exchange? 2 1) (count @requests)) (str expires-in ": a token without a lifetime is never reused"))))
+  (doseq [reply ["{\"access_token\":\"x\"}" "{\"access_token\":\"x\",\"expires_in\":null}" "{\"access_token\":\"x\",\"expires_in\":\"soon\"}"]]
+    (is (= :tools.agents.anthropic.error/token-exchange
+           (err-type (thrown #(token/token! (wif-source (constantly (json-reply reply))))))) reply)))
+
+(deftest sizes-at-the-limit-and-one-byte-over ; ANT-53
+  (doseq [[size ok?] {16384 true 16385 false}]
+    (let [[http requests] (recorder (constantly (json-reply good-reply)))
+          e (thrown #(token/token! (creds/workload-identity-source
+                                    {:federation-rule-id "r" :organization-id "o" :http-fn http
+                                     :identity-token-fn (constantly (str/join (repeat size "j")))})))]
+      (is (= (if ok? [nil 1] [:tools.agents.anthropic.error/token-exchange 0]) [(err-type e) (count @requests)]) size)))
+  (doseq [[size ok?] {1048576 true 1048577 false}]
+    (let [head  "{\"access_token\":\"x\",\"expires_in\":60,\"pad\":\""
+          reply (str head (str/join (repeat (- size (count head) 2) "p")) "\"}")
+          e     (thrown #(token/token! (wif-source (constantly (json-reply reply)))))]
+      (is (= size (count reply)))
+      (is (= (when-not ok? :tools.agents.anthropic.error/token-exchange) (err-type e)) size))))
+
+(deftest callers-at-the-moment-of-expiry-share-one-exchange ; ANT-54
+  (doseq [[kind [build]] sources]
+    (let [[http requests] (recorder (fn [req] (when (token-request? req) (Thread/sleep 50)) (json-reply good-reply)))
+          client  (a/client {:credential-source (build http) :http http :base-url "https://x.example"})
+          results (mapv deref (mapv (fn [_] (future (a/messages-create client {}))) (range 8)))]
+      (is (= [good-reply] (distinct results)) kind)
+      (is (= {true 1 false 8} (frequencies (map (comp boolean token-request?) @requests))) kind))))
+
+(deftest second-401-costs-one-exchange-and-no-retry ; ANT-54
+  (doseq [[kind [build]] sources
+          [answers type exchanges] [[[401 200] nil 2] [[401 401 200] :tools.agents.anthropic.error/authentication 2]]]
+    (let [left  (atom answers)
+          slept (atom 0)
+          [http requests] (recorder (fn [req]
+                                      (if (token-request? req)
+                                        (json-reply good-reply)
+                                        (let [s (first @left)] (swap! left next) (json-reply s {})))))
+          e (binding [a/*sleep-fn* (fn [_] (swap! slept inc))]
+              (thrown #(a/messages-create (a/client {:credential-source (build http) :http http :max-retries 0}) {})))]
+      (is (= [type exchanges 0] [(err-type e) (count (filter token-request? @requests)) @slept]) kind))))

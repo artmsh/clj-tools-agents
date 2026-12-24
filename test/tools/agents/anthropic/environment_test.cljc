@@ -5,7 +5,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.credentials :as creds]
-            [tools.agents.anthropic.support :refer [err-type json-reply oauth-config recorder temp-dir thrown write-profile!]]
+            [tools.agents.anthropic.support :refer [err-type expired-creds json-reply leaks? oauth-config recorder temp-dir thrown write-profile!]]
             [tools.agents.token :as token]))
 
 (defn- client-in
@@ -72,3 +72,88 @@
                                                    "ANTHROPIC_CONFIG_DIR"] (repeat b)))
                                    {} home)))
           (pr-str b)))))
+
+;; ---------------------------------------------------------------------------
+;; The chain, neighbour by neighbour
+;; ---------------------------------------------------------------------------
+
+(defn- credential-of [client]
+  (cond (:api-key client) :api-key
+        (:auth-token client) :auth-token
+        (:credential-source client) (token/token! (:credential-source client))))
+
+(deftest earlier-credential-wins-and-building-sends-nothing ; ANT-38
+  (let [home    (home-with-profile "https://default.example")
+        dir     (java.io.File. home ".config/anthropic")
+        [http requests] (recorder (fn [{:keys [url]}] (json-reply {"access_token" (str "from " url) "expires_in" 60})))
+        key-env {"ANTHROPIC_API_KEY" "ek"}
+        tok-env {"ANTHROPIC_AUTH_TOKEN" "et"}
+        chosen  {"ANTHROPIC_PROFILE" "named"}]
+    (doseq [[name token] {"named" "NAMED" "default" "DEFAULT"}]
+      (spit (java.io.File. dir (str "configs/" name ".json"))
+            (a/write-json {"version" "1.0" "authentication" {"type" "user_oauth"}}))
+      (.renameTo (write-profile! dir "credentials" {"access_token" token})
+                 (java.io.File. dir (str "credentials/" name ".json"))))
+    (doseq [[env opts expected]
+            [[(merge key-env tok-env chosen wif-env) {:auth-token "o"} :auth-token]
+             [(merge key-env tok-env chosen wif-env) {} :api-key]
+             [(merge tok-env chosen wif-env) {} :auth-token]
+             [(merge chosen wif-env) {} "NAMED"]
+             [wif-env {} "from https://api.anthropic.com/v1/oauth/token"]
+             [{} {} "DEFAULT"]]]
+      (let [client (client-in env (assoc opts :http http) home)]
+        (is (= [] @requests) "nothing is sent while the client is built")
+        (is (= expected (credential-of client)) (pr-str (keys env) opts))
+        (reset! requests [])))
+    (is (= :tools.agents.anthropic.error/missing-credentials (err-type (thrown #(client-in {} {})))))))
+
+(deftest broken-profile-stops-the-chain-only-when-it-was-chosen ; ANT-38
+  (let [home (temp-dir)
+        dir  (java.io.File. home ".config/anthropic")]
+    (write-profile! dir "configs" "{broken")
+    (doseq [env [{"ANTHROPIC_PROFILE" "default"} {"ANTHROPIC_PROFILE" "missing"} {"ANTHROPIC_CONFIG_DIR" (str dir)}]]
+      (is (= :tools.agents.anthropic.error/profile (err-type (thrown #(client-in (merge env wif-env) {} home)))) (pr-str env)))
+    (is (:credential-source (client-in wif-env {} home)) "workload identity comes before the default profile")
+    (is (= :tools.agents.anthropic.error/missing-credentials (err-type (thrown #(client-in {} {} home)))))))
+
+(deftest cleartext-client-url-with-the-default-profile-is-refused ; ANT-38, R16
+  (let [home (home-with-profile "https://profile.example")]
+    (doseq [[env opts] [[{} {:base-url "http://gateway.example"}] [{"ANTHROPIC_BASE_URL" "http://gateway.example"} {}]]]
+      (is (= :tools.agents.anthropic.error/profile (err-type (thrown #(client-in env opts home))))))
+    (is (= "http://gateway.example" (:base-url (client-in {} {:base-url "http://gateway.example" :api-key "k"} home)))
+        "a key goes where the caller says")))
+
+(deftest options-that-conflict-or-cannot-be-used ; ANT-40
+  (let [source (reify token/TokenSource (-token [_] "s") (-invalidate [_ _] false))]
+    (doseq [[opts expected]
+            {{:profile "p" :credential-source source}      [:invalid-credentials nil]
+             {:profile "p" :api-key "SECRET"}              [:invalid-credentials nil]
+             {:profile "p" :auth-token "SECRET"}           [:invalid-credentials nil]
+             {:credential-source source :api-key "SECRET"} [:invalid-credentials nil]
+             {:credential-source source :auth-token "SECRET"} [:invalid-credentials nil]
+             {:credential-source "SECRET"}                 [:invalid-credentials nil]
+             {:api-key "SECRET" :max-retries 1.5}          [:invalid-max-retries nil]
+             {:api-key "SECRET" :max-retries ##Inf}        [:invalid-max-retries nil]
+             {:api-key "SECRET" :max-retries "2"}          [:invalid-max-retries nil]
+             {:api-key "SECRET" :timeout-ms 0}             [:invalid-options :timeout-ms]
+             {:api-key "SECRET" :timeout-ms -1}            [:invalid-options :timeout-ms]
+             {:api-key "SECRET" :connect-timeout-ms "5"}   [:invalid-options :connect-timeout-ms]
+             {:api-key "SECRET" :http 5}                   [:invalid-options :http]
+             {:api-key "SECRET" :json {}}                  [:invalid-options :json]}]
+      (let [e (thrown #(client-in {} opts))]
+        (is (= (update expected 0 #(keyword "tools.agents.anthropic.error" (name %))) ((juxt :type :option) (ex-data e)))
+            (pr-str (keys opts)))
+        (is (not (leaks? e "SECRET")) (pr-str (keys opts))))))
+  (is (= {:api-key "k"} (select-keys (client-in {} {:api-key "k" :auth-token "t"}) [:api-key :auth-token])) "the key wins"))
+
+(deftest base-url-order-and-the-host-of-the-refresh ; ANT-43
+  (let [home (home-with-profile "https://profile.example/")
+        dir  (java.io.File. home ".config/anthropic")]
+    (doseq [[env opts expected] [[{} {} "https://profile.example"]
+                                 [{"ANTHROPIC_BASE_URL" "https://env.example/"} {} "https://env.example"]
+                                 [{"ANTHROPIC_BASE_URL" "https://env.example/"} {:base-url "https://option.example/"} "https://option.example"]]]
+      (write-profile! dir "credentials" expired-creds)
+      (let [[http requests] (recorder (constantly (json-reply {"access_token" "n" "expires_in" 60})))]
+        (a/messages-create (client-in env (assoc opts :http http) home) {})
+        (is (= ["https://profile.example/v1/oauth/token" (str expected "/v1/messages")] (map :url @requests))
+            "the refresh goes to the profile's own host")))))

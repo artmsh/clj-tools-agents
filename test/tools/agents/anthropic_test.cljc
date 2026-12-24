@@ -997,3 +997,39 @@
     (is (true? (:timeout? (ex-data e))))
     (is (instance? java.net.http.HttpTimeoutException (ex-cause e)))
     (is (= 3 (count @calls)) "timeouts are retried like other connection failures, as in the SDK")))
+
+;; ---------------------------------------------------------------------------
+;; Message helpers: order, options, replay (docs/qa/anthropic.md)
+;; ---------------------------------------------------------------------------
+
+(deftest parallel-tool-calls-keep-their-order ; ANT-8
+  (is (= [{:id "t2" :name "b" :input {"x_y" [1]}} {:id "t1" :name "a" :input {}}]
+         (a/tool-calls {"content" [{"type" "tool_use" "id" "t2" "name" "b" "input" {"x_y" [1]}}
+                                   {"type" "text" "text" "and"}
+                                   {"type" "server_tool_use" "id" "s" "name" "c" "input" {}}
+                                   {"type" "tool_use" "id" "t1" "name" "a" "input" {}}]})))
+  (is (= [[] []] [(a/tool-calls {"content" []}) (a/tool-calls {})])))
+
+(deftest tool-results-of-every-content-in-one-turn ; ANT-9
+  (is (= [{"role" "user"
+           "content" [{"type" "tool_result" "tool_use_id" "1" "content" "s"}
+                      {"type" "tool_result" "tool_use_id" "2" "content" [] "is_error" true}
+                      {"type" "tool_result" "tool_use_id" "3" "content" [{"type" "text" "text" "m"} {"type" "image"}]}
+                      {"type" "tool_result" "tool_use_id" "4" "content" [{"type" "image"}]}]}]
+         (a/add-tool-results [] [{:tool-use-id "1" :content "s" :is-error false} {:tool-use-id "2" :content nil :is-error true}
+                                 {:tool-use-id "3" :content ["m" nil {"type" "image"}]} {:tool-use-id "4" :content {"type" "image"}}]))))
+
+(deftest block-constructors-merge-their-options ; ANT-10
+  (let [opts {"cache_control" {"type" "ephemeral"} "title" "T"}]
+    (doseq [[plain with-opts] [[(a/image-base64 "image/png" "AA") (a/image-base64 "image/png" "AA" opts)]
+                               [(a/image-url "u") (a/image-url "u" opts)]
+                               [(a/document-base64 "application/pdf" "AA") (a/document-base64 "application/pdf" "AA" opts)]
+                               [(a/document-url "u") (a/document-url "u" opts)]
+                               [(a/document-text "t") (a/document-text "t" opts)]]]
+      (is (= (merge plain opts) with-opts)))))
+
+(deftest replayed-turn-is-the-one-received ; ANT-10
+  (let [content [{"type" "thinking" "thinking" "" "signature" "SIG=="} {"type" "redacted_thinking" "data" "x"}
+                 {"type" "tool_use" "id" "t" "name" "n" "input" {"a" nil}}]]
+    (is (= {"role" "assistant" "content" content} (peek (a/add-assistant-message [] content))))
+    (is (= {"role" "assistant" "content" content} (peek (a/add-assistant-message '() (map identity content)))) "a lazy seq too")))

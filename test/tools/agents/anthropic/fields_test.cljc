@@ -55,3 +55,23 @@
     (is (= {:a-b 1 "a-b" 2 "x/y" 3 "k-1" 4 "" 5 :plain {:in-ner 6 "in-ner" 7} :-lead 8 :list-of [{"c-d" 9}]} vault))
     (ma/vaults-update client "v" vault)
     (is (= wire (a/read-json (:body (second @requests)))) "read, then written back")))
+
+(deftest environments-and-events-convert-nothing ; ANT-72
+  (let [body   {:display-name "d" :snake_case {:in-ner nil} "a_b" [1]}
+        wire   {"display-name" "d" "snake_case" {"in-ner" nil} "a_b" [1]}
+        answer {"id" "e" "created_at" "t" "nested" {"a_b" [{"c_d" 1}]}}]
+    (doseq [[op call] {"environments-create" #(ma/environments-create % body) "environments-update" #(ma/environments-update % "e" body)
+                       "sessions-events-send" #(ma/sessions-events-send % "s" body)}]
+      (let [[client requests] (client-with answer)]
+        (is (= answer (call client)) op)
+        (is (= wire (a/read-json (:body (first @requests)))) op)))))
+
+(deftest opaque-payloads-stay-literal-at-any-depth-in-an-answer ; ANT-73
+  (let [opaque {"team-name" 1 "issue_id" {"repo_name" [{"a_b" {"metadata" {"x_y" 1}}}]} "metadata" {"p_q" 1}}
+        wire   {"id" "a" "metadata" opaque "tools" [{"input_schema" opaque "output_schema" opaque "tool_name" "t"}]}
+        [client requests] (client-with wire)]
+    (doseq [[op call] {"agents-retrieve" #(ma/agents-retrieve client "a") "sessions-retrieve" #(ma/sessions-retrieve client "a")
+                       "vaults-retrieve" #(ma/vaults-retrieve client "a")}]
+      (is (= {:id "a" :metadata opaque :tools [{:input-schema opaque :output-schema opaque :tool-name "t"}]} (call)) op))
+    (ma/agents-create client (ma/agents-retrieve client "a"))
+    (is (= wire (a/read-json (:body (last @requests)))) "and back")))
