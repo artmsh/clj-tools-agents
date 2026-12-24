@@ -38,6 +38,14 @@
   (testing "nil and empty values are dropped, as in openai-python"
     (is (= [] (http/flatten-params {"after" nil "q" ""})))))
 
+(deftest a-query-may-be-as-deep-as-json
+  (doseq [[wrap end] [[(fn [v] {"a" v}) "[a]"] [vector "[]"]]]
+    (let [deep   (nth (iterate wrap 1) 999)
+          result (promise)]
+      ;; Its own thread: one with the default stack, whatever runs the tests.
+      (.start (Thread. (fn [] (deliver result (try (http/flatten-params {"q" deep :r 2}) (catch Throwable e (class e)))))))
+      (is (= [[(str "q" (apply str (repeat 999 end))) "1"] ["r" "2"]] (deref result 60000 :no-end)) end))))
+
 (deftest encode-path-segment-matches-openai-python-quoting
   (is (= "ft:gpt-4o-mini:org:custom:ckpt-step-100" (http/encode-path-segment "ft:gpt-4o-mini:org:custom:ckpt-step-100")))
   (is (= "a%2Fb%3Fc%23d%25e%20f" (http/encode-path-segment "a/b?c#d%e f")))
