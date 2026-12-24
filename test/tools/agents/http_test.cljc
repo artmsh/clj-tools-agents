@@ -259,7 +259,7 @@
 (deftest invalid-timeout-values-are-rejected-before-io
   (doseq [[k v] [[:timeout-ms 0] [:timeout-ms -1] [:timeout-ms "600"] [:connect-timeout-ms 0]
                  [:timeout-ms ##Inf] [:timeout-ms ##NaN] [:connect-timeout-ms ##Inf] [:connect-timeout-ms ##NaN]
-                 [:timeout-ms 1e16] [:connect-timeout-ms Long/MAX_VALUE] [:connect-timeout-ms 1000000000000000000000N]]]
+                 [:timeout-ms ##-Inf] [:timeout-ms Float/POSITIVE_INFINITY] [:connect-timeout-ms Long/MIN_VALUE] [:timeout-ms -1e300]]]
     (let [e (try (http/request! {:method :get :url "http://127.0.0.1:1/" k v}) nil (catch Exception e e))]
       (is (= :tools.agents.http/invalid-request (:type (ex-data e))) (pr-str [k v]))
       (is (= k (:option (ex-data e)))))))
@@ -439,13 +439,20 @@
 (deftest the-largest-timeouts-work
   (let [{:keys [port stop!]} (start-server! 0 "/t" (fn [_] {:status 200 :body "ok"}))]
     (try
-      (doseq [ms [1e15 1000000000000000 60000.5]
+      ;; A finite one above the limit is cut to it (R123).
+      (doseq [ms [1e15 1000000000000000 60000.5 1e16 1e308 Long/MAX_VALUE 1000000000000000000000N 1E+400M]
               k  [:timeout-ms :connect-timeout-ms]]
-        (is (http/timeout-option? ms))
-        (is (= "ok" (:body (http/request! {:method :get :url (url port "/t") k ms}))) (pr-str k ms)))
-      (finally (stop!))))
-  (is (= :tools.agents.http/invalid-request
-         (:type (ex-data (thrown #(http/client {:connect-timeout-ms Long/MAX_VALUE})))))))
+        (testing (pr-str k ms)
+          (is (http/timeout-option? ms))
+          (is (= "ok" (:body (http/request! {:method :get :url (url port "/t") k ms}))))
+          (let [resp (http/request! {:method :get :url (url port "/t") :as :stream k ms})]
+            (is (= "ok" (http/error-body resp)) "its deadline is a point in time still"))
+          (is (= "ok" (http/error-body {:body "ok"} ms)))
+          (is (= {:timeout-ms (if (< 1000000000000000 ms) 1000000000000000 ms) :connect-timeout-ms 7}
+                 (http/timeout-opts {:timeout-ms ms :connect-timeout-ms 7})
+                 (http/with-timeouts {} {:timeout-ms ms :connect-timeout-ms 7})))))
+      (is (= "ok" (:body (http/request! {:method :get :url (url port "/t") :client (http/client {:connect-timeout-ms Long/MAX_VALUE})}))))
+      (finally (stop!)))))
 
 (deftest string-body-coerces-injected-bodies
   (is (= [nil "" "ö" "ö"] (map http/string-body [nil "" "ö" (.getBytes "ö" "UTF-8")])))

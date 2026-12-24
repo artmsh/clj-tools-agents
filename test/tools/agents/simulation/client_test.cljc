@@ -1,14 +1,16 @@
 (ns tools.agents.simulation.client-test
   "Laws that hold for every client: how long a retry waits, which timeouts are
    taken, that no credential gets into an exception, and that an accessor
-   documented as never throwing never does. The transport is an injected fn."
+   documented as never throwing never does. The transport is an injected fn, or a
+   server on this machine."
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest]]
+            [clojure.test :refer [deftest is testing]]
             [tools.agents.anthropic :as a]
             [tools.agents.gemini :as g]
             [tools.agents.http :as http]
             [tools.agents.openai :as oai]
             [tools.agents.simulation :as sim :refer [pick weighted many one-in? cover!]]
+            [tools.agents.test-support :refer [start-server!]]
             [tools.agents.token :as token]
             [tools.agents.typesafe :as ts]))
 
@@ -118,7 +120,9 @@
 (defn- check-timeout [{:keys [client option value]}]
   (let [[make call] (clients client)
         valid?   (or (nil? value) (and (number? value) (not (and (float? value) (or (Double/isNaN value) (Double/isInfinite value))))
-                                       (< 0 (bigdec (if (ratio? value) (double value) value)) 1000000000000001M)))
+                                       (pos? value)))
+        ;; A finite one above 1e15 is cut to it (R123).
+        given    (if (and valid? value (< 1000000000000000 value)) 1000000000000000 value)
         seen     (atom nil)
         error    (thrown #(call (make {:api-key "k" :base-url "http://127.0.0.1:1" option value
                                        :http (fn [req] (reset! seen req) {:status 200 :headers {} :body "{}"})})))
@@ -128,7 +132,7 @@
     (cond (not= valid? (http/timeout-option? value)) {:class :rule :detail value}
           valid?        (cond error (merge {:class :refused} {:detail (str error)})
                               jdk   {:class :jdk-refused :detail (str jdk)}
-                              (not= value (get @seen option ::none)) {:class :lost :detail (get @seen option)})
+                              (not= given (get @seen option ::none)) {:class :lost :detail (get @seen option)})
           (nil? error)  {:class :taken}
           @seen         {:class :sent}
           (not= ["invalid-options" option] [(name (:type (ex-data error))) (:option (ex-data error))]) {:class :type :detail (str error)}
@@ -139,6 +143,25 @@
                                                  :value  (pick r [nil 0 -1 1 250 0.5 -0.0 1e15 1e16 ##NaN ##Inf ##-Inf 1N 5M 1/2 -1/2 0M Long/MAX_VALUE
                                                                   1000000000000000 1000000000000001 1000000000000000000000N "5" :a true [] {}])})
                                    :check check-timeout :n 200}))
+
+(deftest a-timeout-above-the-limit-works-on-the-built-in-transport ; R123
+  (let [status (atom 200)
+        {:keys [port stop!]} (start-server! 0 "/" (fn [_] {:status @status :headers {"content-type" "application/json"} :body "{}"}))]
+    (try
+      (doseq [[client [make call]] clients
+              ms                   [Long/MAX_VALUE 1e18]
+              assoc?               [false true]]
+        (testing (pr-str client ms (if assoc? 'assoc 'option))
+          (let [opts {:api-key "k" :base-url (str "http://127.0.0.1:" port) :max-retries 0}
+                big  {:timeout-ms ms :connect-timeout-ms ms}
+                c    (if assoc? (merge (make opts) big) (make (merge opts big)))]
+            (reset! status 200)
+            (is (= {} (call c)))
+            (reset! status 500)
+            (is (= 500 (:status (ex-data (thrown #(call c))))))
+            (when-let [stream ({:anthropic a/messages-stream :openai oai/responses-stream :gemini #(g/generate-content-stream %1 "m" %2)} client)]
+              (is (= 500 (:status (ex-data (thrown #(stream c {"model" "m"}))))) "the error of a stream has a deadline")))))
+      (finally (stop!)))))
 
 ;; Credentials ---------------------------------------------------------------
 

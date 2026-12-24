@@ -388,7 +388,9 @@
     ((:send! (http/connect! "https://mcp.fake/mcp" {:http fake})) (mcp/request 1 "tools/list" {}))
     ((:send! (http/connect! "https://mcp.fake/mcp" {:http fake :timeout-ms nil :connect-timeout-ms 7}))
      (mcp/request 1 "tools/list" {}))
-    (is (= [[600000 5000] [nil 7]] (mapv (juxt :timeout-ms :connect-timeout-ms) @calls))))
+    ((:send! (http/connect! "https://mcp.fake/mcp" {:http fake :timeout-ms Long/MAX_VALUE :connect-timeout-ms 1e18}))
+     (mcp/request 1 "tools/list" {}))
+    (is (= [[600000 5000] [nil 7] [1000000000000000 1000000000000000]] (mapv (juxt :timeout-ms :connect-timeout-ms) @calls))))
   (let [e (try (http/connect! "https://mcp.fake/mcp" {:timeout-ms 0}) nil (catch Exception e e))]
     (is (= :tools.agents.mcp.error/invalid-options (:type (ex-data e))))
     (is (= :timeout-ms (:option (ex-data e))))))

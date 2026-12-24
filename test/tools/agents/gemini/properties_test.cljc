@@ -1,6 +1,6 @@
 (ns tools.agents.gemini.properties-test
   "Laws of the Gemini client: chunks join the same however the stream was cut,
-   pages join the same however they were cut, and a model name is one segment."
+   pages join the same however they were cut, and a model name keeps its segments."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest]]
             [tools.agents.gemini :as g]
@@ -120,15 +120,18 @@
   (let [url   (atom nil)
         error (thrown #(g/models-get (g/client {:api-key "k" :base-url "http://127.0.0.1:1" :http (fn [req] (reset! url (:url req)) {:status 200 :headers {} :body "{}"})}) model))
         path  (when @url (str/replace @url "http://127.0.0.1:1/v1beta/" ""))
-        [_ prefix id] (when path (re-matches #"(models|tunedModels)/((?:[A-Za-z0-9\-._~!$'()*+,;=:@]|%[0-9A-F]{2})+)" path))
+        [_ prefix id] (when path (re-matches #"(models|tunedModels)/((?:[A-Za-z0-9\-._~!$'()*+,;=:@/]|%(?!2F)[0-9A-F]{2})+)" path))
         ;; URLDecoder reads forms, where a plus sign is a space.
-        named (when id (java.net.URLDecoder/decode (str/replace id "+" "%2B") "UTF-8"))]
+        named (when id (java.net.URLDecoder/decode (str/replace id "+" "%2B") "UTF-8"))
+        bad?  #(some #{"" "." ".."} (str/split % #"/" -1))
+        usable? (not (or (re-find #"\.\.|[?&]" model) (bad? (str/replace-first model #"^(models|tunedModels)/" ""))))]
     (cover! (if path :sent :refused))
-    (cond error (when (or path (not= :tools.agents.gemini/invalid-request (:type (ex-data error)))) {:class :refusal :detail (str error)})
+    (cond (not= usable? (nil? error)) {:class :usable :detail [path (str error)]}
+          error (when (or path (not= :tools.agents.gemini/invalid-request (:type (ex-data error)))) {:class :refusal :detail (str error)})
           (nil? id) {:class :segments :detail path}
-          (contains? #{"." ".."} named) {:class :dots :detail path}
+          (bad? named) {:class :dots :detail path}
           (not (contains? (cond-> #{(str prefix "/" named)} (= "models" prefix) (conj named)) model)) {:class :name :detail [model path]})))
 
-(deftest a-model-name-is-one-segment-or-refused
-  (sim/check! "gemini, model names" {:gen (fn [r] (str (pick r ["" "" "models/" "tunedModels/" "models"]) (weighted r [[3 (sim/text r 3)] [2 (str "gemini" (sim/text r 1))] [1 (pick r ["" "." ".."])]])))
+(deftest a-model-name-keeps-its-segments-or-is-refused ; R122
+  (sim/check! "gemini, model names" {:gen (fn [r] (str (pick r ["" "" "models/" "tunedModels/" "models"]) (weighted r [[3 (sim/text r 3)] [2 (str "gemini" (sim/text r 1))] [2 (str/join "/" (many r 1 3 #(pick r ["a" "b c" "%2F" "" "." ".." "é"])))] [1 (pick r ["" "." ".."])]])))
                                      :check check-name :smaller sim/smaller :n 700}))

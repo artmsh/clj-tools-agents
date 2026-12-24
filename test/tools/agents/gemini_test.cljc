@@ -412,13 +412,16 @@
                     "get"      g/models-get}]
     (doseq [[what f] with-model]
       (testing (str what ": refused, as python-genai's t_model refuses some of them")
-        (doseq [m [nil "" 42 :m "." ".." "a..b" "a?b" "a&b" "models/" "tunedModels/" "models/." "models/.." "tunedModels/a?b"]]
+        (doseq [m [nil "" 42 :m "." ".." "a..b" "a?b" "a&b" "models/" "tunedModels/" "models/." "models/.." "tunedModels/a?b"
+                   "/" "a//b" "/a" "a/" "a/." "a/./b" "../a" "a/../b" "models//a" "models/a/"]]
           (is (= [:tools.agents.gemini/invalid-request 0 0]
                  (refused (g/client {:api-key "k"}) #(f % m))) (pr-str m))))
-      (testing (str what ": encoded after the prefix")
+      (testing (str what ": each segment after the prefix is encoded, a slash stays") ; R122
         (doseq [[m path] {"gemini-2.5-flash" "models/gemini-2.5-flash"
-                          "a/b#c d%"         "models/a%2Fb%23c%20d%25"
-                          "models/a/b"       "models/a%2Fb"
+                          "a/b#c d%"         "models/a/b%23c%20d%25"
+                          "models/a/b"       "models/a/b"
+                          "google/gemini-2.5-flash" "models/google/gemini-2.5-flash"
+                          "a%2Fb/c"          "models/a%252Fb/c"
                           "tunedModels/a b"  "tunedModels/a%20b"}]
           (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))]
             (f (fake-client http) m)
