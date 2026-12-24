@@ -166,6 +166,14 @@
                     :body       body
                     :request-id request-id}))))
 
+(defn- unusable-reply!
+  "A 2xx answer of the token endpoint that gives no token. It may hold one
+   all the same, so the error says what is wrong and how long the reply was,
+   and never quotes it, not even in part."
+  [problem status request-id ^bytes bs]
+  (exchange-error! (str problem " (status " status ", " (alength bs) " bytes).")
+                   {:status status :request-id request-id}))
+
 ;; ---------------------------------------------------------------------------
 ;; Base URL (_constants.py:116-132 _require_https)
 ;; ---------------------------------------------------------------------------
@@ -320,26 +328,22 @@
                                 (when hint (str " " hint)))
                            {:status status :body redacted :request-id request-id})))
       (when (:invalid parsed)
-        (let [redacted (redact-body text secrets)]
-          (exchange-error! (str "token endpoint returned non-JSON response (status " status "): "
-                                (pr-str redacted))
-                           {:status status :body redacted :request-id request-id})))
+        (unusable-reply! "token endpoint returned non-JSON response" status request-id bs))
       (let [data (:ok parsed)]
         (when-not (map? data)
-          (exchange-error! (str "token endpoint returned a JSON " (json-type-name data) " (status " status
-                                "); expected an object.")
-                           {:status status :request-id request-id}))
+          (unusable-reply! (str "token endpoint returned a JSON " (json-type-name data) ", expected an object")
+                           status request-id bs))
         (let [token-type (get data "token_type")]
           (when (and (some? token-type) (not= "bearer" (str/lower-case (str token-type))))
-            (exchange-error! (str "token endpoint returned unsupported token_type "
-                                  (pr-str (scrub (str token-type) secrets)) " (expected 'Bearer').")
-                             {:status status :body (redact-body data secrets) :request-id request-id})))
+            (unusable-reply! "token endpoint returned unsupported token_type (expected 'Bearer')"
+                             status request-id bs)))
         (let [tok        (get data "access_token")
               expires-in (parse-expires-in (get data "expires_in"))]
-          (when-not (and (string? tok) (seq tok) (some? expires-in))
-            (exchange-error! "token endpoint response missing required fields (access_token / expires_in)."
-                             {:status status :body (redact-body data (conj secrets tok))
-                              :request-id request-id}))
+          (when-not (and (contains? data "access_token") (some? expires-in))
+            (unusable-reply! "token endpoint response missing required fields (access_token / expires_in)"
+                             status request-id bs))
+          (when-let [problem (validate/credential-problem tok)]
+            (unusable-reply! (str "token endpoint returned an access_token that " problem) status request-id bs))
           {:token tok :expires-at (+ (now-ms) (* 1000 expires-in))})))))
 
 ;; ---------------------------------------------------------------------------
@@ -820,24 +824,21 @@
           (exchange-error! (str "user_oauth refresh failed (HTTP " status "): " (pr-str redacted))
                            {:status status :body redacted :request-id request-id})))
       (when (:invalid parsed)
-        (exchange-error! (str "user_oauth refresh returned a non-JSON response (status " status ").")
-                         {:status status :request-id request-id}))
+        (unusable-reply! "user_oauth refresh returned a non-JSON response" status request-id bs))
       (let [data (:ok parsed)]
         (when-not (map? data)
-          (exchange-error! (str "user_oauth refresh returned a JSON " (json-type-name data) " (status " status
-                                "); expected an object.")
-                           {:status status :request-id request-id}))
+          (unusable-reply! (str "user_oauth refresh returned a JSON " (json-type-name data) ", expected an object")
+                           status request-id bs))
         (let [access (get data "access_token")
               raw-in (get data "expires_in" default-refresh-expires-in)
               exp-in (when-not (boolean? raw-in) (parse-expires-in raw-in))]
-          (when-not (and (string? access) (seq access))
-            (exchange-error! "user_oauth refresh response missing 'access_token'"
-                             {:status status :request-id request-id}))
+          (when-not (contains? data "access_token")
+            (unusable-reply! "user_oauth refresh response missing 'access_token'" status request-id bs))
+          (when-let [problem (validate/credential-problem access)]
+            (unusable-reply! (str "user_oauth refresh returned an access_token that " problem) status request-id bs))
           (when-not exp-in
-            (exchange-error! (str "user_oauth refresh response has invalid 'expires_in' "
-                                  (scrub (pr-str raw-in) (conj secrets access))
-                                  "; expected an integer number of seconds.")
-                             {:status status :request-id request-id}))
+            (unusable-reply! "user_oauth refresh response has invalid 'expires_in', expected an integer number of seconds"
+                             status request-id bs))
           {:token         access
            :expires-at-s  (+ (quot (now-ms) 1000) exp-in)
            :refresh-token (let [r (get data "refresh_token")] (if (truthy? r) r refresh-token))})))))
