@@ -128,7 +128,7 @@
 
 (deftest retry-after-decides-the-pause ; ANT-36
   (doseq [[value ok?] {"7" #(== 7 %) "0" #(== 0 %) "0.5" #(== 0.5 %) "60" #(== 60 %) "61" #(== 60 %) "86400" #(== 60 %)
-                       "Infinity" #(== 60 %) ["3" "9"] #(== 3 %)
+                       "1e1" #(== 10 %) "1e400" #(== 60 %) ".5" #(== 0.5 %) "7." #(== 7 %) "+5" #(== 5 %) "+.0E+3" #(== 0 %) "-0" #(== 0 %) ["3" "9"] #(== 3 %)
                        "-5" #(<= 0.375 % 0.5) "NaN" #(<= 0.375 % 0.5) "soon" #(<= 0.375 % 0.5) "" #(<= 0.375 % 0.5)
                        "Wed, 21 Oct 2026 07:28:00 GMT" #(<= 0.375 % 0.5)}]
     (testing (pr-str value)
@@ -137,6 +137,18 @@
         (is (= 1 (count slept)))
         (is (ok? (first slept)) (pr-str slept))
         (is (= :tools.agents.anthropic.error/rate-limit (err-type error)))))))
+
+(deftest retry-after-in-a-spelling-of-java-is-ignored ; ANT-36, R108
+  (doseq [value ["5d" "5D" "1f" "0x1p3" "Infinity" "+Infinity" "-Infinity" "+-5" "+" "1e" "5, 10" "." (str (char 0x665))]]
+    (let [{:keys [slept]} (run [{:status 429 :headers {"retry-after" value} :body "{}"}] {:max-retries 1} #(a/messages-create % {}))]
+      (is (and (= 1 (count slept)) (<= 0.375 (first slept) 0.5)) (str (pr-str value) " " slept)))))
+
+(deftest long-retry-after-is-read-in-linear-time ; ANT-36, R108
+  (doseq [digits [(str/join (repeat 200000 "1"))]
+          value  [digits (str digits "x") (str "1." digits "x") (str "1e" digits "x")]]
+    (let [t0 (System/nanoTime)]
+      (run [{:status 429 :headers {"retry-after" value} :body "{}"}] {:max-retries 1} #(a/messages-create % {}))
+      (is (< (quot (- (System/nanoTime) t0) 1000000) 2000) (subs value 0 5)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Many answers in one
@@ -376,6 +388,27 @@
       (is (= [(keyword "tools.agents.anthropic.error" (name type)) option []]
              [(err-type error) (:option (ex-data error)) requests])
           (str op " " (pr-str change)))
+      (is (not (leaks? error "PWSECRET"))))))
+
+(deftest transport-and-codec-changed-by-assoc-are-checked-at-each-request ; ANT-40, R113
+  (doseq [[option bad] {:http [nil 5 "PWSECRET" :kw {} {:url "PWSECRET"}]
+                        :json [nil {} "PWSECRET" {:read identity} {:read "PWSECRET" :write identity}]}
+          value    bad
+          [op call] (assoc message-calls
+                           "count-tokens" #(a/count-tokens % {})
+                           "request!" #(a/request! % "t" {:path "/v1/x"})
+                           "vaults-retrieve" #(ma/vaults-retrieve % "v")
+                           "sessions-events-stream" #(ma/sessions-events-stream % "s")
+                           "wait-for-idle-status" #(ma/wait-for-idle-status % "s" 300)
+                           "batches-results" #(batches/batches-results % "b"))]
+    (let [fetched (atom 0)
+          source  (reify token/TokenSource (-token [_] (swap! fetched inc) "t") (-invalidate [_ _] false))
+          {:keys [error requests slept]}
+          ;; Loopback: without :http the built-in transport would be used.
+          (run [(json-reply {})] {:api-key nil :credential-source source :base-url "http://127.0.0.1:1"} #(call (assoc % option value)))]
+      (is (= [:tools.agents.anthropic.error/invalid-options option [] [] 0]
+             [(err-type error) (:option (ex-data error)) requests slept @fetched])
+          (str op " " option " " (pr-str value)))
       (is (not (leaks? error "PWSECRET"))))))
 
 (deftest token-is-taken-from-a-2xx-answer-only ; C8, R85
