@@ -6,6 +6,7 @@
             [clojure.test :refer [deftest is testing]]
             [tools.agents.gemini :as g]
             [tools.agents.stream :as stream]
+            [tools.agents.token :as token]
             [tools.agents.test-support :refer [recording-http input-stream recording-codec throwing-codec]]))
 
 ;; ---------------------------------------------------------------------------
@@ -337,3 +338,49 @@
     (is (= 2 (:retries-taken (ex-data e))))
     (is (instance? java.net.http.HttpTimeoutException (ex-cause e)))
     (is (= 3 (count @calls)))))
+
+;; ---------------------------------------------------------------------------
+;; What cannot be sent is refused before a request, and never retried
+;; ---------------------------------------------------------------------------
+
+(defn- thrown [f] (try (f) nil (catch Throwable e e)))
+
+(defn- texts
+  "Everything a log could show of e: messages and ex-data down the cause chain."
+  [e]
+  (apply str (map #(str % (pr-str (ex-data %))) (take-while some? (iterate ex-cause e)))))
+
+(def ^:private entry-points
+  {"generate" #(g/generate-content % "m" {})
+   "stream"   #(g/generate-content-stream % "m" {})
+   "list"     #(g/models-list %)})
+
+(defn- refused
+  "[:type, requests sent, sleeps] of a call that has to throw."
+  [client f]
+  (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))
+        sleeps (atom 0)
+        e      (binding [g/*sleep-fn* (fn [_] (swap! sleeps inc))]
+                 (thrown #(f (assoc client :http http))))]
+    (is (not (str/includes? (texts e) "SECRET")))
+    [(:type (ex-data e)) (count @calls) @sleeps]))
+
+(deftest an-unusable-api-key-is-refused-and-not-shown
+  (doseq [k ["SECRET\n" (str "SECRET" (char 0)) (str "SECRET" (char 0x4e2d)) 'SECRET]]
+    (testing "when the client is built, from the option or the environment"
+      (doseq [f [#(g/client {:api-key k}) #(g/resolve-credentials {} (constantly (str k "\n")))]]
+        (let [e (thrown f)]
+          (is (= :tools.agents.gemini/invalid-credentials (:type (ex-data e))))
+          (is (not (str/includes? (texts e) "SECRET"))))))
+    (testing "after assoc"
+      (doseq [[what f] entry-points]
+        (is (= [:tools.agents.gemini/invalid-credentials 0 0]
+               (refused (assoc (g/client {:api-key "k"}) :api-key k) f)) what)))))
+
+(deftest a-source-without-a-usable-token-sends-nothing
+  (doseq [tok [nil "" "  " 42 "SECRET\r\nx: y"]
+          [what f] entry-points]
+    (let [source (reify token/TokenSource (-token [_] tok) (-invalidate [_ _] true))]
+      (is (= [:tools.agents.gemini/invalid-credentials 0 0]
+             (refused (g/client {:credential-source source}) f))
+          (str what " " (pr-str tok))))))

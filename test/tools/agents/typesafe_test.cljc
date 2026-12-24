@@ -259,3 +259,35 @@
   (is (= 1000 (ts/retry-delay-ms 1 (constantly 0.0))))
   (is (= 8000 (ts/retry-delay-ms 10 (constantly 0.0))))
   (is (= 6008 (ts/retry-delay-ms 10 (constantly 0.999999)))))
+
+;; ---------------------------------------------------------------------------
+;; What cannot be sent is refused before a request, and never retried
+;; ---------------------------------------------------------------------------
+
+(defn- thrown [f] (try (f) nil (catch Throwable e e)))
+
+(defn- texts
+  "Everything a log could show of e: messages and ex-data down the cause chain."
+  [e]
+  (apply str (map #(str % (pr-str (ex-data %))) (take-while some? (iterate ex-cause e)))))
+
+(defn- refused
+  "[:type, requests sent, sleeps] of a decide that has to throw."
+  [client & [opts]]
+  (let [{:keys [http calls]} (recording-http (fn [_] (ok "{}")))
+        sleeps (atom 0)
+        e      (binding [ts/*sleep-fn* (fn [_] (swap! sleeps inc))]
+                 (thrown #(ts/decide (merge {:http http} client) {"model" "m"} opts)))]
+    (is (not (str/includes? (texts e) "SECRET")))
+    [(:type (ex-data e)) (count @calls) @sleeps]))
+
+(deftest an-unusable-api-key-is-refused-and-not-shown
+  (doseq [k ["SECRET\n" (str "SECRET" (char 0)) (str "SECRET" (char 0x4e2d)) 'SECRET]]
+    (testing "when the client is built, from the option or the environment"
+      (doseq [f [#(ts/client {:api-key k}) #(ts/resolve-credentials {} (constantly (str k "\n")))]]
+        (let [e (thrown f)]
+          (is (= :tools.agents.typesafe/invalid-credentials (:type (ex-data e))))
+          (is (not (str/includes? (texts e) "SECRET"))))))
+    (testing "after assoc"
+      (is (= [:tools.agents.typesafe/invalid-credentials 0 0]
+             (refused (assoc (ts/client {:api-key "k"}) :api-key k)))))))
