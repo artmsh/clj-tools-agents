@@ -362,3 +362,63 @@
                               (finally ((:close! t))))))
                :smaller sim/drop-each
                :n       10}))
+
+;; Two threads ask at once: whatever thread handles a message, they are handled
+;; one at a time, and an answer waits for those before it.
+(deftest an-answer-waits-for-the-handlers-of-what-came-before-it
+  (sim/check! "mcp, stdio, two threads"
+              {:gen     (fn [r] (sim/shuffled r (concat [:answer-0 :answer-1] (map #(vector :note %) (range (inc (.nextInt ^java.util.Random r 4)))))))
+               :check   (fn [lines]
+                          (let [text    (fn [l] (case l :answer-0 (mcp/write-json (mcp/result-response 0 {})) :answer-1 (mcp/write-json (mcp/result-response 1 {}))
+                                                  (mcp/write-json (mcp/notification "n" {"at" (second l)}))))
+                                notes   (filter vector? lines)
+                                running (atom 0) together (atom false) began (atom []) ended (atom [])
+                                t       (stdio/connect! ["sh" "-c" (str "read a\nread b\nprintf '%s\\n' " (str/join " " (map #(str "'" (text %) "'") lines)) "\nread c")]
+                                                        {:on-notification (fn [n]
+                                                                            (when (> (swap! running inc) 1) (reset! together true))
+                                                                            (swap! began conj (get-in n ["params" "at"]))
+                                                                            (Thread/sleep 15)
+                                                                            (swap! ended conj (get-in n ["params" "at"]))
+                                                                            (swap! running dec))})]
+                            (try
+                              (let [asks (mapv (fn [i] (future ((:send! t) (mcp/request i "x/y")) (set @ended))) [0 1])
+                                    done (mapv #(deref % 10000 :late) asks)
+                                    due  (fn [i] (set (map second (filter vector? (take-while #(not= % (keyword (str "answer-" i))) lines)))))]
+                                (cover! (mapv (comp count due) [0 1]))
+                                (cond (some #{:late} done) {:class :late}
+                                      @together            {:class :together :detail @began}
+                                      (not= @began (take (count @began) (map second notes))) {:class :order :detail @began}
+                                      :else (some (fn [i] (when-not (every? (done i) (due i)) {:class :early :detail {:answer i :due (due i) :ended (done i)}})) [0 1])))
+                              (finally ((:close! t))))))
+               :n       12}))
+
+;; ---------------------------------------------------------------------------
+;; A caller's headers
+;; ---------------------------------------------------------------------------
+
+(def ^:private computed ["Mcp-Method" "Mcp-Name" "Mcp-Param-Region" "MCP-Protocol-Version" "Content-Type" "Accept"])
+
+(deftest a-header-the-protocol-computes-cannot-be-replaced
+  (sim/check! "mcp, client headers"
+              {:gen     (fn [r]
+                          (let [own   ["Authorization" "X-A" "User-Agent"]
+                                names (pick r [own (into own computed)])]
+                            (many r 1 3 #(vector (pick r names) (pick r [:as-is :lower :upper]) (pick r ["v" ["v" "w"]])))))
+               :check   (fn [given]
+                          (let [headers (into {} (map (fn [[k spell v]] [(case spell :as-is k :lower (str/lower-case k) :upper (str/upper-case k)) v])) given)
+                                bad     (filter (fn [k] (some #(= (str/lower-case %) (str/lower-case k)) computed)) (keys headers))
+                                sent    (atom nil)
+                                error   (try (let [t (http/connect! "http://127.0.0.1:1/mcp" {:headers headers :http (fn [req] (reset! sent (:headers req))
+                                                                                                                       {:status 200 :headers {"content-type" "application/json"} :body (mcp/write-json (mcp/result-response 1 {}))})})]
+                                               ((:send! t) (mcp/request 1 "x/y"))
+                                               nil)
+                                             (catch Exception e e))
+                                names   (map (comp str/lower-case name) (keys @sent))]
+                            (cover! (if (seq bad) :computed :own))
+                            (cond (and (seq bad) (nil? error)) {:class :replaced :detail (vec bad)}
+                                  (seq bad) (when-not (and (= :tools.agents.mcp.error/invalid-options (:type (ex-data error)))
+                                                           (some #(str/includes? (str/lower-case (ex-message error)) (str/lower-case %)) bad)) {:class :unnamed :detail (str error)})
+                                  error                        {:class :refused :detail (str error)}
+                                  (not (apply distinct? names)) {:class :twice :detail names})))
+               :smaller sim/drop-each
+               :n       200}))
