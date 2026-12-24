@@ -140,25 +140,32 @@
    \"/v1/responses\", which must equal the batch's \"endpoint\") into every
    request that lacks them.
 
-   Throws :tools.agents.openai/invalid-request for a request without a
-   non-empty string \"custom_id\" or with a duplicate one: the API rejects
+   Throws :tools.agents.openai/invalid-request, naming the position (from 0),
+   for a request that is not a map (nil included) or without a non-empty
+   string \"custom_id\" or with a duplicate one: the API rejects
    duplicates, and `batches-results` keys results by it."
   ([requests] (batch-input-jsonl nil requests))
   ([url requests]
-   (let [fn-name "batch-input-jsonl"]
-     (loop [[r & more] (seq requests) seen #{} lines []]
-       (if (nil? r)
+   (let [fn-name "batch-input-jsonl"
+         ;; Drops both spellings first: a nil :url beside "url" would write
+         ;; the key twice.
+         fill    (fn [r k v] (if (and url (nil? (field r k))) (assoc (dissoc r k (keyword k)) k v) r))]
+     (when-not (seqable? requests)
+       (invalid! fn-name (str "requests must be a collection of maps, got " (pr-str (type requests)))))
+     (loop [more (seq requests) seen #{} lines []]
+       (if (nil? more)
          (str (str/join "\n" lines) (when (seq lines) "\n"))
-         (let [cid (field r "custom_id")
-               r   (cond-> r
-                     (and url (nil? (field r "method"))) (assoc "method" "POST")
-                     (and url (nil? (field r "url")))    (assoc "url" url))]
+         (let [r   (first more)
+               _   (when-not (map? r)
+                     (invalid! fn-name (str "request " (count lines) " is not a map, got " (pr-str (type r)))))
+               cid (field r "custom_id")]
            (when-not (and (string? cid) (seq cid))
              (invalid! fn-name (str "request " (count lines) " needs a non-empty string \"custom_id\", got "
                                     (pr-str cid))))
            (when (contains? seen cid)
              (invalid! fn-name (str "duplicate \"custom_id\" " (pr-str cid))))
-           (recur more (conj seen cid) (conj lines (oai/write-json r)))))))))
+           (recur (next more) (conj seen cid)
+                  (conj lines (oai/write-json (-> r (fill "method" "POST") (fill "url" url)))))))))))
 
 (defn- file-lines
   "Download `file-id` and decode it as JSONL, fully realized."
