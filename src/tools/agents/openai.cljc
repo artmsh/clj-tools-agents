@@ -58,7 +58,8 @@
             [tools.agents.json :as json]
             [tools.agents.retry :as retry]
             [tools.agents.stream :as stream]
-            [tools.agents.token :as token]))
+            [tools.agents.token :as token]
+            [tools.agents.validate :as validate]))
 
 ;; openai-python's default base_url INCLUDES the /v1 path segment (unlike
 ;; anthropic-sdk-python's host-only base_url) — endpoints are appended to it
@@ -130,6 +131,12 @@
 (defn- getenv [name]
   (System/getenv name))
 
+(defn- env-value
+  "The variable's value from getenv-fn, or nil: a blank one counts as unset."
+  [getenv-fn name]
+  (let [v (getenv-fn name)]
+    (when-not (str/blank? v) v)))
+
 (defn- sleep! [millis]
   (let [ms (long millis)]
     (when (pos? ms)
@@ -138,9 +145,24 @@
 
 (defn- now-ms [] (System/currentTimeMillis))
 
+(defn- monotonic-ms
+  "Milliseconds that a step of the wall clock does not move. Only differences
+   mean anything."
+  []
+  (quot (System/nanoTime) 1000000))
+
 ;; ---------------------------------------------------------------------------
 ;; Credentials / client construction
 ;; ---------------------------------------------------------------------------
+
+(defn- checked-credential
+  "s when it can be sent as a bearer credential, else throws
+   :tools.agents.openai/invalid-credentials saying what is wrong with `what`
+   and never showing its value."
+  [label what s]
+  (if-let [problem (validate/credential-problem s)]
+    (throw (ex-info (str label ": " what " " problem) {:type :tools.agents.openai/invalid-credentials}))
+    s))
 
 (defn resolve-credentials
   "Pure credential-resolution logic, factored out for testability (process env
@@ -150,13 +172,16 @@
    openai-python's chain here collapses to a single auth mechanism: unlike
    anthropic-sdk-python's api_key-vs-auth_token split, every OpenAI request is
    authenticated with `Authorization: Bearer <api-key>`. Precedence: explicit
-   :api-key > OPENAI_API_KEY env var > throw. Returns {:api-key s}."
+   :api-key > OPENAI_API_KEY env var > throw. Returns {:api-key s}. A key
+   that cannot be sent (blank, not a String, or with a character no header
+   value may have, such as the line break at the end of a file) throws
+   :tools.agents.openai/invalid-credentials, without the key."
   [{:keys [api-key]} getenv-fn]
-  (if api-key
-    {:api-key api-key}
-    (let [env-key (getenv-fn "OPENAI_API_KEY")]
-      (if (seq env-key)
-        {:api-key env-key}
+  (if (some? api-key)
+    {:api-key (checked-credential "tools.agents.openai/client" ":api-key" api-key)}
+    (let [env-key (env-value getenv-fn "OPENAI_API_KEY")]
+      (if env-key
+        {:api-key (checked-credential "tools.agents.openai/client" "OPENAI_API_KEY" env-key)}
         (throw (ex-info (str "tools.agents.openai/client: no credentials found — pass :api-key, "
                               "or set the OPENAI_API_KEY environment variable")
                          {:type :tools.agents.openai/missing-credentials}))))))
@@ -216,15 +241,52 @@
     :else
     (resolve-credentials opts getenv-fn)))
 
+(defn- invalid-option! [label k msg]
+  (throw (ex-info (str label ": " k " " msg) {:type :tools.agents.openai/invalid-options :option k})))
+
+(defn- checked-base-url
+  "url when requests can be built on it and it carries no user information,
+   which would be printed with the URL; else throws, without showing it."
+  [label url]
+  (when-let [problem (cond (not (string? url)) "is not a string"
+                           (str/blank? url)    "is blank"
+                           :else               (validate/userinfo-problem url))]
+    (invalid-option! label :base-url problem))
+  url)
+
+(defn- checked-header-option
+  "The :organization or :project to send, nil when none is given (nil or
+   blank). One that cannot be a header value throws, without showing it."
+  [label k v]
+  (when-not (or (nil? v) (and (string? v) (str/blank? v)))
+    (when-let [problem (validate/header-value-problem v)] (invalid-option! label k problem))
+    v))
+
+(defn- resolve-max-retries
+  "Retries after the first attempt: a negative number is 0, a fraction is
+   truncated, a non-number is the default. NaN, an infinity or a number no
+   long holds throws."
+  [label n]
+  (cond
+    (not (number? n))                         default-max-retries
+    (<= Long/MIN_VALUE n Long/MAX_VALUE)      (max 0 (long n))
+    :else (invalid-option! label :max-retries (str "must be a number of retries a long can hold, got: " (pr-str n)))))
+
 (defn client
   "Build an OpenAIClient record — the 'client object' analogue of Python's
    OpenAI(...) constructor. Resolves credentials eagerly (fails fast with a
    catchable ex-info BEFORE any network request); a callable :api-key or a
-   :credential-source is only checked here and called per attempt.
+   :credential-source is only checked here and called per attempt. A blank
+   environment variable counts as unset; an option wins over its variable.
 
    opts:
      :api-key      explicit API key -> sent as `Authorization: Bearer <key>`
-                   (falls back to OPENAI_API_KEY). May be a zero-arg fn
+                   (falls back to OPENAI_API_KEY). One that cannot be sent
+                   (blank, not a String, a control character or line break,
+                   a character above U+00FF) throws
+                   {:type :tools.agents.openai/invalid-credentials}, here or,
+                   after `assoc`, before the request; the value is never
+                   shown. May be a zero-arg fn
                    returning the key (openai-python's callable `api_key`,
                    e.g. an Entra ID token provider): NOT called here, but
                    before every attempt, retries included, with no caching.
@@ -237,23 +299,35 @@
                    :api-key and OPENAI_API_KEY; passing both throws
                    {:type :tools.agents.openai/invalid-credentials}. A 401
                    invalidates the token and retries once outside
-                   :max-retries. The key is absent from the client otherwise.
+                   :max-retries. A source that returns something that cannot
+                   be sent (nil, blank, a line break) throws
+                   :tools.agents.openai/invalid-credentials before the
+                   attempt, not retried. The key is absent from the client otherwise.
      :organization optional org id -> sent as the `OpenAI-Organization` header
                    (falls back to OPENAI_ORG_ID; header omitted entirely when
                    unset, matching the SDK's Omit() behavior)
      :project      optional project id -> `OpenAI-Project` header
-                   (falls back to OPENAI_PROJECT_ID; omitted when unset)
+                   (falls back to OPENAI_PROJECT_ID; omitted when unset).
+                   An :organization or :project that cannot be a header value
+                   throws {:type :tools.agents.openai/invalid-options}.
      :base-url     override API root, default `https://api.openai.com/v1`
                    (also resolved from OPENAI_BASE_URL). NOTE the `/v1` is
                    part of the base-url here, matching openai-python.
+                   A blank one, one that is not a String, or one with user
+                   information (user:password@host) throws
+                   {:type :tools.agents.openai/invalid-options}, here or,
+                   after `assoc`, before the request; it is not shown.
      :max-retries  how many times to retry a failed request, default 2
                    (`default-max-retries`, openai-python's own default). 0
-                   disables retries. The Python `with_options(max_retries=n)`
+                   disables retries. A negative number is 0, a fraction is
+                   truncated, a non-number is the default; NaN, an infinity
+                   or a number out of the long range throws
+                   {:type :tools.agents.openai/invalid-options}. The Python `with_options(max_retries=n)`
                    per-call override is just `(assoc client :max-retries n)`
                    here, since the client record is associative.
      :webhook-secret  secret for tools.agents.openai.webhooks verification
                    (falls back to OPENAI_WEBHOOK_SECRET; key absent when
-                   unset). An explicit `:secret` passed to verify-signature /
+                   unset or blank). An explicit `:secret` passed to verify-signature /
                    unwrap still wins.
      :timeout-ms   request deadline in ms, default 600000 (openai-python's
                    `DEFAULT_TIMEOUT` 600 s); nil disables it. Covers the whole
@@ -303,19 +377,19 @@
      (throw (ex-info (str "tools.agents.openai/client: " k " must be nil or a positive number of milliseconds, got: "
                           (pr-str (get opts k)))
                      {:type :tools.agents.openai/invalid-options :option k})))
-   (let [creds (resolve-client-credentials opts getenv)
-         org   (or (:organization opts) (getenv "OPENAI_ORG_ID"))
-         proj  (or (:project opts) (getenv "OPENAI_PROJECT_ID"))
-         whsec (if (some? (:webhook-secret opts)) (:webhook-secret opts) (getenv "OPENAI_WEBHOOK_SECRET"))]
+   (let [label "tools.agents.openai/client"
+         creds (resolve-client-credentials opts getenv)
+         pick  (fn [k env-name] (if (some? (get opts k)) (get opts k) (env-value getenv env-name)))
+         org   (checked-header-option label :organization (pick :organization "OPENAI_ORG_ID"))
+         proj  (checked-header-option label :project (pick :project "OPENAI_PROJECT_ID"))
+         whsec (or (let [s (:webhook-secret opts)] (when-not (str/blank? s) s)) (env-value getenv "OPENAI_WEBHOOK_SECRET"))]
      (map->OpenAIClient
-      (cond-> (merge {:base-url    (or (:base-url opts) (getenv "OPENAI_BASE_URL") default-base-url)
-                      :max-retries (if (number? (:max-retries opts))
-                                     (max 0 (long (:max-retries opts)))
-                                     default-max-retries)}
+      (cond-> (merge {:base-url    (checked-base-url label (or (pick :base-url "OPENAI_BASE_URL") default-base-url))
+                      :max-retries (resolve-max-retries label (:max-retries opts))}
                      (http/timeout-opts opts)
                      creds)
-        (seq org)  (assoc :organization org)
-        (seq proj)    (assoc :project proj)
+        org           (assoc :organization org)
+        proj          (assoc :project proj)
         (some? whsec) (assoc :webhook-secret whsec)
         (:http opts)  (assoc :http (:http opts))
         (:json opts)  (assoc :json (:json opts)))))))
@@ -405,11 +479,17 @@
       (when (and hh mm) (* sign (+ (* 3600 hh) (* 60 mm)))))
     :else nil))
 
+(defn- digits
+  "The value of a token of 1 to n digits, else nil."
+  [n s]
+  (when (re-matches (re-pattern (str "\\d{1," n "}")) s) (parse-long s)))
+
 (defn- parse-http-date-ms
   "Epoch millis for an RFC-1123 HTTP-date (\"Wed, 21 Oct 2015 07:28:00 GMT\"),
    or nil. Only the RFC-1123 spelling is handled — the obsolete RFC-850 and
    asctime forms that Python's email.utils.parsedate_tz also accepts fall
-   through to nil, and callers then fall back to exponential backoff."
+   through to nil, and callers then fall back to exponential backoff. So does
+   a field with more digits than the format has (a year past 9999)."
   [s]
   (let [toks (vec (remove str/blank? (str/split (str/trim (str s)) #"[\s,]+")))
         ;; Find the month token.
@@ -419,20 +499,34 @@
                  (contains? month-index (nth toks i)) i
                  :else (recur (inc i))))]
     (when (and idx (>= idx 1) (>= (count toks) (+ idx 3)))
-      (let [day        (parse-long (nth toks (dec idx)))
+      (let [day        (digits 2 (nth toks (dec idx)))
             month      (get month-index (nth toks idx))
-            year       (parse-long (nth toks (inc idx)))
+            year       (digits 4 (nth toks (inc idx)))
             time-parts (str/split (nth toks (+ idx 2)) #":")
             tz         (when (> (count toks) (+ idx 3)) (nth toks (+ idx 3)))]
         (when (and day year (= 3 (count time-parts)))
-          (let [hh  (parse-long (nth time-parts 0))
-                mm  (parse-long (nth time-parts 1))
-                ss  (parse-long (nth time-parts 2))
+          (let [hh  (digits 2 (nth time-parts 0))
+                mm  (digits 2 (nth time-parts 1))
+                ss  (digits 2 (nth time-parts 2))
                 off (tz-offset-seconds tz)]
             (when (and hh mm ss off)
               (* 1000 (- (+ (* 86400 (days-from-civil year month day))
                             (* 3600 hh) (* 60 mm) ss)
                          off)))))))))
+
+(defn- parse-decimal
+  "The double a header value spells in decimal, else nil. `parse-double` alone
+   also reads Java's `5d`, `0x1p3` and `Infinity`. May overflow to ##Inf."
+  [s]
+  (when (re-matches #"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?" s) (parse-double s)))
+
+(defn- wait-ms
+  "A wait of x ms (a double) as a long. A wait over the two-minute limit stays
+   over it whatever its fraction or size, so that it is still a veto."
+  [x]
+  (if (> x max-retry-after-delay-ms)
+    (long (min (Math/ceil x) 1e15))
+    (long (max x -1e15))))
 
 (defn parse-retry-after-ms
   "Server-directed retry delay in MILLISECONDS, or nil when unspecified —
@@ -441,20 +535,21 @@
 
    Precedence, exactly as in the SDK: the non-standard `retry-after-ms`
    header first (more precise than integer seconds), then `retry-after` as a
-   number of seconds (floats accepted, as the SDK does), then `retry-after` as
+   number of seconds (decimal, fractions and exponents accepted), then `retry-after` as
    an HTTP-date relative to now-ms. May legitimately return a zero or negative
-   value — the caller applies the SDK's `0 < v <= MAX_RETRY_AFTER_DELAY` gate."
+   value — the caller applies the SDK's `0 < v <= MAX_RETRY_AFTER_DELAY` gate.
+   Never throws: a value that is neither a number nor a date is ignored."
   [headers now-ms]
   (let [ms-header (header-value headers "retry-after-ms")
-        ms-val    (when (some? ms-header) (parse-double (str/trim (str ms-header))))]
+        ms-val    (when (some? ms-header) (parse-decimal (str/trim (str ms-header))))]
     (if (some? ms-val)
-      (long ms-val)
+      (wait-ms ms-val)
       (let [ra (header-value headers "retry-after")]
         (when (some? ra)
           (let [s    (str/trim (str ra))
-                secs (parse-double s)]
+                secs (parse-decimal s)]
             (if (some? secs)
-              (long (* 1000.0 secs))
+              (wait-ms (* 1000.0 secs))
               (let [epoch-ms (parse-http-date-ms s)]
                 (when epoch-ms (- epoch-ms now-ms))))))))))
 
@@ -568,34 +663,39 @@
 (defn- attempt-credential
   "The bearer credential for ONE attempt: a token from the client's
    :credential-source (fetched or refreshed as needed; a fetch failure
-   propagates untyped, never retried as a connection error), else :api-key."
+   propagates untyped, never retried as a connection error), else :api-key.
+   Checked at every attempt: what cannot be a header value would otherwise
+   be quoted by the exception of the HTTP client."
   [label client]
-  (if-let [src (:credential-source client)]
-    (token/token! src)
-    (if (fn? (:api-key client))
+  (let [src (:credential-source client)
+        k   (:api-key client)]
+    (cond
+      src       (checked-credential label "the token of the :credential-source" (token/token! src))
       ;; `(assoc client :api-key f)`: same per-attempt call and validation
       ;; as a fn passed to `client`.
-      (token/token! (api-key-fn-source (:api-key client)))
-      (or (:api-key client)
-        (throw (ex-info (str label ": client has no :api-key — build it via "
-                             "tools.agents.openai/client")
-                        {:type :tools.agents.openai/missing-credentials}))))))
+      (fn? k)   (checked-credential label "the value of the :api-key fn" (token/token! (api-key-fn-source k)))
+      (some? k) (checked-credential label ":api-key" k)
+      :else     (throw (ex-info (str label ": client has no :api-key — build it via "
+                                     "tools.agents.openai/client")
+                                {:type :tools.agents.openai/missing-credentials})))))
 
 (defn- request-headers
   "Headers for ONE attempt. `request!` calls this before every attempt and
    never reuses a previous attempt's map, so credentials that change between
    attempts (a refreshed token) land on the retry. `extra` is merged
    last and may override any default."
-  [credential client multipart? extra]
+  [label credential client multipart? extra]
   ;; OpenAI-Organization / OpenAI-Project must be ABSENT (not empty-valued)
-  ;; when unset — the SDK emits Omit() for them. cond->, never assoc-of-nil.
+  ;; when unset — the SDK emits Omit() for them, never assoc-of-nil.
   ;; A multipart body gets its content-type (with boundary) from
   ;; tools.agents.http/request!, so the JSON one is not set there.
-  (merge (cond-> {"authorization" (str "Bearer " credential)}
-           (not multipart?)             (assoc "content-type" "application/json")
-           (seq (:organization client)) (assoc "openai-organization" (:organization client))
-           (seq (:project client))      (assoc "openai-project" (:project client)))
-         extra))
+  (let [org  (checked-header-option label :organization (:organization client))
+        proj (checked-header-option label :project (:project client))]
+    (merge (cond-> {"authorization" (str "Bearer " credential)}
+             (not multipart?) (assoc "content-type" "application/json")
+             org              (assoc "openai-organization" org)
+             proj             (assoc "openai-project" proj))
+           extra)))
 
 (defn- streaming-requested? [body multipart]
   (boolean
@@ -624,10 +724,6 @@
   (let [data (ex-data e)]
     (boolean (and data (keyword? (:type data)) (= "tools.agents.openai" (namespace (:type data)))))))
 
-(defn- resolve-max-retries [client]
-  (let [n (:max-retries client)]
-    (if (number? n) (max 0 (long n)) default-max-retries)))
-
 (defn- invalidate-credentials!
   "`request!` calls this on EVERY 401, with the credential that attempt
    sent, including a 401 on the auth retry itself: openai-python invalidates
@@ -650,20 +746,62 @@
         :else         (str body)))
 
 (defn- slurp-error-stream
-  "`:as :stream` only: a non-2xx response's InputStream body read to a String
-   and closed, so the retry and error paths below see a String as for :string."
-  [as {:keys [status body] :as resp}]
+  "`:as :stream` only: a non-2xx response's InputStream body read to a String,
+   within the request's timeout, and closed, so the retry and error paths
+   below see a String as for :string."
+  [as timeout-ms {:keys [status body] :as resp}]
   (cond
     (not= as :stream)            resp
     (and status (<= 200 status 299)) (assoc resp :body (http/stream-body body))
-    :else (assoc resp :body (with-open [^java.io.InputStream in (http/stream-body body)]
-                              (String. (.readAllBytes in) "UTF-8")))))
+    :else (assoc resp :body (http/error-body resp timeout-ms))))
+
+(defn- absolute-http-url? [url]
+  (boolean (try (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))
+                (catch IllegalArgumentException _ nil))))
+
+(defn- refused-request
+  "The error of this namespace for a request tools.agents.http could not
+   build, e. What was wrong is named, its value is not shown."
+  [label base-url e]
+  (let [{:keys [problem header option]} (ex-data e)
+        [type msg extra]
+        (cond
+          option
+          [:invalid-options (str option " must be nil or a positive number of milliseconds up to 1e15") {:option option}]
+          (and (= :url problem) (not (absolute-http-url? base-url)))
+          [:invalid-options ":base-url is not an absolute http(s) URL" {:option :base-url}]
+          (and (= :header problem) (= "authorization" (str/lower-case (str header))))
+          [:invalid-credentials "the authorization header has a character that cannot be sent" nil]
+          :else
+          [:invalid-request (str/replace-first (ex-message e) #"^tools\.agents\.http/[^:]*: " "") (when header {:header header})])]
+    (ex-info (str label ": " msg) (merge {:type (keyword "tools.agents.openai" (name type))} extra))))
 
 (defn- decode-success [codec as body]
   (case as
     :json   (when (seq body) ((:read codec) body))
     :string body
     :bytes  body))
+
+(defn- out-of-time
+  "The deadline `poll-until` put on the client has passed. Never leaves
+   `poll-until`."
+  [label]
+  (ex-info (str label ": out of time") {:type ::out-of-time}))
+
+(defn- send-in-time!
+  "(http req), its :timeout-ms cut to what `poll-until` left of the deadline.
+   A timeout at the cut is the end of the deadline, not a slow server. A
+   request that cannot be built throws an error of this namespace."
+  [label client http req]
+  (let [left (when-let [time-left (::time-left client)] (max 1 (long (min (time-left) 1e15))))
+        own  (:timeout-ms req)
+        cut? (and left (or (nil? own) (< left own)))]
+    (try (http (if cut? (assoc req :timeout-ms left) req))
+         (catch Exception e
+           (throw (cond
+                    (= :tools.agents.http/invalid-request (:type (ex-data e))) (refused-request label (:base-url client) e)
+                    (and cut? (http/timeout-exception? e)) (out-of-time label)
+                    :else e))))))
 
 (defn request!
   "The one OpenAI transport every resource method uses: tools.agents.openai,
@@ -688,14 +826,17 @@
                  tools.agents.http/encode-params
      :body       optional JSON value (map, vector, ...), encoded by `write-json`
      :multipart  optional tools.agents.http multipart parts, instead of :body;
-                 no JSON content-type is sent
+                 no JSON content-type is sent. With an InputStream in a part
+                 the request is sent once: no retry, also not after a 401,
+                 and the first failure surfaces. Pass a byte[], File or Path
+                 to have retries
      :headers    extra headers merged over the defaults on every attempt,
                  e.g. {\"openai-beta\" \"agents=v1\"}
      :as         :json (default: decode a 2xx body, empty body -> nil) |
                  :string (raw String, no decode) | :bytes (raw byte[]) |
                  :stream (return the whole 2xx response {:status :headers
                  :body InputStream}; the caller owns and must close the body;
-                 a non-2xx body is read and closed here)
+                 a non-2xx body is read, within :timeout-ms, and closed here)
      :timeout-ms / :connect-timeout-ms
                  per-request override of the client's values (nil disables)
                  a distinct :connect-timeout-ms selects a cached shared
@@ -714,6 +855,11 @@
      - no response after the budget: :tools.agents.openai/api-connection-error
      - malformed 2xx JSON: :tools.agents.openai/json-parse-error, not retried
        (the SDK decodes after its retry loop)
+     - a request that cannot be built, never retried, its value never shown:
+       :tools.agents.openai/invalid-options for the base URL or a timeout,
+       invalid-credentials for the authorization header, else invalid-request
+   An interruption of the calling thread ends the call with
+   InterruptedException.
 
    401: with a :credential-source client, every 401 invalidates the token
    that attempt sent (`_client.py:582`); the first also retries once, outside
@@ -728,29 +874,36 @@
        (throw (ex-info (str label ": unsupported :as " (pr-str as) " — expected :json, :string, :bytes or :stream")
                        {:type :tools.agents.openai/invalid-request})))
      (when-not (= as :stream) (reject-streaming! label body multipart))
-     (let [url         (endpoint-url (:base-url client) path)
+     (let [url         (endpoint-url (checked-base-url label (:base-url client)) path)
            codec       (client-codec client)
            body-str    (when (some? body) ((:write codec) body))
-           max-retries (resolve-max-retries client)]
+           max-retries (resolve-max-retries label (:max-retries client))
+           one-shot?   (http/one-shot-body? req)
+           http-req    (cond-> (http/with-timeouts {:method method
+                                                    :url    url
+                                                    :query  query
+                                                    :as     (case as (:bytes :stream) as :string)}
+                                                   client req)
+                         body-str  (assoc :body body-str)
+                         multipart (assoc :multipart multipart))]
        (retry/with-retries
-        {:max-retries           max-retries
+        {:max-retries           (if one-shot? 0 max-retries)
          ;; Outside the try: a token fetch failure is not a connection failure.
-         :prepare               (fn [_] (attempt-credential label client))
+         :prepare               (fn [_]
+                                  (when-let [time-left (::time-left client)]
+                                    (when-not (pos? (time-left)) (throw (out-of-time label))))
+                                  (attempt-credential label client))
          :attempt               (fn [credential]
-                                  (slurp-error-stream as ((or (:http client) http/request!)
-                                                          (cond-> (http/with-timeouts
-                                                                   {:method  method
-                                                                    :url     url
-                                                                    :query   query
-                                                                    :headers (request-headers credential client (some? multipart) headers)
-                                                                    :as      (case as (:bytes :stream) as :string)}
-                                                                   client req)
-                                                            body-str  (assoc :body body-str)
-                                                            multipart (assoc :multipart multipart)))))
+                                  (slurp-error-stream
+                                   as (:timeout-ms http-req)
+                                   (send-in-time! label client (or (:http client) http/request!)
+                                                  (assoc http-req :headers (request-headers label credential client (some? multipart) headers)))))
          :rethrow?              own-error?
          :unauthorized?         (fn [{:keys [response]}] (= 401 (:status response)))
-         ;; Invalidate first, on every 401; retry only once.
-         :on-unauthorized       (fn [{:keys [prepared]}] (invalidate-credentials! client prepared))
+         ;; Invalidate first, on every 401; retry only once, and only a body
+         ;; that can be sent again.
+         :on-unauthorized       (fn [{:keys [prepared]}]
+                                  (and (invalidate-credentials! client prepared) (not one-shot?)))
          :invalidate-every-401? true
          ;; No response at all (DNS, connection refused, TLS handshake,
          ;; timeout): the SDK retries these without consulting _should_retry.
@@ -760,7 +913,9 @@
                                         (and (not (and status (>= status 200) (< status 300)))
                                              (should-retry? status (:headers response) (now-ms))))))
          :delay                 (fn [{:keys [retries-taken error response]}]
-                                  (retry-delay-ms retries-taken (when-not error (:headers response)) (now-ms)))
+                                  (let [delay-ms  (retry-delay-ms retries-taken (when-not error (:headers response)) (now-ms))
+                                        time-left (::time-left client)]
+                                    (if time-left (min delay-ms (max 0 (time-left))) delay-ms)))
          :sleep!                #(sleep! %)
          :finish                (fn [{:keys [retries-taken error response]}]
                                   (if error
@@ -775,6 +930,41 @@
                                         (if (= as :stream) response (decode-success codec as resp-body))
                                         (throw (status-error codec label (assoc response :body (body->string resp-body))
                                                              {:retries-taken retries-taken}))))))})))))
+
+(defn poll-until
+  "Ask until an answer is settled or the time is up: the loop of
+   `tools.agents.openai.agents/poll-root-turn` and
+   `tools.agents.openai.files/files-wait-for-processing`. Public (not
+   ^:private) for those namespaces only.
+
+     (ask client)        one poll, through the client it is given
+     (settled? answer)   truthy: return this answer, even when the deadline
+                         passed while it was fetched
+     (timed-out answer)  the exception to throw when the time is up; answer
+                         is the last one, nil when there is none
+
+   :timeout-ms (nil: no deadline) bounds the whole call: the sleeps, every
+   request's own timeout, and the client's retries with their backoff. Not
+   bounded is a :credential-source fetching a token. A timeout-ms that is not
+   positive asks once, without a deadline. :now-fn defaults to a monotonic
+   clock, :sleep-fn to Thread/sleep; nil means the default."
+  [{:keys [client timeout-ms interval-ms sleep-fn now-fn]} ask settled? timed-out]
+  (let [now-fn   (or now-fn #(monotonic-ms))
+        sleep-fn (or sleep-fn #(sleep! %))
+        start    (now-fn)
+        left     (when (some? timeout-ms) #(- timeout-ms (- (now-fn) start)))
+        time-up? #(boolean (and left (not (pos? (left)))))
+        client   (if (and left (pos? timeout-ms)) (assoc client ::time-left left) client)]
+    (loop [seen nil]
+      (let [[answer :as answered] (try [(ask client)]
+                                       (catch clojure.lang.ExceptionInfo e
+                                         (when-not (= ::out-of-time (:type (ex-data e))) (throw e))))]
+        (cond
+          (nil? answered)   (throw (timed-out seen))
+          (settled? answer) answer
+          (time-up?)        (throw (timed-out answer))
+          :else             (do (sleep-fn (if left (max 0 (min interval-ms (left))) interval-ms))
+                                (if (time-up?) (throw (timed-out answer)) (recur answer))))))))
 
 (defn post-json!
   "POST a JSON request map to path and decode the JSON response: a thin
@@ -834,18 +1024,41 @@
 ;; Public API — Models (client.models.*, resources/models.py)
 ;; ---------------------------------------------------------------------------
 
+(defn checked-path-id
+  "id when it can be one segment of a URL path, else throws
+   :tools.agents.openai/invalid-request before any I/O. An empty id would
+   address the collection, and \".\" or \"..\" the resource above once
+   something on the way normalises the path (openai-python refuses the
+   same). `arg` names the id in the message. The caller percent-encodes.
+   Public (not ^:private) for the sibling namespaces only."
+  [label arg id]
+  (when-let [problem (validate/path-id-problem id)]
+    (throw (ex-info (str label ": "
+                         (if (or (nil? id) (= "" id))
+                           (str "expected a non-empty " arg ", got " (pr-str id))
+                           (str arg " " problem ", got " (pr-str id))))
+                    {:type :tools.agents.openai/invalid-request})))
+  id)
+
+(defn decode-base64
+  "The bytes of a standard-alphabet, padded base64 String, or nil when s is
+   anything else: java.util.Base64's MIME decoder skips what is not base64
+   and its basic one accepts missing padding. Public (not ^:private) for the
+   sibling namespaces only."
+  ^bytes [s]
+  (when (and (string? s) (zero? (rem (count s) 4)))
+    (try (.decode (java.util.Base64/getDecoder) ^String s)
+         (catch IllegalArgumentException _ nil))))
+
 (defn- model-path
   "\"/models/{model}\", the id encoded as the SDK's `path_template`
    (tools.agents.http/encode-path-segment), so a fine-tuned id such as
    `ft:gpt-4o-mini:org::abc` keeps its `:`s while `/`, `?`, `#` and `%`
-   cannot reroute the request. An empty or nil id throws
-   :tools.agents.openai/invalid-request before any I/O, as the SDK raises
-   `ValueError(\"Expected a non-empty value for `model`\")`."
+   cannot reroute the request. An id that is empty, not a String, \".\" or
+   \"..\" throws (`checked-path-id`)."
   [fn-name model]
-  (when (or (nil? model) (= "" (str model)))
-    (throw (ex-info (str "tools.agents.openai/" fn-name ": expected a non-empty model, got " (pr-str model))
-                    {:type :tools.agents.openai/invalid-request})))
-  (str "/models/" (http/encode-path-segment model)))
+  (str "/models/" (http/encode-path-segment
+                   (checked-path-id (str "tools.agents.openai/" fn-name) "model" model))))
 
 (defn models-list
   "GET {base-url}/models — the analogue of `client.models.list()`. Not
@@ -1037,11 +1250,16 @@
 (def ^:private snapshot-response-types
   #{"response.created" "response.in_progress" "response.queued"})
 
-(defn- assoc-grow
-  "assoc at index i, padding with nil when i is past the end."
-  [v i x]
-  (let [v (if (vector? v) v [])]
-    (if (< i (count v)) (assoc v i x) (conj (into v (repeat (- i (count v)) nil)) x))))
+(defn- event-index
+  "The output_index or content_index of a Responses event, nil when it has
+   none. One that is negative or no integer throws."
+  [event k]
+  (let [i (get event k)]
+    (when-not (or (nil? i) (and (integer? i) (not (neg? i))))
+      (throw (ex-info (str "tools.agents.openai/accumulate-response-event: " (get event "type") " needs a non-negative integer \""
+                           k "\", got: " (pr-str i))
+                      {:type :tools.agents.openai/invalid-response :status nil :body nil})))
+    i))
 
 (defn- response-items [acc] (or (::items (meta acc)) (sorted-map)))
 
@@ -1056,20 +1274,32 @@
    is in `types` (nil: any type)."
   [acc idx types f]
   (let [items (response-items acc)
-        item  (when (integer? idx) (get items idx))]
+        item  (get items idx)]
     (if (and (map? item) (or (nil? types) (contains? types (get item "type"))))
       (with-items acc (assoc items idx (f item)))
       acc)))
 
 (defn- update-part
   "Apply f to content part ci of a message item, starting from `default`
-   when no content_part.added created it."
+   when no content_part.added created it. The parts are kept by index in the
+   item's metadata and \"content\" rebuilt from them in index order, so an
+   index is neither a position nor a size. No ci: item as it is."
   [item ci default f]
-  (if (integer? ci)
+  (if (nil? ci)
+    item
     (let [content (get item "content")
-          part    (get content ci)]
-      (assoc item "content" (assoc-grow content ci (f (if (map? part) part default)))))
-    item))
+          parts   (or (::parts (meta item))
+                      (into (sorted-map) (map-indexed vector) (when (sequential? content) content)))
+          part    (get parts ci)
+          parts   (assoc parts ci (f (if (map? part) part default)))]
+      (vary-meta (assoc item "content" (vec (vals parts))) assoc ::parts parts))))
+
+(defn- without-side-state
+  "acc without the metadata the fold keeps; ::stream-complete? stays."
+  [acc]
+  (let [clean (fn [item] (if (::parts (meta item)) (vary-meta item dissoc ::parts) item))]
+    (cond-> (vary-meta acc dissoc ::items ::done-items)
+      (vector? (get acc "output")) (update "output" #(mapv clean %)))))
 
 (defn accumulate-response-event
   "Reducing fn folding Responses stream events into the final Response map
@@ -1089,7 +1319,11 @@
        content_index; output_text.delta / refusal.delta append to a message
        part and function_call_arguments.delta to a function_call item's
        \"arguments\"; every *.done replaces the accumulated value. A delta for
-       an item never added is ignored (the SDK raises).
+       an item never added is ignored (the SDK raises). Items and parts are
+       kept by index and returned in index order, whatever order they arrive
+       in, and a gap in the indexes is not filled. An event without the index
+       it needs is ignored; an index that is negative or no integer throws
+       :tools.agents.openai/invalid-response.
      - `error` event, or a top-level \"error\" object:
        throws :tools.agents.openai/stream-error.
      - other event types: ignored.
@@ -1098,13 +1332,13 @@
    partial and final results. Arities: [] -> nil, [acc] -> acc,
    [acc event] -> acc."
   ([] nil)
-  ([acc] (when acc (vary-meta acc dissoc ::items ::done-items)))
+  ([acc] (when acc (without-side-state acc)))
   ([acc event]
    (when-let [e (stream-event-error "accumulate-response-event" event nil)] (throw e))
    (let [acc (or acc {})
          t   (when (map? event) (get event "type"))
-         idx (when (map? event) (get event "output_index"))
-         ci  (when (map? event) (get event "content_index"))
+         idx #(event-index event "output_index")
+         ci  #(event-index event "content_index")
          s   (fn [k] (let [v (get event k)] (when (string? v) v)))]
      (cond
        (or (nil? t) (stream-complete? acc)) acc
@@ -1134,48 +1368,48 @@
        (case t
          ("response.output_item.added" "response.output_item.done")
          (let [item (get event "item")]
-           (if (and (map? item) (integer? idx))
-             (cond-> (with-items acc (assoc (response-items acc) idx item))
+           (if (and (map? item) (idx))
+             (cond-> (with-items acc (assoc (response-items acc) (idx) item))
                (= t "response.output_item.done")
-               (vary-meta update ::done-items (fnil assoc (sorted-map)) idx item))
+               (vary-meta update ::done-items (fnil assoc (sorted-map)) (idx) item))
              acc))
 
          ("response.content_part.added" "response.content_part.done")
          (let [part (get event "part")]
            (if (map? part)
-             (update-item acc idx nil #(update-part % ci part (constantly part)))
+             (update-item acc (idx) nil #(update-part % (ci) part (constantly part)))
              acc))
 
          "response.output_text.delta"
-         (update-item acc idx #{"message"}
-                      #(update-part % ci {"type" "output_text" "text" "" "annotations" []}
+         (update-item acc (idx) #{"message"}
+                      #(update-part % (ci) {"type" "output_text" "text" "" "annotations" []}
                                     (fn [p] (update p "text" str (s "delta")))))
 
          "response.output_text.done"
          (if-let [text (s "text")]
-           (update-item acc idx #{"message"}
-                        #(update-part % ci {"type" "output_text" "text" "" "annotations" []}
+           (update-item acc (idx) #{"message"}
+                        #(update-part % (ci) {"type" "output_text" "text" "" "annotations" []}
                                       (fn [p] (assoc p "text" text))))
            acc)
 
          "response.refusal.delta"
-         (update-item acc idx #{"message"}
-                      #(update-part % ci {"type" "refusal" "refusal" ""}
+         (update-item acc (idx) #{"message"}
+                      #(update-part % (ci) {"type" "refusal" "refusal" ""}
                                     (fn [p] (update p "refusal" str (s "delta")))))
 
          "response.refusal.done"
          (if-let [refusal (s "refusal")]
-           (update-item acc idx #{"message"}
-                        #(update-part % ci {"type" "refusal" "refusal" ""}
+           (update-item acc (idx) #{"message"}
+                        #(update-part % (ci) {"type" "refusal" "refusal" ""}
                                       (fn [p] (assoc p "refusal" refusal))))
            acc)
 
          "response.function_call_arguments.delta"
-         (update-item acc idx #{"function_call"} #(update % "arguments" str (s "delta")))
+         (update-item acc (idx) #{"function_call"} #(update % "arguments" str (s "delta")))
 
          "response.function_call_arguments.done"
          (if-let [args (s "arguments")]
-           (update-item acc idx #{"function_call"} #(assoc % "arguments" args))
+           (update-item acc (idx) #{"function_call"} #(assoc % "arguments" args))
            acc)
 
          acc)))))
@@ -1200,9 +1434,18 @@
 
 (declare accumulate-delta)
 
+(defn- entry-index
+  "The \"index\" of the entry at position pos of an accumulated list; an
+   entry without one counts by its position."
+  [pos entry]
+  (let [i (when (map? entry) (get entry "index"))] (if (integer? i) i pos)))
+
 (defn- merge-indexed-entry
   "One entry of an indexed list delta (e.g. tool_calls): merged into the
-   entry at its \"index\", or appended when there is none yet."
+   entry with the same \"index\", or put in index order when there is none
+   yet. DIVERGENCE: _deltas.py uses the index as a list position, so entries
+   that arrive out of order, or whose indexes have a gap, are fused or torn
+   apart there."
   [v entry]
   (let [bad (fn [msg] (ex-info (str "tools.agents.openai/accumulate-chat-completion-chunk: " msg)
                                {:type :tools.agents.openai/invalid-response :status nil :body nil}))]
@@ -1211,12 +1454,15 @@
     (let [i (get entry "index")]
       (when-not (and (integer? i) (not (neg? i)))
         (throw (bad (str "list delta entry has no non-negative integer \"index\": " (pr-str entry)))))
-      (if (< i (count v))
-        (let [existing (nth v i)]
-          (when-not (map? existing)
-            (throw (bad (str "list entry at index " i " is not an object"))))
-          (assoc v i (accumulate-delta existing entry)))
-        (conj v entry)))))
+      (let [indexes (map-indexed entry-index v)
+            pos     (first (keep-indexed (fn [p x] (when (= i x) p)) indexes))]
+        (if (nil? pos)
+          (let [[before after] (split-at (count (take-while #(< % i) indexes)) v)]
+            (-> (vec before) (conj entry) (into after)))
+          (let [existing (nth v pos)]
+            (when-not (map? existing)
+              (throw (bad (str "list entry at index " i " is not an object"))))
+            (assoc v pos (accumulate-delta existing entry))))))))
 
 (defn- accumulate-delta
   "_deltas.py `accumulate_delta`: merge a delta object into acc. An absent or
@@ -1291,7 +1537,7 @@
      - choices are merged by \"index\" into a vector sorted by index. The
        delta merges into \"message\" (`accumulate_delta`): role and other
        scalars set once, content and refusal concatenated, tool_calls merged
-       by their own \"index\" (id, type and function.name set, then
+       by their own \"index\" in any arrival order and kept in index order (id, type and function.name set, then
        function.arguments concatenated); a truthy finish_reason replaces;
        logprobs.content / .refusal arrays are appended;
      - \"usage\" and \"system_fingerprint\" are taken from every chunk, so the

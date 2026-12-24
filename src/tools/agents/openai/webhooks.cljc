@@ -18,10 +18,15 @@
    (`v1,<b64>` or bare `<b64>`; any match accepts). A `whsec_`-prefixed secret
    is base64-decoded; any other secret is used as its raw UTF-8 bytes.
 
+   DIVERGENCE: a secret without key bytes never verifies anything. The SDK
+   accepts \"\" and a bare `whsec_` (and decodes leniently), but an empty HMAC
+   key is known to everybody, so anybody could sign. Here a blank one counts as not
+   given and a `whsec_` remainder must be strict, non-empty base64.
+
    Errors (ex-info, :type in ex-data):
-     :tools.agents.openai/missing-webhook-secret           no :secret, no client secret, no env var (SDK ValueError)
+     :tools.agents.openai/missing-webhook-secret           no :secret, no client secret, no env var, or each of them blank (SDK ValueError)
      :tools.agents.openai/missing-webhook-header           header absent, :header in ex-data (SDK ValueError)
-     :tools.agents.openai/invalid-webhook-secret           `whsec_` remainder is not base64 (SDK binascii.Error)
+     :tools.agents.openai/invalid-webhook-secret           `whsec_` remainder is empty or not strict base64 (SDK binascii.Error)
      :tools.agents.openai/invalid-webhook-signature-error  bad timestamp format, too old, too new,
                                                            or no signature matches (SDK InvalidWebhookSignatureError)"
   (:require [clojure.string :as str]
@@ -35,21 +40,17 @@
   (throw (ex-info (str "tools.agents.openai.webhooks/verify-signature: " msg) (merge {:type type} data))))
 
 (defn resolve-webhook-secret
-  "Explicit :secret (an explicit \"\" is kept, as in the SDK) >
-   (:webhook-secret (:client opts)) > OPENAI_WEBHOOK_SECRET > throw
-   :tools.agents.openai/missing-webhook-secret. :client is an optional
+  "Explicit :secret > (:webhook-secret (:client opts)) >
+   OPENAI_WEBHOOK_SECRET > throw :tools.agents.openai/missing-webhook-secret.
+   A blank String at any step counts as not given. :client is an optional
    tools.agents.openai/client record (the SDK's client-level
    `webhook_secret`). getenv-fn is injected for tests."
   [opts getenv-fn]
-  (let [s  (:secret opts)
-        cs (:webhook-secret (:client opts))]
-    (cond
-      (some? s) s
-      (some? cs) cs
-      (some? (getenv-fn "OPENAI_WEBHOOK_SECRET")) (getenv-fn "OPENAI_WEBHOOK_SECRET")
-      :else (fail! :tools.agents.openai/missing-webhook-secret
-                   (str "The webhook secret must either be set using the env var, "
-                        "OPENAI_WEBHOOK_SECRET, or passed as :secret")))))
+  (or (some #(when-not (str/blank? %) %)
+            [(:secret opts) (:webhook-secret (:client opts)) (getenv-fn "OPENAI_WEBHOOK_SECRET")])
+      (fail! :tools.agents.openai/missing-webhook-secret
+             (str "The webhook secret must either be set using the env var, "
+                  "OPENAI_WEBHOOK_SECRET, or passed as :secret"))))
 
 (defn- required-header [headers k]
   (let [v (oai/header-value headers k)]
@@ -64,17 +65,17 @@
   (when-let [[_ t] (re-matches #"\s*([+-]?\d+(?:_\d+)*)\s*" s)]
     (parse-long (str/replace (str/replace t "_" "") #"^\+" ""))))
 
-(defn- secret-key-bytes ^bytes [^String secret]
+(defn- secret-key-bytes
+  "The HMAC key of secret, never empty (see the ns docstring)."
+  ^bytes [^String secret]
   (let [raw (if (str/starts-with? secret "whsec_")
-              (try
-                (.decode (java.util.Base64/getMimeDecoder) (subs secret 6))
-                (catch IllegalArgumentException _
+              (or (oai/decode-base64 (subs secret 6))
                   (fail! :tools.agents.openai/invalid-webhook-secret
-                         "webhook secret after whsec_ is not valid base64")))
+                         "webhook secret after whsec_ is not valid base64"))
               (.getBytes secret "UTF-8"))]
-    ;; SecretKeySpec rejects an empty key; Python's hmac accepts b"". HMAC
-    ;; zero-pads keys to the 64-byte block, so 64 zero bytes is the same key.
-    (if (zero? (alength ^bytes raw)) (byte-array 64) raw)))
+    (when (zero? (alength ^bytes raw))
+      (fail! :tools.agents.openai/invalid-webhook-secret "webhook secret has no key bytes"))
+    raw))
 
 (defn- payload-bytes ^bytes [payload]
   (if (string? payload) (.getBytes ^String payload "UTF-8") payload))
@@ -97,7 +98,7 @@
 
    headers: map, keys matched case-insensitively (strings or keywords).
    opts:
-     :secret     webhook secret; falls back to :client's :webhook-secret,
+     :secret     webhook secret (a blank one counts as not given); falls back to :client's :webhook-secret,
                  then OPENAI_WEBHOOK_SECRET
      :client     optional tools.agents.openai/client record
      :tolerance  seconds, default 300, applied to both too-old and too-new
@@ -113,9 +114,10 @@
                               "Invalid webhook timestamp format"))
          now       (long (or (:now-s opts) (quot (System/currentTimeMillis) 1000)))
          tolerance (long (or (:tolerance opts) default-tolerance-s))]
-     (when (> (- now ts) tolerance)
+     ;; ts is not authenticated yet and may be any long: -' and +' promote.
+     (when (> (-' now ts) tolerance)
        (fail! :tools.agents.openai/invalid-webhook-signature-error "Webhook timestamp is too old"))
-     (when (> ts (+ now tolerance))
+     (when (> ts (+' now tolerance))
        (fail! :tools.agents.openai/invalid-webhook-signature-error "Webhook timestamp is too new"))
      (let [expected (.getBytes ^String (compute-signature payload id-hdr ts-hdr secret) "UTF-8")
            sigs     (->> (str/split sig-hdr #"\s+")

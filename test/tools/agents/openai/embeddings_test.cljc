@@ -52,6 +52,23 @@
   ;; explicit format: SDK returns the object untouched, even when empty
   (is (= {"data" []} (emb/parse-response {"encoding_format" "float"} {"data" []}))))
 
+(deftest what-is-no-embedding-is-invalid-response
+  (doseq [s ["a" "***" "AACAPw" "AACAPw=" "AACAPw==\n" "AACAPwAA" "AAA=" 42 nil]]
+    (testing (pr-str s)
+      (let [type-of (fn [f] (:type (ex-data (try (f) nil (catch Exception e e)))))]
+        (is (= :tools.agents.openai/invalid-response (type-of #(emb/decode-embedding-base64 s))))
+        (is (= :tools.agents.openai/invalid-response
+               (type-of #(emb/parse-response {} {"data" [{"embedding" [0.5]} {"embedding" s}]})))
+            "in a response"))))
+  (doseq [entry [1 nil "x" [] {} {"embedding" {}}]]
+    (testing (pr-str entry)
+      (is (= :tools.agents.openai/invalid-response
+             (:type (ex-data (try (emb/parse-response {} {"data" [entry]}) nil (catch Exception e e)))))))))
+
+(deftest decode-embedding-base64-keeps-special-floats
+  (is (= [##Inf ##-Inf] (emb/decode-embedding-base64 (encode-f32le [Float/POSITIVE_INFINITY Float/NEGATIVE_INFINITY]))))
+  (is (Double/isNaN (first (emb/decode-embedding-base64 (encode-f32le [Float/NaN]))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Mock server
 ;; ---------------------------------------------------------------------------
