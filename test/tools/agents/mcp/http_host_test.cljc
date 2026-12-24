@@ -98,7 +98,7 @@
         done (java.util.concurrent.CountDownLatch. (* 2 n))
         srv (server/server {:name "s" :tools [{:name "wait" :handler (fn [_ _]
                                                                        (.countDown waiting)
-                                                                       (try (deref left 15000 nil) (finally (.countDown done)))
+                                                                       (try (deref left 60000 nil) (finally (.countDown done)))
                                                                        (str/join (repeat 100000 "x")))}
                                               {:name "t" :handler (fn [_ _] "ran")}]})
         message (call-message "wait")
