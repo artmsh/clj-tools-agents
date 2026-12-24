@@ -326,6 +326,8 @@
       (not (every? (fn [[kind v]] (and (= :ok kind) (map? v))) read-back)) "output is not one JSON object per message"
       (some #(re-find #"[\r\n]" %) texts) "a line end inside a message"
       (:silent e) (when (seq texts) "an answer to a notification")
+      ;; which of two equal keys counts is open, and so whether there is an id
+      (and (= :duplicate-key (:class e)) (empty? texts)) nil
       (not= 1 (count responses)) (str (count responses) " responses")
       (contains? (last messages) "method") "a notification after the response"
       :else (judge-response e (last messages)))))
