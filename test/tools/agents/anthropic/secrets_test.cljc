@@ -6,6 +6,7 @@
             [clojure.test :refer [deftest is testing]]
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.agents :as ma]
+            [tools.agents.anthropic.batches :as batches]
             [tools.agents.anthropic.credentials :as creds]
             [tools.agents.token :as token]))
 
@@ -228,3 +229,43 @@
         (is (= [:tools.agents.anthropic.error/token-exchange 200] ((juxt :type :status) (ex-data e))))
         (is (str/includes? (str (ex-message e)) (str (count body) " bytes")))
         (is (not (leaks? e "ATSECRET")))))))
+
+;; ---------------------------------------------------------------------------
+;; Path ids
+;; ---------------------------------------------------------------------------
+
+(def ^:private path-id-args
+  '#{agent-id environment-id session-id vault-id credential-id message-batch-id model-id})
+
+(defn- id-positions
+  "[var args i] for every position i at which a public function takes a path
+   id, with args that are otherwise good."
+  [client]
+  (for [ns-sym '[tools.agents.anthropic tools.agents.anthropic.agents tools.agents.anthropic.batches]
+        v      (vals (ns-publics ns-sym))
+        :let   [arglist (first (sort-by count (filter #(some path-id-args %) (:arglists (meta v)))))]
+        :when  arglist
+        i      (range (count arglist))
+        :when  (path-id-args (nth arglist i))]
+    [v (mapv #(cond (= 'client %) client (path-id-args %) "id_1" :else {}) arglist) i]))
+
+(deftest no-path-id-may-name-another-resource
+  (is batches/batches-retrieve)
+  (let [[http requests] (recorder ok)
+        positions (id-positions (a/client {:api-key "k" :http http :base-url "https://x.example"}))]
+    (is (<= 38 (count positions)))
+    (doseq [[v args i] positions
+            bad        ["." ".." "" nil 5]]
+      (let [e (thrown #(let [r (apply v (assoc args i bad))] (when (seq? r) (doall r))))]
+        (is (= :tools.agents.anthropic.error/invalid-argument (err-type e)) (str v " argument " i ": " (pr-str bad)))))
+    (is (= [] @requests))))
+
+(deftest an-odd-path-id-stays-one-segment
+  (let [[http requests] (recorder ok)
+        client (a/client {:api-key "k" :http http :base-url "https://x.example"})]
+    (doseq [id ["..." "../x" "a/b?c#d" "%2e%2e" "a b"]]
+      (ma/sessions-retrieve client id)
+      (a/models-retrieve client id)
+      (batches/batches-retrieve client id))
+    (doseq [{:keys [url]} @requests]
+      (is (re-matches #"https://x\.example/v1/(sessions|models|messages/batches)/[^/?#]+" url)))))
