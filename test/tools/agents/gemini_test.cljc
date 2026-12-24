@@ -513,3 +513,7 @@
     (let [{:keys [http]} (recording-http (fn [_] {:status 200 :headers {} :body 42}))
           e (binding [g/*sleep-fn* (fn [_])] (thrown #(g/generate-content-stream (fake-client http) "m" {})))]
       (is (= :tools.agents.gemini/api-connection-error (:type (ex-data e)))))))
+
+(deftest the-backoff-never-passes-its-maximum
+  (doseq [n [6 7 53 54 63 64 1000 1000000000]]
+    (is (= 60000 (g/retry-delay-ms n (constantly 0.0))) (str n))))
