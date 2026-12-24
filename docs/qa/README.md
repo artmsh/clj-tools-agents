@@ -135,6 +135,7 @@ Decisions made where the documents, the code and the vendors' SDKs disagreed. Mi
 | R116 | nil as `:http` or `:json` put on a client with `assoc` means the built-in one, in all four clients; in the options of the constructor it is `invalid-options`. |
 | R117 | A `user_oauth` refresh counts as ended only when it ended with a token: a caller that saw one running which then failed gets its error, never the token it wanted replaced. |
 | R118 | MCP: an encoded header value is strictly the Base64 of UTF-8 text, else `invalid-base64` and 400; missing padding is accepted. |
+| R124 | The Anthropic `refresh_token` grant takes any 2xx answer with a usable token, as the exchange does (R85), so that a 201 with a rotated token does not lose the login. |
 
 ## Open
 

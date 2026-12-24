@@ -315,8 +315,9 @@ On POSIX a symlink or any group/other permission bit is refused
 - Response: `access_token` required; `expires_in` defaults to 3600;
   `refresh_token` replaces the stored one when present (rotation); one that is
   no usable string makes the reply an error and the file stays as it was.
-  Non-200 is an error. A refresh is posted once, also on a 401: the refresh
-  token may be used up by then.
+  Any 2xx with a usable token is a success, as for the exchange; another status
+  is an error. A refresh is posted once, also on a 401: the refresh token may be
+  used up by then.
 - Once it has begun, a refresh, POST and write-back together, runs to its end
   on a daemon thread of its own, within the exchange timeout. A caller that is
   interrupted gets its `InterruptedException` at once; every other caller of the
