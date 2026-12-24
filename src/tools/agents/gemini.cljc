@@ -506,6 +506,25 @@
       (let [status (:status response)]
         (and (not (two-xx? status)) (retryable-status? status)))))
 
+(defn- exchange!
+  "One exchange through the client's :http fn (default
+   tools.agents.http/request!), with the client's timeouts. A request that
+   tools.agents.http cannot build is no connection failure, and sending it
+   again cannot help: it becomes an error of this namespace, which the retry
+   loop does not retry. No value is shown."
+  [client fn-name req]
+  (try
+    ((or (:http client) http/request!) (http/with-timeouts req client))
+    (catch clojure.lang.ExceptionInfo e
+      (let [{:keys [type problem header option]} (ex-data e)
+            msg (str "tools.agents.gemini/" fn-name ": " (ex-message e))]
+        (cond
+          (not= :tools.agents.http/invalid-request type) (throw e)
+          option           (invalid-options! fn-name option "cannot be used: nil or a positive number of milliseconds")
+          (= :url problem) (invalid-options! fn-name :base-url "does not give a URL that can be requested")
+          :else (throw (ex-info msg (cond-> {:type :tools.agents.gemini/invalid-request}
+                                      header (assoc :header header)))))))))
+
 (defn- send-json!
   "Shared transport for every resource method: build headers, encode the
    request map (nil sends no body), send it to url with :method/:query,
@@ -529,11 +548,10 @@
       ;; the try: a token fetch failure is not a connection failure.
       :prepare         (fn [_] (request-headers fn-name client))
       :attempt         (fn [[headers _]]
-                         ((or (:http client) http/request!)
-                          (http/with-timeouts (cond-> {:method method :url url :headers headers}
-                                                (some? query)    (assoc :query query)
-                                                (some? body-str) (assoc :body body-str))
-                                              client)))
+                         (exchange! client fn-name
+                                    (cond-> {:method method :url url :headers headers}
+                                      (some? query)    (assoc :query query)
+                                      (some? body-str) (assoc :body body-str))))
       :rethrow?        own-error?
       :unauthorized?   unauthorized?
       :on-unauthorized (invalidate-fn client)
@@ -733,9 +751,8 @@
                                              (throw (connection-error fn-name error retries-taken))
                                              response))}))]
     (stream/open-event-stream
-     {:request       {:method :post :url url :body body-str}
-      :send!         (fn [req] ((or (:http client) http/request!)
-                                (http/with-timeouts (assoc req :headers @headers) client)))
+     {:request       (http/with-timeouts {:method :post :url url :body body-str} client)
+      :send!         (fn [req] (exchange! client fn-name (assoc req :headers @headers)))
       :open!         open!
       :on-error      (fn [{:keys [status body]}]
                        (throw (http-status-error codec fn-name status body @retries)))

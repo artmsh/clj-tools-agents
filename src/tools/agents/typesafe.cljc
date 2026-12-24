@@ -300,6 +300,27 @@
 (defn- endpoint-url [base-url path]
   (str (if (str/ends-with? base-url "/") (subs base-url 0 (dec (count base-url))) base-url) path))
 
+(defn- exchange!
+  "One exchange through the client's :http fn (default
+   tools.agents.http/request!), with the client's timeouts. A request that
+   tools.agents.http cannot build is no connection failure, and sending it
+   again cannot help: it becomes an error of this namespace, which the retry
+   loop does not retry. No value is shown."
+  [client fn-name req]
+  (try
+    ((or (:http client) http/request!) (http/with-timeouts req client))
+    (catch clojure.lang.ExceptionInfo e
+      (let [{:keys [type problem header option]} (ex-data e)
+            msg (str "tools.agents.typesafe/" fn-name ": " (ex-message e))]
+        (cond
+          (not= :tools.agents.http/invalid-request type) (throw e)
+          option           (invalid-options! fn-name option "cannot be used: nil or a positive number of milliseconds")
+          (= :url problem) (invalid-options! fn-name :base-url "does not give a URL that can be requested")
+          (= "authorization" header)
+          (throw (ex-info msg {:type :tools.agents.typesafe/invalid-credentials :header header}))
+          :else (throw (ex-info msg (cond-> {:type :tools.agents.typesafe/invalid-request}
+                                      header (assoc :header header)))))))))
+
 (defn request!
   "One logical request: encode :body once, then attempt through the client's
    :http (default tools.agents.http/request!), retrying 429/529 and transport
@@ -319,7 +340,10 @@
    :tools.agents.typesafe/api-connection-error when no response arrived,
    :tools.agents.typesafe/json-parse-error on a malformed 2xx body (not
    retried), :tools.agents.typesafe/missing-credentials for a client map
-   without :api-key."
+   without :api-key. What cannot be sent throws before any I/O and is never
+   retried: :invalid-credentials for the key, :invalid-options for the
+   :base-url, a timeout or :max-retries, :invalid-request with the name in
+   :header for another header."
   ([client req] (request! client "request!" req))
   ([client fn-name {:keys [method path body headers] :or {method :post}}]
    (let [label    (str "tools.agents.typesafe/" fn-name)
@@ -338,12 +362,8 @@
      (retry/with-retries
       {:max-retries (resolve-max-retries fn-name client)
        :attempt     (fn [_]
-                      ((or (:http client) http/request!)
-                       (cond-> (http/with-timeouts {:method method
-                                                    :url url
-                                                    :headers hdrs}
-                                                   client)
-                         body-str (assoc :body body-str))))
+                      (exchange! client fn-name (cond-> {:method method :url url :headers hdrs}
+                                                  body-str (assoc :body body-str))))
        :rethrow?    own-error?
        :retryable?  (fn [{:keys [error response]}]
                       (or (some? error) (retryable-status? (:status response))))
