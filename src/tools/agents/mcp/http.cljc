@@ -804,6 +804,60 @@
       {:status 500 :headers {"Content-Type" "application/json"}
        :body (mcp/write-json (mcp/error-response nil mcp/internal-error (mcp/throwable-text e)))})))
 
+(def default-max-body-bytes
+  "Default `:max-body-bytes` of `serve!`: 64 MiB."
+  67108864)
+
+(defn- validate-max-body-bytes! [n]
+  (when-not (and (pos-int? n) (<= n Integer/MAX_VALUE))
+    (throw (ex-info (str "tools.agents.mcp.http/serve!: :max-body-bytes must be a positive integer up to "
+                         Integer/MAX_VALUE ", got: " (pr-str n))
+                    {:type :tools.agents.mcp.error/invalid-options :option :max-body-bytes}))))
+
+(defn- double-limit
+  "How much of a body is taken from the wire at most. A client reads the 413
+   only once its own body is gone, so what is over the limit is read and
+   thrown away, but not for ever."
+  [max-body-bytes]
+  (int (min (* 2 max-body-bytes) (- Integer/MAX_VALUE 8))))
+
+(defn- too-large-response [max-body-bytes]
+  {:status 413 :headers json-headers
+   :body (mcp/write-json (mcp/error-response nil mcp/invalid-request
+                                             (str "The request body is larger than " max-body-bytes " bytes")))})
+
+(defn- body-text
+  "The body as a String, or nil when it is longer than the limit."
+  [^java.io.InputStream in max-body-bytes]
+  (if in
+    (let [all (double-limit max-body-bytes)
+          bs (.readNBytes in (int (min (inc max-body-bytes) all)))]
+      (if (<= (alength bs) max-body-bytes)
+        (String. bs "UTF-8")
+        (let [buffer (byte-array 8192)]
+          (loop [left (- all (alength bs))]
+            (when (pos? left)
+              (let [n (.read in buffer 0 (int (min left 8192)))]
+                (when (pos? n) (recur (- left n))))))
+          nil)))
+    ""))
+
+(defn- handler-executor
+  "One virtual thread per request, so that a slow handler or client costs
+   next to nothing and no number of them keeps the others waiting. A JDK
+   before 21 has none (hence the reflection): 200 threads at most there."
+  ^java.util.concurrent.ExecutorService []
+  (try
+    (.invoke (.getMethod java.util.concurrent.Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
+             nil (object-array 0))
+    (catch NoSuchMethodException _
+      (doto (java.util.concurrent.ThreadPoolExecutor.
+             200 200 60 java.util.concurrent.TimeUnit/SECONDS
+             (java.util.concurrent.LinkedBlockingQueue.)
+             (reify java.util.concurrent.ThreadFactory
+               (newThread [_ r] (doto (Thread. ^Runnable r) (.setDaemon true)))))
+        (.allowCoreThreadTimeOut true)))))
+
 (defn serve!
   "Bind an HTTP endpoint and host `handle-http` on it. Zero external
    dependencies on either runtime: JVM Clojure uses the JDK's built-in
@@ -813,8 +867,17 @@
    Binds 127.0.0.1 by default: the spec SHOULDs localhost-only for a local
    server, because binding 0.0.0.0 exposes it to the network. `:port` 0 (the
    default) asks the OS for a free port. Returns {:port <bound port>
-   :server <the runtime's server object> :stop! (fn [])}; `:stop!` returns
-   once the port is released.
+   :server <the runtime's server object> :stop! (fn [])}.
+
+   HANDLERS RUN IN PARALLEL, each request on a virtual thread of its own (on
+   a JDK before 21: at most 200 threads), so state they share has to be an
+   atom or the like. `:stop!` interrupts the ones that still run, returns
+   once the port is released, and may be called again.
+
+   `:max-body-bytes` (default 64 MiB) limits a request body; a longer one is
+   answered with 413 and a JSON-RPC error, and no handler runs. More than
+   twice the limit is not read: Babashka's httpkit answers it with a 413 in
+   plain text, the JDK's server closes the connection after its answer.
 
    `:path` defaults to \"/mcp\"; other paths answer 404. The JDK
    prefix-matches it (\"/mcp/x\" is still served), httpkit is matched
@@ -822,11 +885,17 @@
    on both runtimes, so the stream ends with the acknowledgment rather than
    staying open. Options are otherwise `handle-http`'s."
   ([srv] (serve! srv nil))
-  ([srv {:keys [port host path allowed-origins tools-by-name]
-         :or {port 0 host "127.0.0.1" path "/mcp"}
+  ([srv {:keys [port host path allowed-origins tools-by-name max-body-bytes]
+         :or {port 0 host "127.0.0.1" path "/mcp" max-body-bytes default-max-body-bytes}
          :as options}]
    (validate-origins-option! "serve!" options)
-   (let [opts {:allowed-origins allowed-origins :tools-by-name tools-by-name}]
+   (validate-max-body-bytes! max-body-bytes)
+   (let [opts {:allowed-origins allowed-origins :tools-by-name tools-by-name}
+         respond (fn [method headers body]
+                   (if-let [text (body-text body max-body-bytes)]
+                     (host-request srv method headers text opts)
+                     (too-large-response max-body-bytes)))
+         executor (handler-executor)]
      ;; each branch has a let of its own, which clj-kondo would like merged into the outer one
      #?(:bb
         #_{:clj-kondo/ignore [:redundant-let]}
@@ -835,34 +904,40 @@
                         (if (not= path (:uri req))
                           {:status 404 :headers {"Content-Type" "text/plain"} :body "Not Found"}
                           (let [{:keys [status headers body]}
-                                (host-request srv (name (:request-method req)) (:headers req)
-                                              (if-let [b (:body req)] (slurp b) "") opts)]
+                                (respond (name (:request-method req)) (:headers req) (:body req))]
                             {:status status
                              :headers (into {} (map (fn [[k v]] [(str k) (str v)])) headers)
                              :body (or body "")})))
-                      {:ip host :port port :legacy-return-value? false})]
+                      {:ip host :port port :legacy-return-value? false
+                       :worker-pool executor :max-body (double-limit max-body-bytes)})
+              stop (delay @(hk/server-stop! server) (.shutdownNow executor) nil)]
           {:port (hk/server-port server)
            :server server
-           :stop! (fn [] @(hk/server-stop! server) nil)})
+           :stop! (fn [] @stop)})
         :clj
         #_{:clj-kondo/ignore [:redundant-let]}
         (let [server (com.sun.net.httpserver.HttpServer/create
-                      (java.net.InetSocketAddress. ^String host (int port)) 0)]
+                      (java.net.InetSocketAddress. ^String host (int port)) 0)
+              stop (delay (.stop server 0) (.shutdownNow executor) nil)]
           (.createContext
            server ^String path
            (reify com.sun.net.httpserver.HttpHandler
              (handle [_ exchange]
-               (let [hs (into {} (map (fn [[k v]] [k (first v)])
-                                      (.getRequestHeaders exchange)))
-                     {:keys [status headers body]}
-                     (host-request srv (.getRequestMethod exchange) hs
-                                   (slurp (.getRequestBody exchange)) opts)
-                     ^String text (or body "")
-                     out (.getBytes text "UTF-8")]
-                 (doseq [[k v] headers] (.set (.getResponseHeaders exchange) (str k) (str v)))
-                 (.sendResponseHeaders exchange (int status) (long (alength out)))
-                 (with-open [os (.getResponseBody exchange)] (.write os out))))))
+               ;; Closing the exchange, also when the client is gone or :stop!
+               ;; interrupts, releases its connection.
+               (with-open [exchange exchange]
+                 (let [;; a header sent twice agrees with no single value
+                       hs (into {} (map (fn [[k v]] [k (str/join "," v)]))
+                                (.getRequestHeaders exchange))
+                       {:keys [status headers body]}
+                       (respond (.getRequestMethod exchange) hs (.getRequestBody exchange))
+                       ^String text (or body "")
+                       out (.getBytes text "UTF-8")]
+                   (doseq [[k v] headers] (.set (.getResponseHeaders exchange) (str k) (str v)))
+                   (.sendResponseHeaders exchange (int status) (long (alength out)))
+                   (with-open [os (.getResponseBody exchange)] (.write os out)))))))
+          (.setExecutor server executor)
           (.start server)
           {:port (.getPort (.getAddress server))
            :server server
-           :stop! (fn [] (.stop server 0))})))))
+           :stop! (fn [] @stop)})))))
