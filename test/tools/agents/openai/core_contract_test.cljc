@@ -195,7 +195,7 @@
                    src   (creds/workload-identity-source
                           {:identity-provider-id "idp" :service-account-id "sa" :token-exchange-url "https://auth_MARKER/token"
                            :provider {:token-type :jwt :get-token (fn [] (when (= 2 (swap! asked inc)) (throw (Error. "retried"))) "subject")}})]
-               (oai/responses-create (oai/client {:credential-source src}) {}))]
+               (oai/responses-create (oai/client {:credential-source src :base-url "http://127.0.0.1:1/v1"}) {}))]
            ["an authorization header of the caller" :tools.agents.openai/invalid-credentials
             #(oai/request! (built-in) {:path "/x" :headers {"authorization" "Bearer MARKER\n"}})]]]
     (testing what

@@ -370,7 +370,7 @@ found by name: `test/tools/agents/<suite>_test.cljc` and every `*_test.clj[c]` u
 tests fails, and so does a `deftest` in a file with another name, a suite that ran fewer tests than it has, and a
 test file that changes `clojure.test`.
 
-The suites are hermetic — mock servers and in-process loopbacks only, no outbound network. Independent of the
+The suites are hermetic — mock servers and loopback only; the runner points any other request at a closed port. Independent of the
 shell's environment: tests that exercise env fallback inject the lookup, so an exported `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `*_BASE_URL` etc. changes no outcome. `check.sh` goes further and
 passes none of them on; it also sets a temporary `HOME`. Live tests run only under an explicit
