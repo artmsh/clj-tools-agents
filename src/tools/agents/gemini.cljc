@@ -548,10 +548,11 @@
       ;; the try: a token fetch failure is not a connection failure.
       :prepare         (fn [_] (request-headers fn-name client))
       :attempt         (fn [[headers _]]
-                         (exchange! client fn-name
-                                    (cond-> {:method method :url url :headers headers}
-                                      (some? query)    (assoc :query query)
-                                      (some? body-str) (assoc :body body-str))))
+                         (-> (exchange! client fn-name
+                                        (cond-> {:method method :url url :headers headers}
+                                          (some? query)    (assoc :query query)
+                                          (some? body-str) (assoc :body body-str)))
+                             (update :body http/string-body)))
       :rethrow?        own-error?
       :unauthorized?   unauthorized?
       :on-unauthorized (invalidate-fn client)
@@ -890,10 +891,13 @@
    Arities: [] -> nil, [acc] -> acc, [acc chunk] -> acc, so it works with
    reduce (init nil) and transduce. Throws the same typed ex-info as the
    stream on an error chunk ({\"error\" {...}}), so a fixture reduced
-   without the transport still fails loudly."
+   without the transport still fails loudly, and
+   :tools.agents.gemini/json-parse-error on a chunk that is no map."
   ([] nil)
   ([acc] acc)
   ([acc chunk]
+   (when-not (map? chunk)
+     (wrong-shape! "accumulate-chunk" "the chunk is not a JSON object"))
    (when (error-chunk? chunk)
      (throw (stream-error "accumulate-chunk" chunk nil nil)))
    (let [acc       (or acc {})

@@ -362,8 +362,9 @@
      (retry/with-retries
       {:max-retries (resolve-max-retries fn-name client)
        :attempt     (fn [_]
-                      (exchange! client fn-name (cond-> {:method method :url url :headers hdrs}
-                                                  body-str (assoc :body body-str))))
+                      (-> (exchange! client fn-name (cond-> {:method method :url url :headers hdrs}
+                                                      body-str (assoc :body body-str)))
+                          (update :body http/string-body)))
        :rethrow?    own-error?
        :retryable?  (fn [{:keys [error response]}]
                       (or (some? error) (retryable-status? (:status response))))

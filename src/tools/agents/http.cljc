@@ -518,6 +518,19 @@
                                (.getName (class body)))
                           {:type :tools.agents.http/invalid-response}))))
 
+(defn string-body
+  "The body of an `:as :string` response as a String, or nil when it has none.
+   `stream-body`'s counterpart: an injected request fn may return a byte[]
+   (UTF-8) instead; anything else throws :tools.agents.http/invalid-response."
+  ^String [body]
+  (cond
+    (nil? body)    nil
+    (string? body) body
+    (bytes? body)  (String. ^bytes body "UTF-8")
+    :else (throw (ex-info (str "tools.agents.http/string-body: unsupported :as :string body "
+                               (.getName (class body)))
+                          {:type :tools.agents.http/invalid-response}))))
+
 (defn error-body
   "The body of a response to an `:as :stream` request that will not be
    streamed, a non-2xx one for example, as a UTF-8 String. Closes the body.

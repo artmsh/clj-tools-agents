@@ -426,3 +426,8 @@
       (finally (stop!))))
   (is (= :tools.agents.http/invalid-request
          (:type (ex-data (thrown #(http/client {:connect-timeout-ms Long/MAX_VALUE})))))))
+
+(deftest string-body-coerces-injected-bodies
+  (is (= [nil "" "ö" "ö"] (map http/string-body [nil "" "ö" (.getBytes "ö" "UTF-8")])))
+  (doseq [body [42 {} (http/stream-body "x")]]
+    (is (= :tools.agents.http/invalid-response (:type (ex-data (thrown #(http/string-body body))))))))
