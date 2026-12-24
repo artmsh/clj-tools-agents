@@ -201,7 +201,7 @@
         (let [[asked] (outcome srv (request method params caps))]
           (is (= ["input_required" "s1" ["k"]] [(get asked "resultType") (get asked "requestState") (keys (get asked "inputRequests"))])))
         (testing "state and answers arrive as they were sent, also changed ones and unknown keys"
-          (doseq [[state answers] [["s1" {"k" {"roots" []}}] ["changed" {"other" 5}] ["s1" {}]]]
+          (doseq [[state answers] [["s1" {"k" {"roots" []}}] ["changed" {"other" 5}] ["s1" {}] ["s1" "text"] ["s1" [1 {"k" 2}]]]]
             (is (= (pr-str [state answers])
                    (text (first (outcome srv (request method (assoc params "requestState" state "inputResponses" answers) caps))))))))))))
 

@@ -99,8 +99,8 @@ Successful result shape:
 ```
 
 Whatever a provider call throws, an `Error` such as `StackOverflowError` too, is
-captured instead of aborting multi-provider flows. Only an interruption
-propagates: interrupting the thread that waits in `parallel` or `fuse` also
+captured instead of aborting multi-provider flows. Only an interruption of the
+caller propagates: interrupting the thread that waits in `parallel` or `fuse` also
 stops the provider calls that still run.
 
 ```clojure

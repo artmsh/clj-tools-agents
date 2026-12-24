@@ -17,6 +17,11 @@
 (deftest a-tool-result-always-has-content
   (doseq [[returned expected]
           [[{} {"content" [] "resultType" "complete"}]
+           [nil {"content" [] "resultType" "complete"}]
+           ["hi" {"content" [(mcp/text "hi")] "resultType" "complete"}]
+           [5 {"content" [(mcp/text "5")] "resultType" "complete"}]
+           [[] {"content" [] "resultType" "complete"}]
+           [[(mcp/text "x") (mcp/image "b" "image/png")] {"content" [(mcp/text "x") (mcp/image "b" "image/png")] "resultType" "complete"}]
            [{"structuredContent" {"a" 1}} {"content" [] "structuredContent" {"a" 1} "resultType" "complete"}]
            [{"resultType" "complete" "isError" true} {"content" [] "isError" true "resultType" "complete"}]
            [{"content" [(mcp/text "x")]} {"content" [(mcp/text "x")] "resultType" "complete"}]
@@ -74,6 +79,14 @@
              [{} {"values" []}]
              [nil {"values" []}]]]
       (is (= [expected 1] (complete returned params))))
+    (testing "100 values are all sent, one more is told of, in every shape"
+      (doseq [[n total more?] [[100 100 false] [101 101 true]]
+              shape [vec #(map identity %) #(array-map "values" (vec %)) #(array-map "values" (map identity %))]
+              :let [[{:strs [values hasMore] :as completion} calls] (complete (shape (map str (range n))) params)]]
+        (is (= [(map str (range 100)) 1] [values calls]))
+        ;; a completion map of 100 is sent as the hook made it, without a total
+        (is (= [total more?] [(get completion "total" 100) (boolean hasMore)]))))
+    (is (= [-32603 1] (complete 5 params)) "a number is no completion")
     (doseq [bad [{} {"ref" ref} {"argument" argument} {"ref" "p" "argument" argument} {"ref" ref "argument" "a"}
                  {"ref" ref "argument" {"name" "a"}} {"ref" ref "argument" {"name" 1 "value" ""}} {"ref" ref "argument" {"name" "a" "value" 5}}]]
       (is (= [-32602 0] (complete ["x"] bad)) (pr-str bad)))))

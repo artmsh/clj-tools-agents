@@ -300,6 +300,10 @@
 (defn- endpoint-url [base-url path]
   (str (if (str/ends-with? base-url "/") (subs base-url 0 (dec (count base-url))) base-url) path))
 
+(defn- invalid-path! [fn-name problem]
+  (throw (ex-info (str "tools.agents.typesafe/" fn-name ": the :path " problem)
+                  {:type :tools.agents.typesafe/invalid-request})))
+
 (defn- exchange!
   "One exchange through the client's :http fn (default
    tools.agents.http/request!), with the client's timeouts. A request that
@@ -315,7 +319,9 @@
         (cond
           (not= :tools.agents.http/invalid-request type) (throw e)
           option           (invalid-options! fn-name option "cannot be used: nil or a positive number of milliseconds")
-          (= :url problem) (invalid-options! fn-name :base-url "does not give a URL that can be requested")
+          (and (= :url problem) (not (http/absolute-http-url? (:base-url client))))
+          (invalid-options! fn-name :base-url "is not an absolute http(s) URL")
+          (= :url problem) (invalid-path! fn-name "does not give a URL that can be requested")
           (= "authorization" header)
           (throw (ex-info msg {:type :tools.agents.typesafe/invalid-credentials :header header}))
           :else (throw (ex-info msg (cond-> {:type :tools.agents.typesafe/invalid-request}
@@ -331,7 +337,8 @@
 
    req:
      :method   :get | :post | ... (default :post)
-     :path     appended to :base-url, e.g. \"/v1/systemone\"
+     :path     appended to :base-url, e.g. \"/v1/systemone\"; one that does
+               not begin with \"/\" is :invalid-request
      :body     JSON value; content-type application/json is sent only with one
      :headers  extra headers, merged over the client's :headers
 
@@ -343,7 +350,7 @@
    without :api-key. What cannot be sent throws before any I/O and is never
    retried: :invalid-credentials for the key, :invalid-options for the
    :base-url, a timeout or :max-retries, :invalid-request with the name in
-   :header for another header."
+   :header for another header, or without one for :path."
   ([client req] (request! client "request!" req))
   ([client fn-name {:keys [method path body headers] :or {method :post}}]
    (let [label    (str "tools.agents.typesafe/" fn-name)
@@ -351,6 +358,7 @@
                     (throw (ex-info (str label ": client has no :api-key — build it via tools.agents.typesafe/client")
                                     {:type :tools.agents.typesafe/missing-credentials})))
          _        (check-credential! fn-name "the :api-key" (:api-key client))
+         _        (some->> (validate/path-problem path) (invalid-path! fn-name))
          codec    (client-codec client)
          body-str (when (some? body) ((:write codec) body))
          hdrs     (merge (cond-> {"authorization" (str "Bearer " (:api-key client))

@@ -80,6 +80,14 @@
                       (nil? (loopback-problem url)))
           "must use https, or http to a loopback host"))))
 
+(defn path-problem
+  "Can path be appended to a base URL? Without the \"/\", \"@host/x\" or
+   \".host/x\" would turn a bare base URL into one of another host, and the
+   credential would go there."
+  [path]
+  (when-not (and (string? path) (str/starts-with? path "/"))
+    "must be a string that begins with \"/\""))
+
 (defn path-id-problem
   "Can id be one segment of a URL path? An empty one would address the
    collection, and \".\" or \"..\" its parent once a proxy normalises the path.

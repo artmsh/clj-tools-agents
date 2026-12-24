@@ -128,7 +128,7 @@ reads `HTTP 422 body.questions.x.criteria: Field required`.
 | no key | `:tools.agents.typesafe/missing-credentials` |
 | a key that is blank or cannot be sent in a header, such as one ending in a line break; it is not shown | `:tools.agents.typesafe/invalid-credentials` |
 | bad `:http`, `:json`, `:base-url` or timeout, `:max-retries` NaN, infinite or beyond a long (`:option` in `ex-data`) | `:tools.agents.typesafe/invalid-options` |
-| another header that cannot be sent (its name in `:header`) | `:tools.agents.typesafe/invalid-request` |
+| another header that cannot be sent (its name in `:header`); a `:path` of `request!` that does not begin with `/` or cannot be part of a URL | `:tools.agents.typesafe/invalid-request` |
 
 The last three are thrown before any I/O, have only the keys named here, and are
 never retried.

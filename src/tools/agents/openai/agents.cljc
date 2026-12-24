@@ -443,7 +443,7 @@
                          (let [text (get block "text")]
                            (when-not (string? text)
                              (throw (ex-info (str "tools.agents.openai.agents/items-output-text: \"output_text\" "
-                                                   "content block has a non-string \"text\" value: " (pr-str text))
+                                                   "content block has a non-string \"text\" value: " (oai/in-short text))
                                               {:type :tools.agents.openai/invalid-content-shape :status nil :body nil})))
                            (conj acc text))
                          acc))
@@ -492,6 +492,11 @@
   [turn]
   (contains? finished-turn-statuses (get turn "status")))
 
+(defn- shown
+  "x for a message: a String as it is, else as `tools.agents.openai/in-short`."
+  [x]
+  (if (string? x) x (oai/in-short x)))
+
 (defn- turn-failure
   "The ex-info for a root turn that ended `kind` (:failed or :cancelled),
    shared by `await-root-turn` and `poll-root-turn` so both throw the same
@@ -500,7 +505,7 @@
    :event). `head` starts the message after `label`."
   [label kind head turn extra]
   (case kind
-    :failed    (ex-info (str label ": " head (some->> (get-in turn ["error" "message"]) (str ": ")))
+    :failed    (ex-info (str label ": " head (some->> (get-in turn ["error" "message"]) shown (str ": ")))
                         (merge {:type :tools.agents.openai/turn-failed :status nil :body nil
                                 :turn turn :error (get turn "error")}
                                extra))
@@ -628,7 +633,7 @@
           (fn [{:keys [turn]}] (or (turn-finished? turn) (contains? poll-return-statuses (get turn "status"))))
           (fn [{:keys [latest turn]}]
             (ex-info (str label ": session " session-id " has no settled root turn after " timeout-ms
-                          " ms (last seen " (pr-str (get latest "id")) " " (pr-str (get latest "status")) ")")
+                          " ms (last seen " (oai/in-short (get latest "id")) " " (oai/in-short (get latest "status")) ")")
                      {:type :tools.agents.openai/poll-timeout :status nil :body nil
                       :turn turn :timeout-ms timeout-ms})))]
      (case (get turn "status")
@@ -881,12 +886,12 @@
 
       (= "agent.session.failed" t)
       (fail :tools.agents.openai/session-failed
-            (str t (some->> (get-in event ["session" "error"]) (str ": ")))
+            (str t (some->> (get-in event ["session" "error"]) shown (str ": ")))
             {:error (get-in event ["session" "error"])})
 
       (= "agent.session.environment.failed" t)
       (fail :tools.agents.openai/session-failed
-            (str t (some->> (get-in event ["environment" "error" "message"]) (str ": ")))
+            (str t (some->> (get-in event ["environment" "error" "message"]) shown (str ": ")))
             {:error (get-in event ["environment" "error"])})
 
       (and (= "agent.session.turn.failed" t) (root-turn-finished? event))
