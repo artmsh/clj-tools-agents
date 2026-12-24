@@ -827,9 +827,10 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- refresh-access-token!
-  "One refresh_token POST. Returns {:token :expires-at-s :refresh-token}
-   where :refresh-token is the rotated one when the response carries it,
-   else the one sent. old-access-token is only scrubbed from errors."
+  "One refresh_token POST. Any 2xx with a usable token is a success: the token
+   sent is used up by then. Returns {:token :expires-at-s :refresh-token}
+   where :refresh-token is the rotated one when the response carries it, else
+   the one sent. old-access-token is only scrubbed from errors."
   [{:keys [base-url refresh-token old-access-token client-id http-fn timeout-ms now-ms]}]
   (let [url     (str base-url token-endpoint)
         secrets [refresh-token old-access-token]
@@ -859,7 +860,7 @@
                        {:status status :request-id request-id}))
     (let [text   (String. ^bytes bs "UTF-8")
           parsed (try {:ok ((:read json-codec) text)} (catch Exception _ {:invalid true}))]
-      (when (not= 200 status)
+      (when-not (and status (<= 200 status 299))
         (let [redacted (redact-body (if (:invalid parsed) text (:ok parsed)) secrets)]
           (exchange-error! (str "user_oauth refresh failed (HTTP " status "): " (pr-str redacted))
                            {:status status :body redacted :request-id request-id})))
@@ -962,12 +963,13 @@
 (defn- fetch-user-oauth
   "_providers.py:509-617: the token of the credentials file, or of a refresh
    when that is due (stored-login). One refresh runs at a time and every
-   caller joins it. One that has ended after its callers were interrupted has
-   left its result in the file: that is used, also when force? is true, which
-   was meant for the token before it."
+   caller joins it, also in its error. One that has ended with a token after
+   its callers were interrupted has left it in the file: that is used, also
+   when force? is true, which was meant for the token before it."
   [{:keys [refresh] :as ctx} force?]
   (let [begun @refresh
-        ended (when (and begun (realized? begun)) begun)
+        ;; It may end at any moment after it was read, so a failed one is met here too.
+        ended (when (and begun (realized? begun) (contains? @begun :value)) begun)
         take! (fn [p]
                 (let [{:keys [value error]} @p]
                   (compare-and-set! refresh p nil)

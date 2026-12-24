@@ -338,12 +338,30 @@
       (is (= "AT1" (eventually #(try (token/token! src) (catch clojure.lang.ExceptionInfo _ nil)))))
       (is (= "RT1" (stored dir "refresh_token"))))))
 
+(deftest refresh-that-ends-while-a-caller-looks-at-it ; C1, R117
+  ;; The caller has read the promise of a running refresh, which ends before it
+  ;; asks whether it has. An atom that still holds the ended one looks the same.
+  (let [failure (ex-info "refresh failed" {:type :tools.agents.anthropic.error/token-exchange})
+        fetch   (fn [ended force?]
+                  (let [[http requests] (recorder (fn [_] (json-reply {"access_token" "AT1" "expires_in" 600})))
+                        dir     (profile-dir oauth-config (assoc expired-creds "expires_at" 99999999999))
+                        refresh (atom (doto (promise) (deliver ended)))
+                        call    #(#'creds/fetch-user-oauth {:credentials-file (profile-file dir "credentials") :profile "default"
+                                                            :config oauth-config :now-ms (constantly 0) :refresh refresh :http-fn http
+                                                            :base-url "https://x.example" :timeout-ms 1000}
+                                                           force?)]
+                    [(try (:token (call)) (catch Exception e e)) (count @requests) @refresh]))]
+    (doseq [force? [true false]]
+      (is (= [failure 0 nil] (fetch {:error failure} force?)) "its error, not the token that was to be replaced")
+      (is (= ["OLDACCESSSECRET" 0 nil] (fetch {:value {:token "AT0"}} force?)) "what the file holds after a good one"))))
+
 (deftest refresh-is-not-begun-for-an-interrupted-caller ; C1, R81
-  (let [[http requests] (recorder (fn [_] (json-reply {})))
-        src (default-source (profile-dir oauth-config expired-creds) http)]
+  (let [posted (promise)
+        src    (default-source (profile-dir oauth-config expired-creds) (fn [_] (deliver posted true) (json-reply {})))]
     (.interrupt (Thread/currentThread))
     (is (instance? InterruptedException (try (token/token! src) (catch Exception e e) (finally (Thread/interrupted)))))
-    (is (= [] @requests))))
+    ;; A refresh posts on a thread of its own, after the caller has gone.
+    (is (= :nothing (deref posted 500 :nothing)))))
 
 (deftest interruption-does-not-cost-the-login ; R24
   (testing "between the exchange and the write-back: the new token is stored"
@@ -421,6 +439,21 @@
       (is (= [:tools.agents.anthropic.error/api-connection []] [(err-type error) requests]) (str op " " error)))
     (let [{:keys [error requests]} (run [(json-reply {"status" "idle"})] {} #(call (assoc % :json nil)))]
       (is (= [nil 1] [error (count requests)]) op))))
+
+(deftest token-is-taken-from-any-2xx-answer ; R85, R124
+  (doseq [status [200 201 202 299]
+          config [(oidc-config) oauth-config]
+          :let [reply (fn [body] (constantly (assoc (json-reply body) :status status)))]]
+    (testing (str status " " (get-in config ["authentication" "type"]))
+      (let [dir (profile-dir config expired-creds)
+            src (default-source dir (reply {"access_token" "NEW" "refresh_token" "ROTATED" "expires_in" 600}))]
+        (is (= "NEW" (try (token/token! src) (catch Exception e (ex-message e)))))
+        (is (= "NEW" (stored dir "access_token")))
+        (when (= config oauth-config)
+          (is (= "ROTATED" (stored dir "refresh_token")) "a used refresh token must not stay")))
+      (let [e (thrown #(token/token! (default-source (profile-dir config expired-creds) (reply "{\"access_token\":\"NEWSECRET"))))]
+        (is (= [:tools.agents.anthropic.error/token-exchange status] ((juxt :type :status) (ex-data e))))
+        (is (not (leaks? e "NEWSECRET")) "a success that cannot be used is not quoted")))))
 
 (deftest token-is-taken-from-a-2xx-answer-only ; C8, R85
   (doseq [status [nil 100 199 300 302 304 399]

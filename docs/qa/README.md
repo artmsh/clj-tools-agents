@@ -46,7 +46,7 @@ Decisions made where the documents, the code and the vendors' SDKs disagreed. Mi
 | R15 | Anthropic: `:api-key` with `:auth-token` is allowed and the key wins. |
 | R16 | Anthropic: a cleartext base URL with only the default profile throws `profile`; errors of the default profile file are swallowed. |
 | R17 | Keyword conversion: a response key that would not survive the round trip stays a string; two spellings of one field, or a namespaced keyword, in a request throw `invalid-argument`. |
-| R18, R58 | `await-resumed` looks back to the previous idle or terminal status. With another end the history counts as part of the awaited turn. A user event that starts work after the last idle means waiting; an interrupt does not. |
+| R18, R58, R119 | `await-resumed` looks back to the previous idle or terminal status. With another end the history counts as part of the awaited turn. A user event that starts work after the last idle means waiting; an interrupt does not. At a `requires_action` only a tool result or confirmation does: with a message, sent before or after that idle, the idle is returned, so that the caller learns which calls to answer. |
 | R19 | A caller's `anthropic-beta` header is joined with the flags the library needs. |
 | R20 | `await-idle` returns the event on `requires_action`. |
 | R21 | A 2xx token reply that cannot be used is described, never quoted; another status shows the documented fields and 256 characters. |
@@ -133,9 +133,11 @@ Decisions made where the documents, the code and the vendors' SDKs disagreed. Mi
 | R114 | The test runner lets no request leave the machine unless a `*_LIVE` variable is 1, also when a suite is started directly. A test on the built-in transport names a loopback base URL. |
 | R115 | MCP: a `:log!` value JSON cannot hold is the tool's own failure on stdio, and a 500 with -32603 over HTTP, where notifications are written with the response. Accepted limit. |
 | R116 | nil as `:http` or `:json` put on a client with `assoc` means the built-in one, in all four clients; in the options of the constructor it is `invalid-options`. |
+| R117 | A `user_oauth` refresh counts as ended only when it ended with a token: a caller that saw one running which then failed gets its error, never the token it wanted replaced. |
 | R118 | MCP: an encoded header value is strictly the Base64 of UTF-8 text, else `invalid-base64` and 400; missing padding is accepted. |
 | R120 | A JSON number of more than 4,300 digits, those of fraction and exponent included, is a parse error in linear time, and the message does not quote it. Written numbers have no limit. |
 | R121 | `schema/object` takes a sequence of `[name schema]` pairs as well as a map; two of one name are refused (R109). |
+| R124 | The Anthropic `refresh_token` grant takes any 2xx answer with a usable token, as the exchange does (R85), so that a 201 with a rotated token does not lose the login. |
 
 ## Open
 

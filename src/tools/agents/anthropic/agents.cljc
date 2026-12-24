@@ -1071,23 +1071,25 @@
   (contains? #{"session.status_idle" "session.status_terminated" "session.deleted"}
              (when (map? ev) (get ev "type"))))
 
-(defn- starts-work?
-  "A user event that a paused session answers with a new turn. An interrupt
-   does not start one."
-  [ev]
-  (let [t (when (map? ev) (get ev "type"))]
-    (and (string? t) (str/starts-with? t "user.") (not= t "user.interrupt"))))
+(def ^:private answer-types
+  #{"user.custom_tool_result" "user.tool_result" "user.tool_confirmation"})
 
-(defn- queued-work?
-  "ev starts work the server had not come to when it sent idle: its
-   \"processed_at\" is there and null (events-and-streaming.md; without the field
-   nothing is known). A message behind a requires_action idle does not count: it
-   stays queued until the calls are answered."
+(defn- resumes?
+  "ev is a user event that the session, paused at idle, takes up with a new
+   turn. An interrupt starts none. After a requires_action only an answer to a
+   call does: a message stays queued until the calls are answered."
   [idle ev]
-  (and (starts-work? ev)
-       (contains? ev "processed_at")
-       (nil? (get ev "processed_at"))
-       (not (and (= "requires_action" (stop-reason idle)) (= "user.message" (get ev "type"))))))
+  (let [t (when (map? ev) (get ev "type"))]
+    (if (= "requires_action" (stop-reason idle))
+      (contains? answer-types t)
+      (and (string? t) (str/starts-with? t "user.") (not= t "user.interrupt")))))
+
+(defn- queued?
+  "The server had not come to ev when it was listed: its \"processed_at\" is
+   there and null (events-and-streaming.md; without the field nothing is
+   known)."
+  [ev]
+  (and (map? ev) (contains? ev "processed_at") (nil? (get ev "processed_at"))))
 
 (defn resume-stream
   "Reconnect to a session without missing events — the docs' three steps:
@@ -1130,11 +1132,10 @@
    `session.status_idle`, `session.status_terminated` or `session.deleted`,
    and no user event that starts work (a message, a tool result, a
    confirmation; not an interrupt) follows an idle, or was sent before it and
-   is still queued (its \"processed_at\" is null; a message queued behind a
-   requires_action does not count, it waits for the answers). The stream is
-   closed and
-   `await-idle` runs over that turn, the history from just after the
-   previous idle or termination up to this one, so the event returns or
+   is still queued (its \"processed_at\" is null). At a requires_action only a
+   tool result or a confirmation starts work: a message, sent before or after
+   the idle, waits for the answers. The stream is closed and `await-idle`
+   runs over that turn, the history from just after the previous idle or termination up to this one, so the event returns or
    throws exactly as it would have live (a retries_exhausted idle throws
    turn-failed with the last `session.error` of the turn as :error, also
    when the session was rescheduled in between; a termination throws
@@ -1152,11 +1153,12 @@
    (let [history (vec history)
          end-i   (last-index settled-event? history)
          after   (subvec history (if end-i (inc end-i) 0))
-         settled (and end-i
+         end     (when end-i (nth history end-i))
+         settled (and end
                       (not-any? status-event? after)
-                      (not (and (= "session.status_idle" (get-in history [end-i "type"]))
-                                (or (some starts-work? after)
-                                    (some #(queued-work? (nth history end-i) %) history)))))
+                      (not (and (= "session.status_idle" (get end "type"))
+                                (or (some #(resumes? end %) after)
+                                    (some #(and (queued? %) (resumes? end %)) history)))))
          close!  #(when (satisfies? stream/EventStream stream) (stream/close! stream))]
      (if settled
        (let [previous (last-index settled-event? (subvec history 0 end-i))]

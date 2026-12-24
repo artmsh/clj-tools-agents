@@ -210,7 +210,9 @@
     (is (= [] @requests))))
 
 (deftest an-odd-path-id-stays-one-segment ; ANT-28
-  (let [[http requests] (recorder ok)
+  (let [[http requests] (recorder (constantly {:status 200 :headers {}
+                                               ;; Idle: the functions that wait for that do not wait.
+                                               :body "{\"id\":\"x\",\"status\":\"idle\",\"content\":[]}"}))
         client (a/client {:api-key "k" :http http :base-url "https://x.example"})
         call   (fn [[v args i] id]
                  (reset! requests [])
