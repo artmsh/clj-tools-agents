@@ -185,6 +185,10 @@
            ["a credential header" {} {:headers {"X-Api-Key" "SECRET\n"}} [:invalid-credentials nil "x-api-key"]]
            ["the other credential header" {} {:headers {"authorization" "SECRET\n"}} [:invalid-credentials nil "authorization"]]
            ["a method" {} {:method "GE T"} [:invalid-request nil nil]]
+           ;; R89: the base URL is blamed only when it is unusable by itself.
+           ["a path with a space" {} {:path "/v1/SECRET x"} [:invalid-request nil nil]]
+           ["a path with a bad escape" {:base-url "http://127.0.0.1:1/api/"} {:path "/v1/%zz"} [:invalid-request nil nil]]
+           ["both" {:base-url "http://127.0.0.1:1/a b"} {:path "/v1/a b"} [:invalid-options :base-url nil]]
            ["a timeout of the request" {} {:timeout-ms ##Inf} [:invalid-options :timeout-ms nil]]]]
     (testing what
       (let [slept (atom 0)
@@ -197,6 +201,14 @@
         (is (str/starts-with? (str (ex-message e)) "t: "))
         (is (= 0 @slept) "not retried")
         (is (not (leaks? e "SECRET")))))))
+
+(deftest path-that-does-not-begin-with-a-slash-is-refused ; R90
+  (doseq [path ["@evil.example/x" ".evil.example/x" ":80/x" "v1/x" "" " /v1/x" "https://evil.example/x" "?a=b" nil :v1 5]
+          base ["https://x.example" "https://x.example/"]
+          as   [:json :stream]]
+    (let [{:keys [error requests slept]} (run [(json-reply {})] {:base-url base} #(a/request! % "t" {:path path :as as}))]
+      (is (= [:tools.agents.anthropic.error/invalid-request [] []] [(err-type error) requests slept]) (pr-str base path))
+      (is (str/starts-with? (str (ex-message error)) "t: ")))))
 
 (deftest error-body-of-a-stream-has-to-end-in-time ; R75
   (doseq [[op call] {"messages-stream" #(a/messages-stream % {}) "events-stream" #(ma/sessions-events-stream % "s")}]
