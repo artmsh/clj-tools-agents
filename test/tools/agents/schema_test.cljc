@@ -54,6 +54,18 @@
       (is (str/includes? (str (some-> e ex-message)) (pr-str property)))))
   (is (= {"type" "string" :typo-key 1 "x" 2} (schema/string {:typo-key 1 "x" 2})) "one spelling each stays as it is"))
 
+(deftest properties-may-be-pairs ; R121
+  (let [pairs [[:a (schema/string)] ["b" (schema/integer)] ['c false]]
+        want  {"type" "object" "properties" {"a" {"type" "string"} "b" {"type" "integer"} "c" false}}]
+    (doseq [[what properties] {"vector" pairs "lazy seq" (map identity pairs) "seq of a map" (seq (into {} pairs))}]
+      (testing what
+        (is (= want (schema/object properties)))
+        (is (= (assoc want "required" ["a"] "title" "t") (schema/object properties [:a] {"title" "t"})))))
+    (is (= {"type" "object" "properties" {}} (schema/object []) (schema/object nil))))
+  (doseq [twice [[["a" (schema/string)] [:a (schema/integer)]] (list ["b" true] ["a" 1] ["a" 1]) (map vector ['a :x/a] [1 2])]]
+    (let [e (try (schema/object twice) nil (catch Throwable e e))]
+      (is (= {:type :tools.agents.schema/duplicate-property :property "a"} (ex-data e)) (str e)))))
+
 (deftest nested-arrays-enums-and-raw-schemas-compose
   (let [raw {"$ref" "#/$defs/Value" "x-custom" [false nil 0]}
         built (schema/object

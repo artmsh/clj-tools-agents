@@ -75,6 +75,22 @@
     (doto (Thread. (fn [] (deliver p (try (f) (catch Throwable t t))))) (.setDaemon true) (.start))
     (deref p 20000 :timeout)))
 
+(deftest a-number-of-a-megabyte-is-refused-at-once ; R120
+  (let [digits (str/join (repeat 1000000 "7"))
+        {:keys [port stop!]} (http/serve! srv)
+        code   (fn [body] (get-in (mcp/read-json body) ["error" "code"]))
+        ways   {"handle-http" #(http/handle-http srv {:request-method :post :headers (headers-for "echo") :body %})
+                "serve!"      #(transport/request! {:method :post :url (str "http://127.0.0.1:" port "/mcp") :headers (headers-for "echo") :body %})
+                "stdio"       #(hash-map :status 400 :body (over-stdio %))}]
+    (try
+      (doseq [[way send!] ways
+              line        [(call-line "1" "echo" (str "{\"v\":" digits "}")) (call-line digits "echo" "{}") (call-line "1" "echo" (str "{\"v\":-0." digits "e7}"))]]
+        (testing way
+          (let [{:keys [status body]} (deref (future (send! line)) 5000 {:status :too-slow})]
+            (is (= [400 -32700] [status (when body (code body))]))
+            (is (not (str/includes? (str body) "777"))))))
+      (finally (stop!)))))
+
 (deftest a-thousand-levels-are-read-and-no-more
   (let [{:keys [port stop!]} (http/serve! srv)
         over-socket (fn [line] (:body (transport/request! {:method :post :url (str "http://127.0.0.1:" port "/mcp")
