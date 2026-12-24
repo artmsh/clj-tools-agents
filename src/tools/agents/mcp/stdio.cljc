@@ -156,19 +156,28 @@
         (assoc res :response (send-response! conn r))
         res))))
 
+(defn- parse-line
+  "[message nil], or [nil throwable] for a line the codec cannot read. Catches
+   Throwable: nesting that exhausts the stack is a bad line too."
+  [conn line]
+  (try
+    [((:read (mcp/codec-of (:server conn))) line) nil]
+    (catch Throwable t [nil t])))
+
+(defn- answer-parse-error! [conn t]
+  (send-response! conn (mcp/error-response nil mcp/parse-error
+                                           (str "Parse error: " (mcp/throwable-text t))))
+  {:response nil :notifications [] :parse-error t})
+
 (defn handle-line!
   "Parse one line of the framing and dispatch it. A line that is not valid
-   JSON gets a -32700 response with a null id, which is the only case in
-   which a JSON-RPC error response may omit the id."
+   JSON gets a -32700 response without an `id` member: the id cannot be read,
+   and the MCP schema has no null id."
   [conn line]
-  (let [parsed (try
-                 [::ok ((:read (mcp/codec-of (:server conn))) line)]
-                 (catch Exception e [::bad e]))]
-    (if (= ::bad (first parsed))
-      (do ((:send! conn) (mcp/error-response nil mcp/parse-error
-                                             (str "Parse error: " (ex-message (second parsed)))))
-          {:response nil :notifications [] :parse-error (second parsed)})
-      (handle-message! conn (second parsed)))))
+  (let [[message bad] (parse-line conn line)]
+    (if bad
+      (answer-parse-error! conn bad)
+      (handle-message! conn message))))
 
 ;; ---------------------------------------------------------------------------
 ;; Legacy-handshake compatibility (opt-in)
@@ -203,12 +212,15 @@
    absent' guard would stamp nothing on exactly the requests that need it —
    and clobbering the whole map instead would silently drop
    `progressToken`, which `server/handle` correlates progress
-   notifications by."
+   notifications by.
+
+   For a request whose `params` and `_meta` are objects or absent (see
+   `server/envelope-error`)."
   [parsed]
   (update parsed "params"
           (fn [params]
             (let [params (or params {})
-                  m (get params "_meta" {})]
+                  m (or (get params "_meta") {})]
               (assoc params "_meta"
                      (cond-> m
                        (not (string? (get m mcp/meta-protocol-version)))
@@ -218,16 +230,12 @@
                        (assoc mcp/meta-client-caps {})))))))
 
 (defn handle-line-legacy!
-  "`handle-line!`, plus the three things a classic (pre-2026-07-28) client
+  "`handle-line!`, plus the two things a classic (pre-2026-07-28) client
    needs that revision 2026-07-28 removed:
 
      - `initialize` is answered locally with `legacy-initialize-response`
        rather than reaching `server/handle`, which has no method for it at
        all (SEP-2575 removed the handshake outright).
-     - `notifications/initialized` is swallowed: it is a notification (no
-       `id`), so no response is correct either way, but a legacy client
-       sends it unprompted and it would otherwise fall through to
-       `server/handle` and 32601.
      - `ping` gets an empty result. `server/handle` has no `\"ping\"`
        method — the stateless revision has no session to keep alive — but a
        legacy client's keepalive MUST get a prompt response or it may drop
@@ -237,31 +245,29 @@
 
    Every other request is stamped with `legacy-stamp-meta` (the required
    `_meta` a legacy client never sends) and handed to `handle-message!`
-   exactly as `handle-line!` would."
+   exactly as `handle-line!` would. Notifications, `notifications/initialized`
+   among them, and messages of the wrong shape go there as they are: the first
+   get no answer, the second the same errors as from `handle-line!`."
   [conn line]
   (let [srv (:server conn)
-        parsed (try [::ok ((:read (mcp/codec-of srv)) line)] (catch Exception e [::bad e]))]
+        [message bad] (parse-line conn line)]
     (cond
-      (= ::bad (first parsed))
-      (do ((:send! conn) (mcp/error-response nil mcp/parse-error
-                                             (str "Parse error: " (ex-message (second parsed)))))
-          {:response nil :notifications [] :parse-error (second parsed)})
+      bad
+      (answer-parse-error! conn bad)
 
-      (= "initialize" (get (second parsed) "method"))
-      (let [resp (legacy-initialize-response srv (get (second parsed) "id") (second parsed))]
-        ((:send! conn) resp)
-        {:response resp :notifications []})
+      (or (server/envelope-error message) (mcp/notification? message))
+      (handle-message! conn message)
 
-      (= "notifications/initialized" (get (second parsed) "method"))
-      {:response nil :notifications []}
+      (= "initialize" (get message "method"))
+      {:response (send-response! conn (legacy-initialize-response srv (get message "id") message))
+       :notifications []}
 
-      (= "ping" (get (second parsed) "method"))
-      (let [resp {"jsonrpc" mcp/jsonrpc-version "id" (get (second parsed) "id") "result" {}}]
-        ((:send! conn) resp)
-        {:response resp :notifications []})
+      (= "ping" (get message "method"))
+      {:response (send-response! conn {"jsonrpc" mcp/jsonrpc-version "id" (get message "id") "result" {}})
+       :notifications []}
 
       :else
-      (handle-message! conn (legacy-stamp-meta (second parsed))))))
+      (handle-message! conn (legacy-stamp-meta message)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Server loop

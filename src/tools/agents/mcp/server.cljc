@@ -351,16 +351,65 @@
   (let [m (mcp/params-meta request)
         pv (get m mcp/meta-protocol-version)
         caps (get m mcp/meta-client-caps)
-        lvl (get m mcp/meta-log-level)]
+        lvl (get m mcp/meta-log-level)
+        token (get m mcp/meta-progress-token)]
     (when-not (string? pv)
       (mcp/invalid-params!
-       (str "Missing or invalid " mcp/meta-protocol-version " in request _meta")))
+       (str "Missing or invalid " mcp/meta-protocol-version " in request _meta"
+            (when (= "initialize" (get request "method"))
+              (str ". This server speaks revision " mcp/latest-protocol-version
+                   ", which has no initialize: send server/discover")))))
     (when-not (map? caps)
       (mcp/invalid-params!
        (str "Missing or invalid " mcp/meta-client-caps " in request _meta")))
     (when (and (some? lvl) (not (contains? (set mcp/logging-levels) lvl)))
       (mcp/invalid-params! (str "Invalid " mcp/meta-log-level ": " (pr-str lvl))))
+    (when-not (or (nil? token) (string? token) (number? token))
+      (mcp/invalid-params! "Invalid progressToken: it must be a string or a number"))
     pv))
+
+(defn envelope-error
+  "The JSON-RPC error response a decoded message deserves for its shape
+   alone, or nil: is it an object with a usable id, jsonrpc 2.0, a method, and
+   params and _meta that are objects? nil also for a notification (a method
+   and no id), malformed or not, because a notification gets no answer. The
+   response has no id when the message has none that can be used."
+  [message]
+  (let [id (when (map? message) (get message "id"))
+        params (when (map? message) (get message "params"))]
+    (cond
+      (not (map? message))
+      (mcp/error-response nil mcp/invalid-request "Request must be a JSON object")
+
+      (not (contains? message "id"))
+      (when-not (string? (get message "method"))
+        (mcp/error-response nil mcp/invalid-request "Request must carry an \"id\" and a string \"method\""))
+
+      (not (mcp/request-id? id))
+      (mcp/error-response nil mcp/invalid-request "The \"id\" of a request must be a string or a number")
+
+      (not= mcp/jsonrpc-version (get message "jsonrpc"))
+      (mcp/error-response id mcp/invalid-request "Unsupported \"jsonrpc\" version")
+
+      (not (string? (get message "method")))
+      (mcp/error-response id mcp/invalid-request "Request must carry a string \"method\"")
+
+      (not (or (nil? params) (map? params)))
+      (mcp/error-response id mcp/invalid-params "\"params\" must be an object")
+
+      (not (or (nil? (get params "_meta")) (map? (get params "_meta"))))
+      (mcp/error-response id mcp/invalid-params "\"_meta\" must be an object"))))
+
+(defn message-error
+  "`envelope-error`, and for a request also the -32602 for required `_meta`
+   fields that are missing or of the wrong type. An HTTP host checks this
+   before it compares the headers with the body."
+  [message]
+  (or (envelope-error message)
+      (when (mcp/request? message)
+        (try (validate-request-meta! message) nil
+             (catch clojure.lang.ExceptionInfo e
+               (mcp/error-ex->response (get message "id") e))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Handler context
@@ -378,7 +427,7 @@
     {:server srv
      :request request
      :method (get request "method")
-     :params (get request "params" {})
+     :params (or (get request "params") {})
      :meta m
      :protocol-version (get m mcp/meta-protocol-version)
      :client-capabilities (get m mcp/meta-client-caps)
@@ -453,13 +502,23 @@
           (mcp/require-capabilities! caps required)))))
   res)
 
+(defn- arguments-of
+  "The `arguments` of a call, {} when there are none. Their fields are not
+   checked against the input schema."
+  [params]
+  (let [arguments (get params "arguments" {})]
+    (when-not (map? arguments)
+      (mcp/invalid-params! "\"arguments\" must be an object"))
+    arguments))
+
 (defn- handle-tools-call [srv ctx params]
   (let [tool-name (get params "name")
-        tool (get (:tools-by-name srv) tool-name)]
-    (when-not tool
-      (mcp/not-found! (str "Unknown tool: " (pr-str tool-name))))
+        tool (get (:tools-by-name srv) tool-name)
+        _ (when-not tool
+            (mcp/not-found! (str "Unknown tool: " (pr-str tool-name))))
+        arguments (arguments-of params)]
     (->> (try
-           ((:handler tool) ctx (get params "arguments" {}))
+           ((:handler tool) ctx arguments)
            ;; Throwable: a failed :pre or an endless recursion is a failure of
            ;; the tool too, and must not end the server.
            (catch Throwable e
@@ -534,7 +593,7 @@
         prompt (get (:prompts-by-name srv) prompt-name)]
     (when-not prompt
       (mcp/not-found! (str "Unknown prompt: " (pr-str prompt-name))))
-    (let [args (get params "arguments" {})]
+    (let [args (arguments-of params)]
       (doseq [a (:arguments prompt)]
         (when (and (:required a) (not (contains? args (:name a))))
           (mcp/invalid-params! (str "Missing required prompt argument: " (:name a)))))
@@ -637,18 +696,11 @@
   ([srv message {:keys [emit!]}]
    (let [collected (atom [])
          emit (fn [n] (swap! collected conj n) (when emit! (emit! n)) n)
-         done (fn [response] {:response response :notifications @collected})]
+         done (fn [response] {:response response :notifications @collected})
+         error (message-error message)]
      (cond
-       (not (map? message))
-       (done (mcp/error-response nil mcp/invalid-request "Request must be a JSON object"))
-
-       (and (contains? message "jsonrpc") (not= mcp/jsonrpc-version (get message "jsonrpc")))
-       (done (mcp/error-response (get message "id") mcp/invalid-request
-                                 "Unsupported \"jsonrpc\" version"))
-
-       (not (string? (get message "method")))
-       (done (mcp/error-response (get message "id") mcp/invalid-request
-                                 "Request must carry a string \"method\""))
+       error
+       (done error)
 
        (mcp/notification? message)
        (merge (done nil) (dissoc (handle-notification srv message) :notifications))
@@ -656,9 +708,9 @@
        :else
        (let [id (get message "id")
              method (get message "method")
-             params (get message "params" {})]
+             params (or (get message "params") {})]
          (try
-           (let [pv (validate-request-meta! message)]
+           (let [pv (mcp/protocol-version message)]
              (when-not (contains? (set mcp/supported-protocol-versions) pv)
                ;; Not `error!`: -32022's data shape is fixed by the schema and
                ;; is what a probing client reads to pick a version.

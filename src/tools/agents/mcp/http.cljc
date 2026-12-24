@@ -334,6 +334,23 @@
                                      " does not match body value " (pr-str name-body))))))
     true))
 
+(defn- validate-notification-headers!
+  "Header/body agreement for a notification. This revision defines no headers
+   for a notification POST, so an absent one is accepted; one that says
+   something else than the body is not."
+  [headers message]
+  (let [h (lower-keys headers)
+        method (get h "mcp-method")
+        pv (get h "mcp-protocol-version")
+        params (get message "params")
+        pv-body (when (map? params) (get-in params ["_meta" mcp/meta-protocol-version]))]
+    (when (and method (not= method (get message "method")))
+      (mcp/header-mismatch! (str "Header mismatch: Mcp-Method " (pr-str method)
+                                 " does not match body value " (pr-str (get message "method")))))
+    (when (and pv pv-body (not= pv pv-body))
+      (mcp/header-mismatch! (str "Header mismatch: MCP-Protocol-Version " (pr-str pv)
+                                 " does not match body value " (pr-str pv-body))))))
+
 (defn validate-param-headers!
   "Validate the `Mcp-Param-*` headers of a `tools/call` against the tool's
    `x-mcp-header` annotations and the call's own arguments. A conforming
@@ -407,6 +424,10 @@
    a `subscriptions/listen` and the host should now hold the stream open and
    keep writing `sse-event`s to it.
 
+   A body is checked in this order: is it a well-formed request (-32700,
+   -32600, -32602), do the headers agree with it (-32020), is its protocol
+   version supported (-32022).
+
    Options:
      :allowed-origins  a set, or a predicate. Servers MUST validate `Origin`
                        to prevent DNS rebinding; an invalid one is 403. An
@@ -434,50 +455,61 @@
                                          "The MCP endpoint accepts POST only"))}
 
        :else
-       (let [parsed (try [::ok ((:read codec) body)] (catch Exception e [::bad e]))]
-         (if (= ::bad (first parsed))
-           (error-http codec nil mcp/parse-error (str "Parse error: " (ex-message (second parsed))) nil)
-           (let [message (second parsed)
-                 id (when (map? message) (get message "id"))]
-             (if (mcp/notification? message)
-               ;; A notification the server accepts gets 202 and no body.
-               {:status 202 :headers {} :body ""}
-               (try
-                 (validate-headers! headers message)
-                 (validate-param-headers! headers message
-                                          (get tools-by-name (get-in message ["params" "name"])))
-                 (let [{:keys [response notifications subscription]} (server/handle srv message)]
-                   (cond
-                     subscription
-                     {:status 200 :headers sse-headers
-                      :body (str/join (map #(sse-event srv %) notifications))
-                      :subscription subscription}
+       (let [[message bad] (try [((:read codec) body) nil] (catch Throwable t [nil t]))
+             id (when (map? message) (get message "id"))
+             error (when-not bad (server/message-error message))]
+         (try
+           (cond
+             bad
+             (error-http codec nil mcp/parse-error (str "Parse error: " (mcp/throwable-text bad)) nil)
 
-                     (seq notifications)
-                     ;; Request-scoped notifications precede the final
-                     ;; response on that request's own stream, and the
-                     ;; response terminates it.
-                     {:status 200 :headers sse-headers
-                      :body (str (str/join (map #(sse-event srv %) notifications)) (sse-event srv response))}
+             error
+             {:status (error-code->status (get-in error ["error" "code"]))
+              :headers json-headers
+              :body (write error)}
 
-                     :else
-                     {:status (if (mcp/error-response? response)
-                                (error-code->status (get-in response ["error" "code"]))
-                                200)
-                      :headers json-headers
-                      :body (write response)}))
-                 (catch Throwable e
-                   (let [d (ex-data e)]
-                     (if (= :tools.agents.mcp.error/protocol (:type d))
-                       (error-http codec id (:code d) (or (:message d) (ex-message e)) (:data d))
-                       ;; `handle` answers whatever a handler throws, so this is
-                       ;; a result JSON cannot hold. The message is not shown: it
-                       ;; may quote the value. The built-in codec writes it, as
-                       ;; the server's own may be what failed.
-                       {:status 500 :headers json-headers
-                        :body (mcp/write-json
-                               (mcp/error-response id mcp/internal-error
-                                                   "Internal error: the result cannot be encoded as JSON"))}))))))))))))
+             ;; A notification the server accepts gets 202 and no body.
+             (mcp/notification? message)
+             (do (validate-notification-headers! headers message)
+                 {:status 202 :headers {} :body ""})
+
+             :else
+             (do
+               (validate-headers! headers message)
+               (validate-param-headers! headers message
+                                        (get tools-by-name (get-in message ["params" "name"])))
+               (let [{:keys [response notifications subscription]} (server/handle srv message)]
+                 (cond
+                   subscription
+                   {:status 200 :headers sse-headers
+                    :body (str/join (map #(sse-event srv %) notifications))
+                    :subscription subscription}
+
+                   (seq notifications)
+                   ;; Request-scoped notifications precede the final
+                   ;; response on that request's own stream, and the
+                   ;; response terminates it.
+                   {:status 200 :headers sse-headers
+                    :body (str (str/join (map #(sse-event srv %) notifications)) (sse-event srv response))}
+
+                   :else
+                   {:status (if (mcp/error-response? response)
+                              (error-code->status (get-in response ["error" "code"]))
+                              200)
+                    :headers json-headers
+                    :body (write response)}))))
+           (catch Throwable e
+             (let [d (ex-data e)]
+               (if (= :tools.agents.mcp.error/protocol (:type d))
+                 (error-http codec id (:code d) (or (:message d) (ex-message e)) (:data d))
+                 ;; `handle` answers whatever a handler throws, so this is
+                 ;; a result JSON cannot hold. The message is not shown: it
+                 ;; may quote the value. The built-in codec writes it, as
+                 ;; the server's own may be what failed.
+                 {:status 500 :headers json-headers
+                  :body (mcp/write-json
+                         (mcp/error-response id mcp/internal-error
+                                             "Internal error: the result cannot be encoded as JSON"))})))))))))
 
 (defn- response-to?
   "True when `m` is the JSON-RPC response to request `msg`."

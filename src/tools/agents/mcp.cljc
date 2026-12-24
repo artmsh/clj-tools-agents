@@ -223,6 +223,12 @@
            "id" id
            "error" (prune {"code" code "message" message "data" data})})))
 
+(defn request-id?
+  "Can x be the id of a request? The schema types RequestId as string or
+   number; an answer to anything else carries no id at all."
+  [x]
+  (or (string? x) (number? x)))
+
 (defn request? [m] (and (map? m) (contains? m "method") (contains? m "id")))
 (defn notification? [m] (and (map? m) (contains? m "method") (not (contains? m "id"))))
 (defn error-response? [m] (and (map? m) (contains? m "error")))
