@@ -67,7 +67,9 @@
     (let [queued (fn [type at] (assoc (event "u" type) "processed_at" at))]
       (doseq [[ev reason expected]
               [[(queued "user.message" nil) "end_turn" [:returned "x" nil false]]
-               [(queued "user.custom_tool_result" nil) "requires_action" [:returned "x" nil false]]
+               [(queued "user.tool_confirmation" nil) "requires_action" [:returned "x" nil false]]
+               ;; It stays queued until the calls are answered: waiting would never end.
+               [(queued "user.message" nil) "requires_action" [:returned "i1" nil true]]
                [(queued "user.message" "2026-10-20T00:00:00Z") "end_turn" [:returned "i1" nil true]]
                [(event "u" "user.message") "end_turn" [:returned "i1" nil true]]
                [(queued "user.interrupt" nil) "end_turn" [:returned "i1" nil true]]]]
