@@ -37,6 +37,7 @@
             [tools.agents.retry :as retry]
             [tools.agents.stream :as stream]
             [tools.agents.token :as token]
+            [tools.agents.validate :as validate]
             [tools.agents.anthropic.credentials :as credentials]))
 
 (def default-base-url "https://api.anthropic.com")
@@ -125,6 +126,15 @@
 ;; Credentials / client construction
 ;; ---------------------------------------------------------------------------
 
+(defn- check-credential!
+  "value, a key or token, when it can be sent as a header; else throws
+   :invalid-credentials naming what it is, never showing it."
+  [what value]
+  (when-let [problem (validate/credential-problem value)]
+    (throw (ex-info (str "tools.agents.anthropic: " what " " problem)
+                    {:type :tools.agents.anthropic.error/invalid-credentials})))
+  value)
+
 (defn resolve-credentials
   "Pure credential-resolution logic, factored out for testability (mirrors
    the original Zig builtin's `resolveApiKeyValue` split — process env vars
@@ -133,8 +143,15 @@
 
    Precedence: explicit :api-key > explicit :auth-token > ANTHROPIC_API_KEY
    env var > ANTHROPIC_AUTH_TOKEN env var > throw. Returns {:api-key s} or
-   {:auth-token s}."
+   {:auth-token s}.
+
+   A credential that cannot be sent as a header (blank, not a String, a line
+   break or another control character in it) throws
+   :tools.agents.anthropic.error/invalid-credentials, which does not show
+   it. A blank env var is unset."
   [{:keys [api-key auth-token]} getenv-fn]
+  (when (some? api-key) (check-credential! ":api-key" api-key))
+  (when (some? auth-token) (check-credential! ":auth-token" auth-token))
   (cond
     api-key {:api-key api-key}
     auth-token {:auth-token auth-token}
@@ -142,8 +159,8 @@
     (let [env-key   (getenv-fn "ANTHROPIC_API_KEY")
           env-token (getenv-fn "ANTHROPIC_AUTH_TOKEN")]
       (cond
-        (seq env-key) {:api-key env-key}
-        (seq env-token) {:auth-token env-token}
+        (not (str/blank? env-key)) {:api-key (check-credential! "ANTHROPIC_API_KEY" env-key)}
+        (not (str/blank? env-token)) {:auth-token (check-credential! "ANTHROPIC_AUTH_TOKEN" env-token)}
         :else
         (throw (ex-info (str "tools.agents.anthropic/client: no credentials found — pass :api-key or "
                               ":auth-token, or set the ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN env var")
@@ -202,8 +219,9 @@
        {:credential-source src})
 
      ;; Steps 1-2: explicit args, then ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN.
-     (or (:api-key opts) (:auth-token opts)
-         (seq (getenv-fn "ANTHROPIC_API_KEY")) (seq (getenv-fn "ANTHROPIC_AUTH_TOKEN")))
+     (or (some? (:api-key opts)) (some? (:auth-token opts))
+         (not (str/blank? (getenv-fn "ANTHROPIC_API_KEY")))
+         (not (str/blank? (getenv-fn "ANTHROPIC_AUTH_TOKEN"))))
      (resolve-credentials opts getenv-fn)
 
      :else
@@ -540,7 +558,9 @@
 (defn- auth-headers
   "Headers for ONE attempt. A :credential-source client fetches its token
    here (a fetch failure propagates as-is) and reports it via `on-token`, so
-   a 401 can invalidate exactly the token that attempt sent."
+   a 401 can invalidate exactly the token that attempt sent. The credential
+   is checked here, at every attempt: java.net.http would refuse an unusable
+   one with an exception that quotes it."
   ([client] (auth-headers client (fn [_])))
   ([client on-token]
    (merge
@@ -548,18 +568,18 @@
     (:credential-headers client)
    (cond
      (:api-key client)
-     (cond-> {"x-api-key" (:api-key client)
+     (cond-> {"x-api-key" (check-credential! ":api-key" (:api-key client))
               "anthropic-version" anthropic-version
               "content-type" "application/json"}
        (seq (:betas client)) (assoc "anthropic-beta" (beta-header-value nil (:betas client))))
 
      (:auth-token client)
-     (bearer-headers client (:auth-token client))
+     (bearer-headers client (check-credential! ":auth-token" (:auth-token client)))
 
      (:credential-source client)
      (let [tok (token/token! (:credential-source client))]
        (on-token tok)
-       (bearer-headers client tok))
+       (bearer-headers client (check-credential! "the token from :credential-source" tok)))
 
      :else
      (throw (ex-info (str "tools.agents.anthropic: client has neither :api-key nor "
