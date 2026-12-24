@@ -5,7 +5,7 @@
 # Three lanes run side by side, at most two of them JVMs: the anthropic suite on the JVM, which takes as
 # long as the other JVM suites together; those others; and everything on Babashka. The output of a suite
 # is printed when it ends. The suites are the ones test/tools/agents/test_runner.clj knows.
-# BB_PROPS: Java properties (-Dname=value ...) for bb, as JVM_OPTS is for clojure; script/check.sh sets both.
+# BB_PROPS: Java properties (-Dname=value ...) for bb, as JAVA_OPTS is for clojure; script/check.sh sets both.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

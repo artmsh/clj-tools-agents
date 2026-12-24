@@ -307,7 +307,7 @@ list.
 ## Testing
 
 ```
-./script/check.sh          # everything main is gated by, about 35 s; also: bb check
+./script/check.sh          # everything main is gated by, 35 to 60 s; also: bb check
 ./script/check.sh lint     # one or more of the stages lint, static, test, gate
 ./script/test-all.sh       # the suites alone, on both runtimes
 ```

@@ -7,7 +7,9 @@
    - every namespace under src loads, under the name its path implies; on the JVM the compiler must
      have nothing to say about it (reflection, boxed loop arguments);
    - every namespace under examples loads (their -main, which would need a key, is not called);
-   - deps.edn names no runtime dependency but Clojure itself (checked on the JVM run).
+   - deps.edn names no runtime dependency but Clojure itself (checked on the JVM run);
+   - under script/check.sh, the Java properties that keep the checks away from the user's home directory and
+     from the network have reached this process.
 
    script/live_check.clj is left out: it calls a real endpoint when it is loaded. Lint reads it."
   (:require [clojure.edn :as edn]
@@ -41,8 +43,22 @@
     [(str "no namespaces under " what)]
     (keep load-problem ns-syms)))
 
+(defn- isolation-problems
+  "What is wrong with the properties script/check.sh passes, when it started this process."
+  []
+  (when-let [tmp (System/getenv "CHECK_TMP")]
+    (concat
+     (for [property ["user.home" "java.io.tmpdir"]
+           :let [value (System/getProperty property)]
+           :when (not (str/starts-with? (str value) tmp))]
+       (str property " is " value ", not below " tmp))
+     (for [property ["http.proxyHost" "https.proxyHost"]
+           :when (not= "127.0.0.1" (System/getProperty property))]
+       (str property " is not set, so the checks could reach the network")))))
+
 (let [deps     (keys (:deps (edn/read-string (slurp "deps.edn"))))
       problems (concat
+                (isolation-problems)
                 (when (and (not babashka?) (not= '[org.clojure/clojure] deps))
                   [(str "deps.edn has runtime dependencies: " (str/join ", " deps))])
                 (binding [*warn-on-reflection* (not babashka?)]

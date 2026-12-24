@@ -22,7 +22,7 @@ if [ -z "${CHECK_TMP:-}" ]; then
   props="$props -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=9 -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=9"
   keep=()
   for v in LANG LC_ALL JAVA_HOME JAVA_CMD; do [ -z "${!v:-}" ] || keep+=("$v=${!v}"); done
-  exec env -i PATH="$PATH" HOME="$tmp/home" TMPDIR="$tmp/tmp" CHECK_TMP="$tmp" JVM_OPTS="$props" BB_PROPS="$props" \
+  exec env -i PATH="$PATH" HOME="$tmp/home" TMPDIR="$tmp/tmp" CHECK_TMP="$tmp" JAVA_OPTS="$props" BB_PROPS="$props" \
     ${keep[@]+"${keep[@]}"} bash script/check.sh "$@"
 fi
 

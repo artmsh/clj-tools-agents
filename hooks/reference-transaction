@@ -8,7 +8,7 @@
 #   reference-transaction check [REV]    the same check by hand (bb gate): a later merge is then immediate
 #
 # What is checked is the tree of the new commit, in a temporary clone, never a working tree. The checks take
-# about half a minute, so they run here, while git holds the lock on main: a move is judged by the act of
+# 35 to 60 seconds, so they run here, while git holds the lock on main: a move is judged by the act of
 # moving, and nobody has to know a second command. A pass is recorded under the tree, the checks
 # and the versions of the tools, and is not repeated.
 # <git dir>/gate holds passed/, the last 20 logs, lock (one run at a time) and last-deleted (see below).
@@ -57,7 +57,7 @@ judged_by() {
     return 0
   fi
   log=$state/$(date +%Y%m%d-%H%M%S)-$$.log
-  say "$2: running $4 checks, about half a minute (log: $log)"
+  say "$2: running $4 checks, up to a minute (log: $log)"
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/gate.XXXXXX") || { say "no temporary directory"; return 1; }
   start=$(date +%s)
   # A subshell, for its trap and because the caller's GIT_DIR and index are not the clone's.
