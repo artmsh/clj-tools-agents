@@ -429,6 +429,51 @@
         (is (= {:type :tools.agents.openai/token-exchange-error :status 200} (ex-data e)))
         (is (leak-free? e "access-SECRET"))))))
 
+(deftest an-exchanged-token-no-header-can-hold-is-refused-and-not-cached
+  ;; Review C7, R84.
+  (doseq [bad ["access-SECRET\n" (str "access-SECRET" (char 0)) (str "access-SECRET" (char 0x20ac)) "  "]]
+    (testing (pr-str bad)
+      (let [answers (atom [bad bad "access-ok"])
+            http    (fn [_]
+                      (let [t (first @answers)]
+                        (swap! answers rest)
+                        {:status 200 :headers {} :body (oai/write-json {"access_token" t "expires_in" 3600})}))
+            src     (creds/workload-identity-source
+                     {:identity-provider-id "i" :service-account-id "s" :http http
+                      :provider {:token-type :jwt :get-token (constantly "subject")}})]
+        (dotimes [_ 2]
+          (let [e (thrown #(token/token! src))]
+            (is (= {:type :tools.agents.openai/token-exchange-error :status 200} (ex-data e)))
+            (is (leak-free? e "SECRET"))))
+        (is (= "access-ok" (token/token! src)) "the next call exchanges again")
+        (is (= [] @answers))))))
+
+(deftest an-interrupted-exchange-costs-an-exchange-and-nothing-else
+  ;; R81 does not apply here: every exchange asks the provider for its token,
+  ;; so also one that is good for a single use is never sent twice.
+  (let [subjects (atom 0)
+        posts    (atom [])
+        sent     (promise)
+        src      (creds/workload-identity-source
+                  {:identity-provider-id "i" :service-account-id "s"
+                   :provider {:token-type :jwt :get-token #(str "once-" (swap! subjects inc))}
+                   :http     (fn [{:keys [body]}]
+                               (swap! posts conj (get (oai/read-json body) "subject_token"))
+                               (when (= 1 (count @posts)) (deliver sent true) (Thread/sleep 60000))
+                               (exchange-ok "access" 3600))})
+        first-caller  (promise)
+        second-caller (promise)
+        start         (fn [p] (doto (Thread. (fn [] (deliver p (try (token/token! src) (catch Throwable t (class t))))))
+                                (.setDaemon true) (.start)))
+        t             (start first-caller)]
+    (is (true? (deref sent 5000 :not-sent)))
+    (start second-caller)
+    (.interrupt ^Thread t)
+    (is (= InterruptedException (deref first-caller 5000 :still-running)))
+    (is (= "access" (deref second-caller 5000 :still-running)))
+    (is (= "access" (token/token! src)))
+    (is (= ["once-1" "once-2"] @posts))))
+
 ;; ---------------------------------------------------------------------------
 ;; Construction
 ;; ---------------------------------------------------------------------------
@@ -442,6 +487,22 @@
         (let [e (thrown #(creds/workload-identity-source (merge base bad)))]
           (is (= :tools.agents.openai/invalid-credentials (:type (ex-data e))))
           (is (leak-free? e "SECRET")))))))
+
+(deftest a-subject-token-goes-to-https-or-this-machine-only
+  ;; Review C5, R84.
+  (let [source-at #(creds/workload-identity-source
+                    {:identity-provider-id "i" :service-account-id "s" :token-exchange-url %
+                     :provider {:token-type :jwt :get-token (fn [] (throw (Error. "asked")))}
+                     :http     (fn [_] (throw (Error. "sent")))})]
+    (doseq [url ["http://auth.evil.example/token" "http://localhost.evil.example/token" "http://127.0.0.1.evil.example/token"
+                 "http://10.0.0.1/token" "ftp://auth.example/token" "auth.example/token" "https:///token" "//auth.example/token"]]
+      (testing url
+        (let [e (thrown #(source-at url))]
+          (is (= :tools.agents.openai/invalid-credentials (:type (ex-data e))))
+          (is (str/includes? (str (ex-message e)) ":token-exchange-url")))))
+    (doseq [url ["https://auth.example/token" "HTTPS://auth.example/token" "http://localhost:8080/token" "http://127.0.0.1:1/t"
+                 "http://[::1]:1/t" creds/default-token-exchange-url]]
+      (is (token/token-source? (source-at url)) url))))
 
 (deftest construction-validates-and-never-fetches
   (let [never {:token-type :jwt :get-token #(throw (ex-info "must not be called" {}))}
