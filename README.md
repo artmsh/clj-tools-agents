@@ -354,6 +354,7 @@ list.
 ./script/check.sh          # everything main is gated by, about a minute, two or more on a busy machine; also: bb check
 ./script/check.sh lint     # one or more of the stages lint, static, test, gate
 ./script/test-all.sh       # the suites alone, on both runtimes
+./script/isolation.sh      # macOS, by hand: the suites in a sandbox without network, clean and with fake provider variables
 ```
 
 | Stage | Checks |
