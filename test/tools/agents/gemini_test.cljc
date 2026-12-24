@@ -617,8 +617,8 @@
 
 (deftest a-bad-api-version-is-not-blamed-on-the-base-url
   (doseq [[what f] entry-points
-          client   [(g/client {:api-key "k" :base-url "http://fake.example" :api-version "SECRET x"})
-                    (assoc (g/client {:api-key "k" :base-url "http://fake.example"}) :api-version "SECRET x")]]
+          client   [(g/client {:api-key "k" :base-url "http://127.0.0.1:1" :api-version "SECRET x"})
+                    (assoc (g/client {:api-key "k" :base-url "http://127.0.0.1:1"}) :api-version "SECRET x")]]
     (let [e (thrown #(f client))]
       (is (= {:type :tools.agents.gemini/invalid-options :option :api-version} (ex-data e)) what)
       (is (not (str/includes? (texts e) "SECRET")))))

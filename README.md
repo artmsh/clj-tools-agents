@@ -163,8 +163,7 @@ Some JSON stays on the built-in codec: each namespace's public
 `anthropic.visualize`, credential files and token exchanges, and
 `openai.batches/batch-input-jsonl` (no client argument). A non-fn `:http` or
 a non-codec `:json` throws the client's `invalid-options` error at
-construction; Gemini and TypeSafe check again at each request, for a client
-changed with `assoc`. A credential source you build yourself does not inherit the
+construction, and at each request for a client changed with `assoc`. A credential source you build yourself does not inherit the
 client's `:http`: pass it to `tools.agents.openai.credentials/workload-identity-source`
 and the metadata providers (`:http`), or to
 `tools.agents.anthropic.credentials` constructors (`:http-fn`). See

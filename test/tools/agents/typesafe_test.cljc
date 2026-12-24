@@ -421,7 +421,7 @@
       (is (not (str/includes? (texts e) "SECRET"))))))
 
 (deftest a-bad-path-is-not-blamed-on-the-base-url
-  (let [e (thrown #(ts/request! (ts/client {:api-key "k" :base-url "http://fake.example"}) {:path "/v1/SECRET x"}))]
+  (let [e (thrown #(ts/request! (ts/client {:api-key "k" :base-url "http://127.0.0.1:1"}) {:path "/v1/SECRET x"}))]
     (is (= {:type :tools.agents.typesafe/invalid-request} (ex-data e)))
     (is (str/includes? (str (ex-message e)) ":path"))
     (is (not (str/includes? (texts e) "SECRET"))))

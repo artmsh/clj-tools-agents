@@ -121,6 +121,7 @@ Decisions made where the documents, the code and the vendors' SDKs disagreed. Mi
 | R109 | A schema builder refuses two keys of one map with the same name, such as `"a"` and `:a`. |
 | R111 | What JSON reads (R71) the functions that walk data also take, on a thread with the default stack: no recursion over the depth of the data. |
 | R112 | `:query` goes before a `#fragment` of the URL, and the fragment is not sent. |
+| R113 | `:http` and `:json` are checked at each request too, in all four clients: a bad one put on a client with `assoc` is `invalid-options` before any I/O. |
 
 ## Open
 
