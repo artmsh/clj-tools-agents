@@ -44,8 +44,10 @@
    generateContent`. `generate-content`/`count-tokens` below take `model` as
    an explicit argument for exactly this reason; `request` never carries a
    \"model\" key. A `model` already prefixed with \"models/\" or
-   \"tunedModels/\" is used verbatim; a bare model id gets \"models/\"
-   prepended, matching the SDK's own path-building.
+   \"tunedModels/\" keeps its prefix; a bare model id gets \"models/\"
+   prepended, matching the SDK's own path-building. What follows the prefix is
+   percent-encoded; an empty name, and one with \"..\", \"?\" or \"&\", throws
+   :tools.agents.gemini/invalid-request before any I/O.
 
    RETRIES: on by default (:max-retries, default 4 — python-genai's
    `_RETRY_ATTEMPTS = 5` including the initial call, so 4 retries) on
@@ -86,7 +88,8 @@
             [tools.agents.json :as json]
             [tools.agents.retry :as retry]
             [tools.agents.stream :as stream]
-            [tools.agents.token :as token]))
+            [tools.agents.token :as token]
+            [tools.agents.validate :as validate]))
 
 ;; python-genai's HttpOptions defaults (Gemini Developer API, not Vertex):
 ;; base_url = 'https://generativelanguage.googleapis.com/', api_version =
@@ -353,13 +356,23 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- model-path
-  "\"models/gemini-2.5-flash\" verbatim if model already carries a
-   \"models/\"/\"tunedModels/\" prefix, else \"models/\" + model — the same
-   normalization google-genai's own path-building applies."
-  [model]
-  (if (or (str/starts-with? model "models/") (str/starts-with? model "tunedModels/"))
-    model
-    (str "models/" model)))
+  "The path of a model name: \"models/\" + a bare id, or the \"models/\" or
+   \"tunedModels/\" prefix the name already has, then the id encoded by
+   tools.agents.http/encode-path-segment, so a `/`, `#` or `%` in it cannot
+   address anything else. Throws :tools.agents.gemini/invalid-request before
+   any I/O for what python-genai's t_model refuses (an empty name, \"..\", \"?\"
+   or \"&\" anywhere in it), a value that is no String, and a prefix or \".\"
+   alone."
+  [fn-name model]
+  (let [refuse! (fn [problem]
+                  (throw (ex-info (str "tools.agents.gemini/" fn-name ": the model name " problem ", got: " (pr-str model))
+                                  {:type :tools.agents.gemini/invalid-request :status nil :body nil})))]
+    (when-not (string? model) (refuse! "is not a string"))
+    (when (re-find #"\.\.|[?&]" model) (refuse! "contains \"..\", \"?\" or \"&\""))
+    (let [prefix (or (some #(when (str/starts-with? model %) %) ["models/" "tunedModels/"]) "models/")
+          id     (if (str/starts-with? model prefix) (subs model (count prefix)) model)]
+      (some-> (validate/path-id-problem id) refuse!)
+      (str prefix (http/encode-path-segment id)))))
 
 (defn- version-url
   "Join client's base-url + api-version + \"/\" + path, e.g.
@@ -371,8 +384,8 @@
 (defn- endpoint-url
   "Join client's base-url + api-version + \"models/{model}:{method}\", e.g.
    .../v1beta/models/gemini-2.5-flash:generateContent."
-  [client model method]
-  (version-url client (str (model-path model) ":" method)))
+  [client fn-name model method]
+  (version-url client (str (model-path fn-name model) ":" method)))
 
 (defn- request-headers
   "Headers for ONE attempt, plus the token they carry (nil for a static key):
@@ -502,7 +515,7 @@
   "POST request to {model}:{method} through send-json! — generate-content /
    count-tokens."
   [client fn-name model method request]
-  (send-json! client fn-name {:method :post :url (endpoint-url client model method) :body request}))
+  (send-json! client fn-name {:method :post :url (endpoint-url client fn-name model method) :body request}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — resource methods
@@ -539,25 +552,6 @@
 ;; Public API — Models (client.models.list/get, python-genai models.py)
 ;; ---------------------------------------------------------------------------
 
-(defn- model-resource-path
-  "model-path with everything after the \"models/\"/\"tunedModels/\" prefix
-   encoded by tools.agents.http/encode-path-segment, so a name carrying `/`,
-   `?`, `#` or `%` cannot reroute the request. An empty or non-string model
-   throws :tools.agents.gemini/invalid-request before any I/O, as
-   python-genai's t_model raises ValueError."
-  [fn-name model]
-  (when-not (and (string? model) (seq model))
-    (throw (ex-info (str "tools.agents.gemini/" fn-name ": expected a non-empty model name, got: " (pr-str model))
-                    {:type :tools.agents.gemini/invalid-request :status nil :body nil})))
-  (let [path   (model-path model)
-        prefix (if (str/starts-with? path "tunedModels/") "tunedModels/" "models/")
-        id     (subs path (count prefix))]
-    ;; a bare prefix would turn get into a list
-    (when (= "" id)
-      (throw (ex-info (str "tools.agents.gemini/" fn-name ": expected a model id after " (pr-str prefix) ", got: " (pr-str model))
-                      {:type :tools.agents.gemini/invalid-request :status nil :body nil})))
-    (str prefix (http/encode-path-segment id))))
-
 (defn models-list
   "GET {base-url}/{api-version}/models — one page of base models; the
    analogue of python-genai's client.models.list(config={...}) with
@@ -593,11 +587,11 @@
    id (\"gemini-2.5-flash\", prefixed with \"models/\") or a full
    \"models/...\"/\"tunedModels/...\" name, normalized as generate-content
    does. Returns the Model map. An unknown model throws
-   :tools.agents.gemini/not-found-error; an empty one
+   :tools.agents.gemini/not-found-error; one that cannot be part of a path
    :tools.agents.gemini/invalid-request before any I/O."
   [client model]
   (send-json! client "models-get"
-              {:method :get :url (version-url client (model-resource-path "models-get" model))}))
+              {:method :get :url (version-url client (model-path "models-get" model))}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — streaming
@@ -665,7 +659,7 @@
    `stream-complete?` on the accumulated response."
   [client model request]
   (let [fn-name     "generate-content-stream"
-        url         (str (endpoint-url client model "streamGenerateContent") "?alt=sse")
+        url         (str (endpoint-url client fn-name model "streamGenerateContent") "?alt=sse")
         codec       (client-codec client)
         body-str    ((:write codec) request)
         max-retries (resolve-max-retries client)

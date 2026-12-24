@@ -79,7 +79,11 @@
    other UTF-8 byte becomes `%XX` (upper-case hex). Unlike `url-encode`
    (form encoding) a space is `%20`, not `+`, and `:` stays literal, so
    `ft:gpt-4o-mini:org::ckpt-step-1` is sent verbatim while `/`, `?`, `#`
-   and `%` cannot reroute the request. Keywords encode via `name`."
+   and `%` cannot reroute the request. Keywords encode via `name`.
+
+   It encodes anything and refuses nothing: \"\", \".\" and \"..\" come out as
+   they are and would address another resource, so check an id with
+   tools.agents.validate/path-id-problem first."
   [v]
   (let [s  (if (or (keyword? v) (symbol? v)) (name v) (str v))
         sb (StringBuilder.)]
