@@ -19,7 +19,8 @@
    file (images, JSONL). openai-python's deprecated `retrieve_content`
    (`resources/files.py:331`, the same GET decoded as `str`) is not ported:
    `(String. (files-content c id) \"UTF-8\")` is its equivalent."
-  (:require [tools.agents.http :as http]
+  (:require [clojure.string :as str]
+            [tools.agents.http :as http]
             [tools.agents.openai :as oai]))
 
 ;; ---------------------------------------------------------------------------
@@ -32,20 +33,12 @@
   (throw (ex-info (str ns-prefix fn-name ": " msg)
                   {:type :tools.agents.openai/invalid-request})))
 
-(defn- path-segment
-  "URL-encode a caller-supplied file id before splicing it into a URL, so an
-   id containing `/`, `?`, `#` or `%` cannot reroute the request."
-  [id]
-  (http/url-encode id))
-
 (defn- file-path
-  "\"/files/{file_id}\" plus `suffix`. An empty or nil id throws
-   :tools.agents.openai/invalid-request before any I/O, as the SDK raises
-   `ValueError(\"Expected a non-empty value for `file_id`\")`."
+  "\"/files/{file_id}\" plus `suffix`, the id percent-encoded as one
+   segment. An id that is empty, not a String, \".\" or \"..\" throws
+   :tools.agents.openai/invalid-request before any I/O."
   [fn-name file-id suffix]
-  (when (or (nil? file-id) (= "" (str file-id)))
-    (invalid! fn-name (str "expected a non-empty file-id, got " (pr-str file-id))))
-  (str "/files/" (path-segment file-id) suffix))
+  (str "/files/" (http/encode-path-segment (oai/checked-path-id (str ns-prefix fn-name) "file-id" file-id)) suffix))
 
 (defn- send! [client fn-name req]
   (oai/request! client (str ns-prefix fn-name) req))
@@ -66,6 +59,27 @@
 
 (defn- streamable? [x]
   (or (instance? java.io.File x) (instance? java.nio.file.Path x)))
+
+(defn local-file-problem
+  "Why content, a java.io.File or java.nio.file.Path, cannot be read as a
+   file, or nil. nil for anything else. Asks the file system, so the pure
+   part builders do not call it. Public (not ^:private) for the sibling
+   namespaces only."
+  [content]
+  (when-let [[exists? directory? readable?]
+             (cond
+               (instance? java.io.File content)
+               (let [^java.io.File f content] [(.exists f) (.isDirectory f) (.canRead f)])
+               (instance? java.nio.file.Path content)
+               (let [^java.nio.file.Path p content
+                     options (make-array java.nio.file.LinkOption 0)]
+                 [(java.nio.file.Files/exists p options)
+                  (java.nio.file.Files/isDirectory p options)
+                  (java.nio.file.Files/isReadable p)]))]
+    (cond
+      (not exists?)   (str "the file " (pr-str (str content)) " does not exist")
+      directory?      (str (pr-str (str content)) " is a directory")
+      (not readable?) (str "the file " (pr-str (str content)) " cannot be read"))))
 
 (defn file-part
   "The multipart part for the `file` field. `file` is one of:
@@ -107,11 +121,14 @@
    \"created_at\" \"seconds\" 3600}` → parts `expires_after[anchor]` and
    `expires_after[seconds]`), with no filename and no Content-Type; then the
    `file` part (`file-part`). httpx also emits data fields before files.
-   Keys may be strings or keywords."
+   Keys may be strings or keywords. A missing \"file\", or a \"purpose\" that
+   is missing or blank, throws :tools.agents.openai/invalid-request."
   ([request] (create-parts "files-create" request))
   ([fn-name request]
    (let [file (field request "file")]
      (when (nil? file) (invalid! fn-name "request needs \"file\""))
+     (when (let [p (field request "purpose")] (or (nil? p) (and (string? p) (str/blank? p))))
+       (invalid! fn-name "request needs a \"purpose\", e.g. \"batch\""))
      (conj (mapv (fn [[n v]] {:name n :content v})
                  (http/flatten-params (dissoc request "file" :file)))
            (file-part fn-name file)))))
@@ -139,13 +156,16 @@
    the `FileObject`: \"id\", \"object\" \"file\", \"bytes\", \"created_at\",
    \"expires_at\", \"filename\", \"purpose\", \"status\" (deprecated).
 
-   Throws :tools.agents.openai/invalid-request before any I/O for a missing
-   or unsupported \"file\"; otherwise ex-info with the same
+   Throws :tools.agents.openai/invalid-request before any request for a
+   missing or unsupported \"file\", a File or Path that does not exist, is a
+   directory or cannot be read, and a missing or blank \"purpose\"; otherwise ex-info with the same
    `:type`/`:status`/`:body` contract as `tools.agents.openai/request!`,
    message prefix \"tools.agents.openai.files/files-create: \"."
   [client request]
-  (send! client "files-create"
-         {:method :post :path "/files" :multipart (create-parts "files-create" request)}))
+  (let [parts (create-parts "files-create" request)]
+    (when-let [problem (some (comp local-file-problem :content) parts)]
+      (invalid! "files-create" problem))
+    (send! client "files-create" {:method :post :path "/files" :multipart parts})))
 
 (defn files-retrieve
   "GET {base-url}/files/{file-id} — the analogue of
@@ -199,29 +219,34 @@
 
    opts:
      :poll-interval-ms  sleep between polls, default 5000
-     :max-wait-ms       give-up threshold, default 1800000 (30 min)
+     :max-wait-ms       deadline of the whole call, default 1800000 (30 min);
+                        nil waits forever
      :sleep-fn          (fn [ms]), default Thread/sleep
-     :now-fn            (fn [] epoch-ms), default System/currentTimeMillis
+     :now-fn            (fn [] ms), default a monotonic clock
 
-   As in the SDK the elapsed time is checked after each re-retrieve, so a
-   non-terminal file is retrieved at least twice before giving up with
-   :tools.agents.openai/wait-timeout (the SDK's RuntimeError;
-   not an HTTP timeout, which is api-connection-error). Note the
-   \"status\" field is deprecated in the API."
+   The deadline covers the sleeps, each request (its timeout is cut to what
+   is left) and the client's retries with their backoff. The file is
+   retrieved at least once, and a terminal answer is returned even when the
+   deadline passed while it was fetched; otherwise
+   :tools.agents.openai/wait-timeout is thrown, with the last answer as :file
+   (nil when there was none). DIVERGENCE: the SDK checks the time only after
+   a retrieve, so its wait can end later. An HTTP error propagates, and an
+   answer that is no object throws :tools.agents.openai/invalid-response.
+   Note the \"status\" field is deprecated in the API."
   ([client file-id] (files-wait-for-processing client file-id nil))
   ([client file-id {:keys [poll-interval-ms max-wait-ms sleep-fn now-fn]
                     :or   {poll-interval-ms 5000
-                           max-wait-ms      (* 30 60 1000)
-                           sleep-fn         (fn [ms] (Thread/sleep (long ms)))
-                           now-fn           (fn [] (System/currentTimeMillis))}}]
-   (let [start (now-fn)]
-     (loop [file (files-retrieve client file-id)]
-       (if (contains? terminal-statuses (get file "status"))
-         file
-         (do (sleep-fn poll-interval-ms)
-             (let [file (files-retrieve client file-id)]
-               (if (> (- (now-fn) start) max-wait-ms)
-                 (throw (ex-info (str ns-prefix "files-wait-for-processing: giving up on waiting for file "
-                                      file-id " to finish processing after " max-wait-ms " ms")
-                                 {:type :tools.agents.openai/wait-timeout :file file}))
-                 (recur file)))))))))
+                           max-wait-ms      (* 30 60 1000)}}]
+   (oai/poll-until
+    {:client client :timeout-ms max-wait-ms :interval-ms poll-interval-ms :sleep-fn sleep-fn :now-fn now-fn}
+    (fn [client]
+      (let [file (files-retrieve client file-id)]
+        (when-not (map? file)
+          (throw (ex-info (str ns-prefix "files-wait-for-processing: the answer is not a file object")
+                          {:type :tools.agents.openai/invalid-response :status nil :body nil})))
+        file))
+    (fn [file] (contains? terminal-statuses (get file "status")))
+    (fn [file]
+      (ex-info (str ns-prefix "files-wait-for-processing: giving up on waiting for file "
+                    file-id " to finish processing after " max-wait-ms " ms")
+               {:type :tools.agents.openai/wait-timeout :file file})))))

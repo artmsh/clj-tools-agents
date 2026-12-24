@@ -36,7 +36,8 @@
             [tools.agents.http :as http]
             [tools.agents.json :as json]
             [tools.agents.retry :as retry]
-            [tools.agents.token :as token]))
+            [tools.agents.token :as token]
+            [tools.agents.validate :as validate]))
 
 ;; ---------------------------------------------------------------------------
 ;; Constants — `_workload.py:16-23`
@@ -127,9 +128,10 @@
                ((or http-fn http/request!) {:method :get :url url :query query :headers headers
                                :timeout-ms timeout-ms :as :string})
                (catch Exception e
+                 (when-let [stop (http/interruption e)] (throw stop))
                  (provider-error! (str label ": request failed: " (.getName (class e))) nil e)))
         status (:status resp)]
-    (when-not (and status (<= 200 status 399))
+    (when-not (and status (<= 200 status 299))
       (provider-error! (str label ": HTTP " status) {:status status} nil))
     (str (:body resp))))
 
@@ -210,21 +212,34 @@
   (when (seq s)
     (try (json/read-json s) (catch Exception _ nil))))
 
+(defn- mask
+  "text with every occurrence of one of `secrets` replaced by ***."
+  [text secrets]
+  (reduce (fn [t secret] (if (and (string? secret) (seq secret)) (str/replace t secret "***") t)) text secrets))
+
+(def ^:private max-seconds
+  "Longest lifetime or refresh buffer accepted, in seconds (some 30,000
+   years): far below what overflows the epoch milliseconds."
+  1e12)
+
 (defn- handle-token-response
-  "{:access-token String :expires-in number} from one exchange response, or throw."
-  [{:keys [status body]}]
+  "{:access-token String :expires-in number} from one exchange response, or
+   throw. The error text of the endpoint is shown with the subject token and
+   any token of the body masked."
+  [subject-token {:keys [status body]}]
   (let [data (parse-body body)]
     (cond
       (contains? #{400 401 403} status)
       ;; OAuthError (`_exceptions.py:124-138`): message is a string
       ;; error_description when present; `error` is the OAuth error code.
       (let [code (when (map? data) (get data "error"))
-            desc (when (map? data) (get data "error_description"))]
+            desc (when (map? data) (get data "error_description"))
+            tidy #(mask % (cons subject-token (when (map? data) (map data ["access_token" "refresh_token" "id_token"]))))]
         (fail! :tools.agents.openai/oauth-error
                (str "workload-identity-source: "
-                    (if (and (string? desc) (seq desc)) desc "OAuth authentication error."))
+                    (if (and (string? desc) (seq desc)) (tidy desc) "OAuth authentication error."))
                (cond-> {:status status}
-                 (string? code) (assoc :error code))))
+                 (string? code) (assoc :error (tidy code)))))
 
       (and status (<= 200 status 299))
       (let [_            (when (nil? data)
@@ -239,7 +254,7 @@
             expires-in   (get data "expires_in")]
         (when-not (and (string? access-token) (seq access-token))
           (exchange-error! "token exchange response did not include a valid access_token" {:status status}))
-        (when-not (number? expires-in)
+        (when-not (and (number? expires-in) (< (- max-seconds) expires-in max-seconds))
           (exchange-error! "token exchange response did not include a valid expires_in" {:status status}))
         {:access-token access-token :expires-in expires-in})
 
@@ -269,7 +284,9 @@
                                               "service_account_id"   service-account-id})
                                 :timeout-ms exchange-timeout-ms
                                 :as         :string})]
-    (handle-token-response resp)))
+    (handle-token-response subject resp)))
+
+(defn- cannot-be-built? [e] (= :tools.agents.http/invalid-request (:type (ex-data e))))
 
 (defn- backoff-ms
   "`_calculate_retry_timeout` with no Retry-After: min(0.5 * 2^n, 8) s scaled
@@ -286,16 +303,19 @@
    (transport failure, timeout, a raw exception from a provider fn) is retried
    with backoff and finally raised as `APIConnectionError`. Here the source
    owns that budget (:max-retries), since the client asks for its token
-   before its own retry loop."
+   before its own retry loop. An interruption ends it at once."
   [cfg max-retries sleep!]
   (retry/with-retries
    {:max-retries max-retries
     :attempt     (fn [_] (exchange-once! cfg))
-    :rethrow?    (fn [e] (or (instance? InterruptedException e) (own-error? e)))
-    :retryable?  (fn [{:keys [error]}] (some? error))
+    :rethrow?    own-error?
+    :retryable?  (fn [{:keys [error]}] (and error (not (cannot-be-built? error))))
     :delay       (fn [{:keys [retries-taken]}] (backoff-ms retries-taken))
     :sleep!      sleep!
     :finish      (fn [{:keys [retries-taken error response]}]
+                   (when (and error (cannot-be-built? error))
+                     (fail! :tools.agents.openai/invalid-credentials
+                            "workload-identity-source: the :token-exchange-url is not an absolute http(s) URL"))
                    (if error
                      (fail! :tools.agents.openai/api-connection-error
                             (str "workload-identity-source: token exchange connection failed: " (.getName (class error)))
@@ -345,7 +365,8 @@
 
    token! throws (no token in any message or ex-data):
      :tools.agents.openai/oauth-error                 exchange HTTP 400/401/403;
-                                                      message = error_description,
+                                                      message = error_description
+                                                      with any token in it masked,
                                                       ex-data {:status :error}
      :tools.agents.openai/token-exchange-error        other non-2xx (not retried),
                                                       malformed 2xx body, empty
@@ -372,10 +393,12 @@
         urn  (get subject-token-types tt-k)]
     (when-not urn
       (invalid-options! (str "unsupported :token-type " (pr-str tt) ", supported: :jwt, :id")))
-    (when-not (and (number? refresh-buffer-seconds) (>= refresh-buffer-seconds 0))
-      (invalid-options! ":refresh-buffer-seconds must be a non-negative number"))
+    (when-not (and (number? refresh-buffer-seconds) (<= 0 refresh-buffer-seconds max-seconds))
+      (invalid-options! ":refresh-buffer-seconds must be a non-negative number, at most 1e12"))
     (when-not (non-blank-string? token-exchange-url)
       (invalid-options! ":token-exchange-url must be a non-blank String"))
+    (when-let [problem (validate/userinfo-problem token-exchange-url)]
+      (invalid-options! (str ":token-exchange-url " problem)))
     (when-not (and (integer? max-retries) (>= max-retries 0))
       (invalid-options! ":max-retries must be a non-negative integer"))
     (when (contains? opts :now-ms)
