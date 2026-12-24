@@ -406,7 +406,10 @@
               :else {:label :timeout})
         (not (final? found)) {:fail [:unsettled {:type type :turn turn}]}
         (not= type (settled (second found))) {:fail [:type type found]}
-        (not (contains? (set (take-last (inc sweep) @truth)) found)) {:fail [:not-the-newest {:got found :truth (last @truth)}]}
+        ;; a turn that starts between two pages of one look is seen by the next
+        (not (contains? (set (map first (take-last (inc sweep) @truth))) (first found)))
+        {:fail [:not-the-newest {:got found :truth (last @truth)}]}
+        (not= (second found) (turn-status (first (filter #(= (first found) (:id %)) steps)) @clock)) {:fail [:status found]}
         (and (pos? timeout) (> elapsed timeout)) {:fail [:late {:elapsed elapsed}]}
         :else {:label (keyword (second found))}))))
 

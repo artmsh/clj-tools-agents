@@ -861,6 +861,12 @@ deliberately start *no* server (missing credentials and the connection-failure
 tests, which actually dial) use `tools.agents.test-support/closed-port`: a
 port bound to `0`, read, and closed.
 
+`test/tools/agents/openai/simulation_test.cljc` runs both accumulators, the
+retry loop, the two polls, `await-root-turn`, webhooks and batch files on
+random input against small models of the rules above, with fixed seeds, no
+sockets and no sleeping. A failure prints the seed and the shrunk case;
+`SIM_SEED` and `SIM_COUNT` ask for other or more runs.
+
 Exported `OPENAI_*` variables change nothing: tests of the environment inject
 the lookup (`resolve-credentials` takes a `getenv-fn`).
 
