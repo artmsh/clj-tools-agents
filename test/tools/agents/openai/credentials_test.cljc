@@ -8,6 +8,7 @@
             [tools.agents.openai :as oai]
             [tools.agents.openai.agents :as agents]
             [tools.agents.openai.credentials :as creds]
+            [tools.agents.temp-files :refer [temp-file]]
             [tools.agents.token :as token]
             [tools.agents.test-support :refer [closed-port start-server!]]))
 
@@ -326,24 +327,22 @@
 ;; ---------------------------------------------------------------------------
 
 (deftest k8s-token-file-provider
-  (let [f (java.io.File/createTempFile "k8s-token" ".jwt")]
-    (try
-      (spit f "  file-jwt\n")
-      (let [body (atom nil)]
-        (with-server
-          (fn [req] (reset! body (oai/read-json (:body req))) (exchange-ok "t" 3600))
-          (fn [port]
-            (is (= "t" (token/token! (source port :provider (creds/k8s-service-account-token-provider (.getPath f))))))
-            (is (= "file-jwt" (get @body "subject_token")) "read and trimmed")
-            (is (= "urn:ietf:params:oauth:token-type:jwt" (get @body "subject_token_type"))))))
-      (testing "re-read on every call"
-        (spit f "rotated")
-        (is (= "rotated" ((:get-token (creds/k8s-service-account-token-provider (.getPath f)))))))
-      (testing "empty file"
-        (spit f " \n")
-        (let [e (thrown (:get-token (creds/k8s-service-account-token-provider (.getPath f))))]
-          (is (= :tools.agents.openai/subject-token-provider-error (:type (ex-data e))))))
-      (finally (.delete f))))
+  (let [f (temp-file "k8s-token" ".jwt")]
+    (spit f "  file-jwt\n")
+    (let [body (atom nil)]
+      (with-server
+        (fn [req] (reset! body (oai/read-json (:body req))) (exchange-ok "t" 3600))
+        (fn [port]
+          (is (= "t" (token/token! (source port :provider (creds/k8s-service-account-token-provider (.getPath f))))))
+          (is (= "file-jwt" (get @body "subject_token")) "read and trimmed")
+          (is (= "urn:ietf:params:oauth:token-type:jwt" (get @body "subject_token_type"))))))
+    (testing "re-read on every call"
+      (spit f "rotated")
+      (is (= "rotated" ((:get-token (creds/k8s-service-account-token-provider (.getPath f)))))))
+    (testing "empty file"
+      (spit f " \n")
+      (let [e (thrown (:get-token (creds/k8s-service-account-token-provider (.getPath f))))]
+        (is (= :tools.agents.openai/subject-token-provider-error (:type (ex-data e)))))))
   (testing "missing file"
     (let [e (thrown (:get-token (creds/k8s-service-account-token-provider "/nonexistent/k8s/token")))]
       (is (= :tools.agents.openai/subject-token-provider-error (:type (ex-data e))))

@@ -13,6 +13,7 @@
             [examples.anthropic.custom-gateway :as ex-gateway]
             [examples.anthropic.tool-use :as ex-tool]
             [examples.anthropic.ptc-demo :as ex-ptc]
+            [tools.agents.temp-files :refer [temp-dir]]
             [tools.agents.token :as token]
             [tools.agents.test-support :refer [closed-port start-server! rotating-token-cache per-call-token-source]]))
 
@@ -191,7 +192,7 @@
   ;; No server started at this port at all — if a network call were ever
   ;; attempted, this would hang/error with a connection failure instead of
   ;; the expected missing-credentials error.
-  (let [home (str (java.nio.file.Files/createTempDirectory "anthropic-home" (make-array java.nio.file.attribute.FileAttribute 0)))
+  (let [home (str (temp-dir "home"))
         e    (try (with-redefs [a/user-home (constantly home) ; never the real ~/.config/anthropic
                                 a/getenv    (constantly nil)]  ; nor ANTHROPIC_* from the shell
                     (a/client {:base-url (str "http://127.0.0.1:" (closed-port))}))
