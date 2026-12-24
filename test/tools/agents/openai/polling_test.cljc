@@ -195,6 +195,13 @@
             (is (= :tools.agents.openai/invalid-response (:type data)))
             (is (= 1 (count requests)))))))))
 
+(deftest a-turn-that-has-not-settled-keeps-the-poll-going
+  (let [done {"id" "t" "status" "completed"}
+        {:keys [value sleeps]} (poll-pages {:timeout-ms 9000} {"data" []} {"data" (subagent-turns 0 2)} {"data" [{"id" "t" "status" "queued"}]}
+                                           {"data" [{"id" "t" "status" "new"}]} {"data" [{"id" "t"}]} {"data" [done]})]
+    (is (= done value))
+    (is (= 5 (count sleeps)))))
+
 (deftest a-file-status-this-library-does-not-know-keeps-waiting
   (let [{:keys [value sleeps]} (run-poll {} [{:body {"id" "f"}} {:body {"id" "f" "status" "new"}} {:body {"id" "f" "status" "processed"}}]
                                          #(files/files-wait-for-processing %1 "f" %2))]

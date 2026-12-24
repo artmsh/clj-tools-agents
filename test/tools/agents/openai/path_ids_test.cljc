@@ -78,18 +78,25 @@
    "cancel-turn" "sessions-events-create"
    "send-tool-result" "sessions-events-create"})
 
+(def ^:private not-get
+  {:post   #{"batches-cancel" "jobs-cancel" "jobs-pause" "jobs-resume" "checkpoints-permissions-create" "agents-update"
+             "sessions-update" "sessions-events-create" "send-message" "cancel-turn" "send-tool-result"
+             "environments-files-create" "environments-templates-update" "vaults-credentials-create" "vaults-credentials-update"}
+   :delete #{"models-delete" "files-delete" "checkpoints-permissions-delete" "agents-delete" "sessions-delete"
+             "sessions-artifacts-delete" "environments-templates-delete" "vaults-delete" "vaults-credentials-delete"}})
+
 (defn- places
   "Positions of the ID segments in a path split on /."
   [segments]
   (keep-indexed (fn [i s] (when (= "ID" s) i)) segments))
 
 (defn- call
-  "Call f with ids; {:type :message :paths}, the raw paths it requested."
+  "Call f with ids; {:type :message :paths :calls}, the raw paths it requested."
   [f ids]
   (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{\"status\":\"processed\"}"}))
         c (oai/client {:api-key "k" :base-url "https://fake.example/v1" :http http :max-retries 0})
         e (try (apply f c ids) nil (catch Exception e e))]
-    {:type (:type (ex-data e)) :message (ex-message e)
+    {:type (:type (ex-data e)) :message (ex-message e) :calls @calls
      :paths (mapv #(subs (:url %) (count "https://fake.example/v1")) @calls)}))
 
 (deftest an-id-that-addresses-another-resource-is-refused-before-any-request
@@ -102,6 +109,16 @@
         (is (= :tools.agents.openai/invalid-request type))
         (is (= [] paths))
         (is (str/includes? (str message) (str "/" (get sent-by fname fname) ": ")))))))
+
+(deftest each-function-sends-its-method-and-the-agents-ones-their-beta-header
+  (doseq [[fname path f] id-fns]
+    (testing fname
+      (let [{:keys [type calls paths]} (call f (repeat (count (places (str/split path #"/"))) "ID"))
+            {:keys [method headers]} (first calls)]
+        (is (nil? type))
+        (is (= [path] (map #(first (str/split % #"\?")) paths)))
+        (is (= (or (some (fn [[m fnames]] (when (fnames fname) m)) not-get) :get) method))
+        (is (= (when (re-find #"^/(agents|vaults)/" path) "agents=v1") (get headers "openai-beta")))))))
 
 (defn- decode [segment]
   (java.net.URLDecoder/decode ^String (str/replace segment "+" "%2B") "UTF-8"))
