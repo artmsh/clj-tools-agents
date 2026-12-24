@@ -94,6 +94,29 @@
                     {:type :tools.agents.mcp.error/invalid-registration :kind kind :item item})))
   item)
 
+(defn- index-by-uri [resources]
+  (reduce (fn [m {:keys [uri] :as r}]
+            (when-not (and (string? uri) (seq uri))
+              (throw (ex-info (str "tools.agents.mcp.server/server: resource " (pr-str (:name r)) " needs a string :uri")
+                              {:type :tools.agents.mcp.error/invalid-registration :kind "resource" :item r})))
+            (when (contains? m uri)
+              (throw (ex-info (str "tools.agents.mcp.server/server: duplicate resource URI " (pr-str uri))
+                              {:type :tools.agents.mcp.error/duplicate-name :uri uri})))
+            (assoc m uri r))
+          {}
+          resources))
+
+(defn- validate-page-size! [page-size]
+  (let [size? #(or (nil? %) (pos-int? %))]
+    (when-not (if (map? page-size)
+                (and (every? #{:tools :resources :resource-templates :prompts} (keys page-size))
+                     (every? size? (vals page-size)))
+                (size? page-size))
+      (throw (ex-info (str "tools.agents.mcp.server/server: :page-size must be a positive integer, or a map with"
+                           " positive integers under :tools, :resources, :resource-templates and :prompts, got: "
+                           (pr-str page-size))
+                      {:type :tools.agents.mcp.error/invalid-options :option :page-size})))))
+
 (defn server
   "Build a server. Returns a plain map — the same 'client object is a plain
    map' choice tools.agents.anthropic makes: a server is data you can print,
@@ -137,7 +160,7 @@
                     are the conservative ones: stale immediately, never shared
                     across authorization contexts.
      :page-size     when set, list results paginate with an opaque cursor.
-                    Either a number (every list) or a map keyed by list kind,
+                    Either a positive integer (every list) or a map keyed by list kind,
                     {:tools n :resources n :resource-templates n :prompts n},
                     so paging a hundred resources need not also page a
                     dozen tools.
@@ -160,6 +183,7 @@
     (throw (ex-info "tools.agents.mcp.server/server: :name is required and must be a string"
                     {:type :tools.agents.mcp.error/invalid-registration})))
   (mcp/validate-json-option! "tools.agents.mcp.server/server" opts)
+  (validate-page-size! page-size)
   (let [tools (mapv (comp (partial require-handler! "tool") (partial require-name! "tool")) tools)
         resources (mapv (comp (partial require-handler! "resource") (partial require-name! "resource")) resources)
         templates (mapv (comp (partial require-handler! "resource template") (partial require-name! "resource template")) resource-templates)
@@ -174,7 +198,7 @@
      :tools tools
      :tools-by-name (index-by-name tools)
      :resources resources
-     :resources-by-uri (reduce (fn [m r] (assoc m (:uri r) r)) {} resources)
+     :resources-by-uri (index-by-uri resources)
      :resource-templates templates
      :prompts prompts
      :prompts-by-name (index-by-name prompts)
@@ -251,7 +275,10 @@
   (let [size (page-size-for srv kind)
         start (or (parse-cursor cursor) 0)]
     (if-not size
-      [(vec (drop start items)) nil]
+      ;; This server gave out no cursor for a list it does not page.
+      (if (some? cursor)
+        (mcp/invalid-params! (str "Invalid cursor: " (pr-str cursor)))
+        [(vec items) nil])
       (let [page (vec (take size (drop start items)))
             next-start (+ start (count page))]
         [page (when (< next-start (count items)) (str cursor-prefix next-start))]))))
