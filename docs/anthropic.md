@@ -412,11 +412,9 @@ rationale as `resolve-credentials` being public — so it's unit-testable with
 a fake attempt-fn and no mock server; bind `*sleep-fn*` to a no-op in tests to
 skip real waiting.
 
-`messages-create`/`count-tokens` build the URL, headers, and JSON body ONCE
-before entering the retry loop, not on every attempt — an earlier version
-recomputed all three (including re-serializing the whole request) on every
-retry, pure wasted CPU/latency for work that's provably identical across
-attempts.
+The URL and the JSON body are built once, before the retry loop. The headers are
+built for every attempt, because a `:credential-source` may have a new token by
+then.
 
 ### count-tokens
 
@@ -1020,8 +1018,8 @@ vs swallowing), `:profile`, config format and env fill-in, base URL and
 `anthropic-workspace-id` through `client`, externally rotated files, refresh
 request shape (exact beta), write-back content, 0600 mode, rotation and no
 temp residue, strict expiry under a fake clock, 8 concurrent callers sharing
-one refresh, a messages 401 forcing past a fresh disk token, the token
-endpoint's 401 retried once, an unwritable directory leaving the original
+one refresh, a messages 401 forcing past a fresh disk token, a refresh that is
+posted once also when the token endpoint answers 401, an unwritable directory leaving the original
 bytes intact, malformed refresh responses writing nothing, credentials-file
 refusals (0644, symlink, bad JSON, ISO `expires_at`) without leaking
 tokens, and `oidc_federation` profiles with the 30 s disk cache and
