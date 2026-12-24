@@ -70,6 +70,11 @@
      (symbol? k) (name k)
      :else (unsupported! opts k))))
 
+(def ^:private escaped-char
+  "Whether a string needs any escape at all: a quote, a backslash, or an
+   unwritable-char."
+  #"[\"\\\x00-\x1f\x{D800}-\x{DFFF}]")
+
 (def ^:private unwritable-char
   "What is left to escape after the short escapes: the other characters below
    0x20, and a surrogate without its other half, which no encoding of the text
@@ -77,70 +82,78 @@
   #"[\x00-\x1f\x{D800}-\x{DFFF}]")
 
 (defn- encode-string [s]
-  (str "\""
-       (-> s
-           (str/replace "\\" "\\\\")   ;; MUST run first — later rules insert backslashes
-           (str/replace "\"" "\\\"")
-           (str/replace "\n" "\\n")
-           (str/replace "\r" "\\r")
-           (str/replace "\t" "\\t")
-           (str/replace "\b" "\\b")
-           (str/replace "\f" "\\f")
-           (str/replace unwritable-char #(format "\\u%04x" (int (first %)))))
-       "\""))
+  (if-not (re-find escaped-char s)
+    (str "\"" s "\"")
+    (str "\""
+         (-> s
+             (str/replace "\\" "\\\\")   ;; MUST run first — later rules insert backslashes
+             (str/replace "\"" "\\\"")
+             (str/replace "\n" "\\n")
+             (str/replace "\r" "\\r")
+             (str/replace "\t" "\\t")
+             (str/replace "\b" "\\b")
+             (str/replace "\f" "\\f")
+             (str/replace unwritable-char #(format "\\u%04x" (int (first %)))))
+         "\"")))
 
-(defn- encode-number [opts v]
+(defn- encode-scalar [opts v]
   (cond
-    (ratio? v) (unsupported! opts v)
-    (and (float? v) (or (Double/isNaN (double v)) (Double/isInfinite (double v))))
-    (encode-error! opts "unsupported value: a number that is not finite")
-    :else (str v)))
+    (string? v)  (encode-string v)
+    (int? v)     (str v)
+    (nil? v)     "null"
+    (true? v)    "true"
+    (false? v)   "false"
+    (keyword? v) (encode-string (name v))
+    (ratio? v)   (unsupported! opts v)
+    (float? v)   (if (or (Double/isNaN (double v)) (Double/isInfinite (double v)))
+                   (encode-error! opts "unsupported value: a number that is not finite")
+                   (str v))
+    (number? v)  (str v)
+    :else        (unsupported! opts v)))
 
-(defn- members
-  "The [encoded-key value] pairs of a map, whose keys must differ as text."
+(defn- check-keys!
+  "The keys of an object must differ as text. Strings always do."
   [opts m]
-  (let [names (mapv #(json-key->str opts %) (keys m))]
-    (when-not (or (every? string? (keys m)) (= (count names) (count (set names))))
-      (encode-error! opts "two keys of one object have the same text, as :a and \"a\" do"))
-    (map vector (map encode-string names) (vals m))))
+  (let [ks (keys m)]
+    (when-not (or (every? string? ks)
+                  (= (count m) (count (into #{} (map #(json-key->str opts %)) ks))))
+      (encode-error! opts "two keys of one object have the same text, as :a and \"a\" do"))))
 
 (defn- write-value
-  "Encode v without recursion: a stack of [closing-bracket rest-of-the-items
-   first?] frames, one for each open container. An item of an object is a
-   pair."
+  "Encode v without recursion. items are what is left of the open container,
+   entries when it is an object; sep goes before the next of them, and close
+   ends it. stack has the [close items] of the containers around it."
   [opts v]
-  (let [out (StringBuilder.)]
-    (loop [v v, stack ()]
-      (let [object? (map? v)
-            array?  (and (not object?) (or (vector? v) (seq? v)))
-            stack   (if (or object? array?)
-                      (do (when (= max-depth (count stack))
-                            (encode-error! opts (str "nested deeper than " max-depth " levels")))
-                          (.append out (if object? "{" "["))
-                          (conj stack (if object? ["}" (members opts v) true] ["]" v true])))
-                      (do (.append out ^String (cond
-                                                 (string? v)  (encode-string v)
-                                                 (nil? v)     "null"
-                                                 (true? v)    "true"
-                                                 (false? v)   "false"
-                                                 (number? v)  (encode-number opts v)
-                                                 (keyword? v) (encode-string (name v))
-                                                 :else        (unsupported! opts v)))
-                          stack))
-            ;; Close every container that has no item left.
-            stack   (loop [stack stack]
-                      (let [[close items] (first stack)]
-                        (if (or (nil? close) (seq items))
-                          stack
-                          (do (.append out ^String close) (recur (rest stack))))))]
-        (if-let [[close items first?] (first stack)]
-          (let [item (first items)
-                object? (= "}" close)]
-            (when-not first? (.append out ","))
-            (when object? (.append out ^String (first item)) (.append out ":"))
-            (recur (if object? (second item) item)
-                   (conj (rest stack) [close (rest items) false])))
-          (str out))))))
+  (let [out  (StringBuilder.)
+        ;; The objects of a list mostly have the same keys.
+        seen (java.util.HashMap.)
+        text (fn [k] (or (.get seen k)
+                         (let [s (str (encode-string (json-key->str opts k)) ":")] (.put seen k s) s)))]
+    (loop [close "", items (list v), object? false, sep "", stack ()]
+      (if-let [items (seq items)]
+        (let [item (first items)
+              v    (if object? (val item) item)]
+          (.append out ^String sep)
+          (when object? (.append out ^String (text (key item))))
+          (if (or (map? v) (vector? v) (seq? v))
+            (let [inner-object? (map? v)]
+              (when (= max-depth (count stack))
+                (encode-error! opts (str "nested deeper than " max-depth " levels")))
+              (when inner-object? (check-keys! opts v))
+              (if (and (vector? v) (not-any? coll? v))
+                ;; Nothing to descend into: much quicker on Babashka.
+                (do (.append out "[")
+                    (.append out ^String (str/join "," (map #(encode-scalar opts %) v)))
+                    (.append out "]")
+                    (recur close (rest items) object? "," stack))
+                (do (.append out (if inner-object? "{" "["))
+                    (recur (if inner-object? "}" "]") v inner-object? "" (conj stack [close (rest items) object?])))))
+            (do (.append out ^String (encode-scalar opts v))
+                (recur close (rest items) object? "," stack))))
+        (do (.append out ^String close)
+            (if-let [[close items object?] (first stack)]
+              (recur close items object? "," (rest stack))
+              (str out)))))))
 
 (defn write-json
   "Encode a Clojure value as a JSON string. Map keys may be strings, keywords

@@ -217,3 +217,21 @@
     (deliver release true)
     (is (= (repeat 8 "t1") (map #(deref % 10000 :timeout) futs)))
     (is (= 1 @calls))))
+
+(deftest a-token-no-header-can-carry-is-not-kept
+  (doseq [bad ["bad\n" (str "bad" (char 0)) (str "bad" (char 0x4e2d)) "  "]]
+    (testing (pr-str bad)
+      (let [calls (atom 0) started (promise) release (promise)
+            c     (token/token-cache {:fetch! (fn []
+                                                (if (= 1 (swap! calls inc))
+                                                  (do (deliver started true) (deref release 10000 nil) {:token bad :expires-at nil})
+                                                  {:token "good" :expires-at nil}))})
+            first-caller (future (token/token! c))]
+        (is (true? (deref started 10000 :timeout)))
+        (let [waiter (future (token/token! c))]
+          (Thread/sleep 50) ; a waiter that comes too late gets "good"
+          (deliver release true)
+          (is (= bad (deref first-caller 10000 :timeout)) "its client refuses it")
+          (is (contains? #{bad "good"} (deref waiter 10000 :timeout))))
+        (is (= ["good" "good"] [(token/token! c) (token/token! c)]))
+        (is (= 2 @calls))))))

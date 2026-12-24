@@ -118,6 +118,27 @@
                :n       700}))
 
 ;; ---------------------------------------------------------------------------
+;; Damaged chat chunks (R107)
+;; ---------------------------------------------------------------------------
+
+(def ^:private chunks
+  (let [chunk (fn [choice] {"object" "chat.completion.chunk" "choices" [(merge {"index" 0} choice)]})]
+    [(chunk {"delta" {"role" "assistant" "content" "a"} "logprobs" {"content" [{"token" "a"}]}})
+     (chunk {"delta" {"content" "b" "tool_calls" [{"index" 0 "id" "c" "function" {"arguments" "{"}}]} "logprobs" {"content" [{"token" "b"}]}})
+     (chunk {"delta" {"tool_calls" [{"index" 0 "function" {"arguments" "}"}}] "n" 1}})
+     (chunk {"delta" {"n" 1} "finish_reason" "stop"})]))
+
+(deftest damaged-chat-chunks-are-read-or-refused
+  (sim/check! "openai, damaged chat chunks"
+              {:gen     (fn [r] (into (subvec chunks 0 2) (many r 1 3 #(sim/damage r (nth chunks (if (one-in? r 2) 1 3))))))
+               :check   (fn [cs]
+                          (let [t (err-type #(oai/accumulate-chat-completion-stream cs))]
+                            (cover! t)
+                            (when-not (contains? #{nil :tools.agents.openai/invalid-response} t) {:class (if (keyword? t) t (class t)) :detail (str t)})))
+               :smaller sim/smaller
+               :n       2000}))
+
+;; ---------------------------------------------------------------------------
 ;; Decisions
 ;; ---------------------------------------------------------------------------
 

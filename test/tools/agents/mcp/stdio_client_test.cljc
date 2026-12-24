@@ -98,6 +98,11 @@
       (is (= 1 (get (deref (in-thread #(ask t 1)) 15000 {}) "id")))
       (is (< 1000 @lines)))))
 
+(deftest a-child-that-says-much-on-stderr-is-not-held-up-when-nobody-listens
+  ;; far more than a pipe holds, before the answer
+  (with-child [t (sh (str "read l\nyes 0123456789012345678901234567890123456789 | head -c 1000000 >&2\n" (say (answer 1)) "\nread l") nil)]
+    (is (= 1 (get (deref (in-thread #(ask t 1)) 15000 {}) "id")))))
+
 ;; ---------------------------------------------------------------------------
 ;; Failures of the transport
 ;; ---------------------------------------------------------------------------
@@ -174,9 +179,63 @@
         result (promise)]
     (with-child [t (sh (str "read l\necho reading >&2\nread l\n" (say (answer 1) (answer 2)) "\nread l")
                  {:on-stderr (fn [_] (deliver reading true))})]
-      (let [thread (doto (Thread. (fn [] (deliver result (try (ask t 1) (catch InterruptedException _ :interrupted) (catch Throwable e e)))))
+      (let [thread (doto (Thread. (fn [] (deliver result (try (ask t 1) (catch InterruptedException _ [:interrupted (.isInterrupted (Thread/currentThread))]) (catch Throwable e e)))))
                      (.setDaemon true) (.start))]
         (is (true? (deref reading 10000 false)))
         (.interrupt thread)
-        (is (= :interrupted (deref result 5000 :blocked)))
+        (is (= [:interrupted false] (deref result 5000 :blocked)))
         (is (= 2 (get (deref (in-thread #(ask t 2)) 10000 {}) "id")))))))
+
+;; ---------------------------------------------------------------------------
+;; An interrupted :close!, a server that does not read, one that is gone (R100, R102)
+;; ---------------------------------------------------------------------------
+
+(deftest close!-does-its-work-on-an-interrupted-thread
+  (doseq [before? [true false]]
+    (testing (if before? "interrupted before" "interrupted during")
+      (with-child [t (sh "while :; do sleep 0.1; done" {:close-timeout-ms 500})]
+        (let [done (promise)
+              thread (Thread. (fn []
+                                (when before? (.interrupt (Thread/currentThread)))
+                                (deliver done (let [r (try ((:close! t)) (catch Throwable e e))] [r (.isInterrupted (Thread/currentThread))]))))]
+          (.setDaemon thread true)
+          (.start thread)
+          (when-not before?
+            (is (true? (wait-until #(contains? #{"WAITING" "TIMED_WAITING"} (str (.getState thread))))))
+            (.interrupt thread))
+          (let [[code interrupted?] (deref done 10000 [:blocked nil])]
+            (is (integer? code))
+            (is (true? interrupted?) "the flag is set again")
+            (is (not (.isAlive ^Process (:process t))))
+            (is (= code ((:close! t))))))))))
+
+(deftest a-request-is-written-whatever-the-server-has-said-before
+  ;; The server reads only when all it has to say is out: more than the client
+  ;; keeps and the pipe holds. The request is more than a pipe holds as well.
+  (let [flood (mcp/write-json (mcp/notification "notifications/x" {"pad" (str/join (repeat 100 "x"))}))
+        handled (atom 0)]
+    (with-child [t (sh (str "yes '" flood "' | head -n 5000\nread l\n" (say (answer 1)) "\nread l")
+                     {:on-notification (fn [_] (swap! handled inc))})]
+      (let [pending (in-thread #((:send! t) (mcp/request 1 "x/y" {"pad" (str/join (repeat 300000 "y"))})))]
+        (is (= 1 (get (deref pending 10000 {}) "id")))
+        (is (= 5000 @handled))))))
+
+(defn- end-process! [pid]
+  (when pid
+    (let [handle (java.lang.ProcessHandle/of (long pid))]
+      (when (.isPresent handle) (.destroyForcibly ^java.lang.ProcessHandle (.get handle))))))
+
+(deftest a-server-that-has-exited-ends-what-waits-though-its-child-holds-stdout
+  (let [pid (promise) handled (atom 0)]
+    (try
+      (with-child [t (sh (str "sleep 60 &\necho $! >&2\nread l\nread l\n"
+                              (say (mcp/write-json (mcp/notification "notifications/x")) (answer 1)) "\nexit 3")
+                       {:on-stderr (fn [l] (deliver pid (parse-long (str/trim l)))) :on-notification (fn [_] (swap! handled inc))})]
+        (is (integer? (deref pid 10000 nil)))
+        (let [waiting (in-thread #(ask t 2))]
+          (is (= 1 (get (deref (in-thread #(ask t 1)) 10000 {}) "id")) "what it said before is delivered")
+          (is (= 1 @handled))
+          (is (= [transport-error false] (deref waiting 10000 :blocked))))
+        (is (= transport-error (first (deref (in-thread #(outcome (fn [] (ask t 3)))) 10000 [:blocked]))))
+        (is (= 3 ((:close! t)))))
+      (finally (end-process! (deref pid 0 nil))))))

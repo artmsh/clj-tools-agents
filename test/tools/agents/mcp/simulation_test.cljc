@@ -34,6 +34,7 @@
                            :http-headers [:param-header :name-header :echo]
                            :streams [:listen :listen-badly :cancel :notify :call :end]
                            :lists [:ours :theirs]
+                           :waiting [:ok :slow :throw :ask :answer :cancel]
                            :answers [:result :error :other-id :not-json :no-result :unknown-result-type]}
           :let [[{:keys [generate classes]} steps] (simulation/targets name)
                 seen (set (mapcat classes (generate (java.util.Random. 1) (* 2 steps))))]]

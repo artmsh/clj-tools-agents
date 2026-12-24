@@ -586,3 +586,21 @@
 (deftest a-credential-source-has-to-be-one
   (doseq [x ["tok" {:token "tok"} (fn [] "tok") 42]]
     (is (= :tools.agents.gemini/invalid-credentials (:type (ex-data (thrown #(g/client {:credential-source x}))))) (pr-str x))))
+
+(deftest a-frame-with-blank-data-is-skipped
+  (let [chunk #(str "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"" % "\"}]}}]}\n\n")
+        {:keys [http]} (recording-http (fn [_] {:status 200 :headers {}
+                                                :body (str "data:\n\n" (chunk "a") "data: \n\n" "data:   \n\n" (chunk "b") "data\n\n")}))
+        s (g/generate-content-stream (fake-client http) "m" {})]
+    (is (= ["a" "b"] (mapv g/output-text s)))
+    (is (= :eof (stream/outcome s)))))
+
+(deftest a-bad-api-version-is-not-blamed-on-the-base-url
+  (doseq [[what f] entry-points
+          client   [(g/client {:api-key "k" :base-url "http://fake.example" :api-version "SECRET x"})
+                    (assoc (g/client {:api-key "k" :base-url "http://fake.example"}) :api-version "SECRET x")]]
+    (let [e (thrown #(f client))]
+      (is (= {:type :tools.agents.gemini/invalid-options :option :api-version} (ex-data e)) what)
+      (is (not (str/includes? (texts e) "SECRET")))))
+  (is (= {:type :tools.agents.gemini/invalid-options :option :base-url}
+         (ex-data (thrown #(g/models-list (g/client {:api-key "k" :base-url "http://fake example" :api-version "a b"}))))) "both"))
