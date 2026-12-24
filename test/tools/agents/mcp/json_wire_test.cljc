@@ -75,7 +75,7 @@
     (doto (Thread. (fn [] (deliver p (try (f) (catch Throwable t t))))) (.setDaemon true) (.start))
     (deref p 20000 :timeout)))
 
-(deftest a-number-of-a-megabyte-is-refused-at-once ; R120
+(deftest an-integer-of-a-megabyte-is-refused-at-once ; R120
   (let [digits (str/join (repeat 1000000 "7"))
         {:keys [port stop!]} (http/serve! srv)
         code   (fn [body] (get-in (mcp/read-json body) ["error" "code"]))
@@ -84,11 +84,19 @@
                 "stdio"       #(hash-map :status 400 :body (over-stdio %))}]
     (try
       (doseq [[way send!] ways
-              line        [(call-line "1" "echo" (str "{\"v\":" digits "}")) (call-line digits "echo" "{}") (call-line "1" "echo" (str "{\"v\":-0." digits "e7}"))]]
+              line        [(call-line "1" "echo" (str "{\"v\":" digits "}")) (call-line digits "echo" "{}")]]
         (testing way
           (let [{:keys [status body]} (deref (future (send! line)) 5000 {:status :too-slow})]
             (is (= [400 -32700] [status (when body (code body))]))
             (is (not (str/includes? (str body) "777"))))))
+      (testing "one with a fraction is an argument like any other"
+        (doseq [[way send!] ways]
+          (testing way
+            (let [{:keys [status body]} (deref (future (send! (call-line "1" "echo" (str "{\"v\":-0." digits "e7}")))) 5000 {:body "null"})
+                  answer (mcp/read-json body)]
+              (when-not (= "stdio" way) (is (= 200 status)))
+              (is (= 1 (get answer "id")))
+              (is (str/includes? (str (get answer "result")) "-7777777.77777777"))))))
       (finally (stop!)))))
 
 (deftest a-thousand-levels-are-read-and-no-more

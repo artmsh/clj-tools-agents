@@ -389,25 +389,37 @@
         (is (zero? (compare (bigdec text) (bigdec v))) (pr-str v))))
     (is (= "-0.0" (str (json/read-json (json/write-json -0.0)))))))
 
-(deftest a-number-has-at-most-4300-digits ; R120
+(deftest an-integer-has-at-most-4300-digits ; R120
   (let [digits #(str/join (repeat % "7"))
         zeros  #(str/join (repeat % "0"))]
     (testing "as many are read"
       (is (= (digits 4300) (str (json/read-json (digits 4300)))))
-      (is (= [(str "-" (digits 4300))] (map str (json/read-json (str "[-" (digits 4300) "]")))))
-      (is (= {"a" 0.0} (json/read-json (str "{\"a\":-0." (zeros 4297) "1E-0}"))) "sign, point and E are no digits")
-      (is (= 0.7777777777777778 (json/read-json (str "0." (digits 4299))))))
-    (testing "one more is not, wherever it stands"
-      (doseq [n    [(digits 4301) (str "-" (digits 4301)) (str "0." (digits 4300)) (str (digits 300) "." (digits 4001))
-                    (str "1e" (zeros 4299) "1") (str "1.5e-" (digits 4299)) (digits 5000)]
+      (is (= [(str "-" (digits 4300))] (map str (json/read-json (str "[-" (digits 4300) "]"))))))
+    (testing "one more is not"
+      (doseq [n    [(digits 4301) (str "-" (digits 4301)) (digits 5000)]
               form [n (str "[1," n "]") (str "{\"a\":" n "}")]]
         (let [e (thrown #(json/read-json form))]
           (is (= {:type ::json/parse-error} (ex-data e)))
           (is (< (count (str (some-> e ex-message))) 200) "the number is not in the message")
           (is (not (str/includes? (str (some-> e ex-message)) "777"))))))
     (testing "a long one is refused at once"
-      (doseq [n [(digits 1000000) (str "-" (digits 1000000) ".5") (str "0." (digits 1000000)) (str "1e" (digits 1000000))]]
+      (doseq [n [(digits 1000000) (str "-" (digits 1000000))]]
         (is (= ::json/parse-error (deref (future (:type (ex-data (thrown #(json/read-json n))))) 5000 :too-slow)))))
+    (testing "a fraction or an exponent takes the limit away: a double is read in linear time"
+      (doseq [[n want] {(str "0." (digits 4300))                                0.7777777777777778
+                        (str "0." (digits 1000000))                             0.7777777777777778
+                        (str "-" (digits 1000000) "e-999999")                   -7.777777777777778
+                        (str (digits 1000000) ".5E-999999")                     7.777777777777778
+                        (str "0." (zeros 1000000) "1e1000001")                  1.0
+                        (str "1e" (zeros 1000000) "1")                          10.0
+                        (str "1.5e-" (digits 1000000))                          0.0
+                        (str "0e" (digits 1000000))                             0.0}]
+        (is (= [want] (deref (future (json/read-json (str "[" n "]"))) 5000 :too-slow)) (subs n 0 9))))
+    (testing "one a double cannot hold is out of range at any length"
+      (doseq [n [(str (digits 1000000) ".5") (str "1e" (digits 1000000))]]
+        (let [e (deref (future (thrown #(json/read-json n))) 5000 :too-slow)]
+          (is (= {:type ::json/parse-error} (ex-data e)))
+          (is (str/ends-with? (str (some-> e ex-message)) "number out of range at position 0")))))
     (testing "a written one has no limit"
       (is (= (str "1" (zeros 5000)) (json/write-json (.pow (biginteger 10) 5000)))))))
 
