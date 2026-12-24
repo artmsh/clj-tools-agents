@@ -77,7 +77,7 @@
                       (if (or (>= j n) (= (subs s j (inc j)) "m"))
                         (inc j)
                         (recur (inc j))))]
-            (recur end pieces))
+            (recur (long end) pieces))
           (recur (inc i) (conj pieces (subs s i (inc i)))))))))
 
 (defn- visible-length

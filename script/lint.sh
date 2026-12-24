@@ -18,11 +18,11 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/.clj-kondo"
 cp "$config" "$tmp/.clj-kondo/"
 cp -R "${paths[@]}" "$tmp/"
-grep -rlE '#\?@?\(:bb' "${paths[@]}" --include='*.clj*' | while read -r f; do
-  perl -pi -e 's/(#\?\@?\():bb(?=\s)/$1:clj/g' "$tmp/$f"
+{ grep -rlE '#\?@?\(:bb' "${paths[@]}" --include='*.clj*' || true; } | while read -r f; do
+  sed -E 's/(#\?@?\():bb([[:space:]]|$)/\1:clj\2/g' "$f" >"$tmp/$f"
 done
 # A :bb after another branch would be skipped by the second pass without a word.
-if grep -rnE --include='*.cljc' '(^|[[:space:]]):bb[[:space:]]' "$tmp/src" "$tmp/test" "$tmp/examples" "$tmp/script"; then
+if grep -rnE --include='*.cljc' '(^|[[:space:]]):bb([[:space:]]|$)' "$tmp/src" "$tmp/test" "$tmp/examples" "$tmp/script"; then
   echo "lint: put :bb first in the reader conditionals above" >&2
   exit 1
 fi

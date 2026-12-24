@@ -722,7 +722,8 @@
                      {:keys [status headers body]}
                      (host-request srv (.getRequestMethod exchange) hs
                                    (slurp (.getRequestBody exchange)) opts)
-                     out (.getBytes ^String (or body "") "UTF-8")]
+                     ^String text (or body "")
+                     out (.getBytes text "UTF-8")]
                  (doseq [[k v] headers] (.set (.getResponseHeaders exchange) (str k) (str v)))
                  (.sendResponseHeaders exchange (int status) (long (alength out)))
                  (with-open [os (.getResponseBody exchange)] (.write os out))))))
