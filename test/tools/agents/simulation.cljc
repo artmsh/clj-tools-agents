@@ -1,10 +1,12 @@
 (ns tools.agents.simulation
-  "Random cases against a model: the driver of the tests in
-   tools.agents.simulation.*-test.
+  "Random cases against a model: the driver of every simulation and property
+   test but tools.agents.mcp.simulation.
 
    A simulation is {:gen (fn [java.util.Random]) -> case, plain data
                     :check (fn [case]) -> nil or {:class k :detail x}
                     :smaller (fn [case]) -> simpler cases to try, optional
+                    :reaches what cover! has to count at least once, optional,
+                     so that a generator that no longer gets there is noticed
                     :n how many cases a run of the suite takes}.
    Case i is made from the seed SIM_SEED + i, so a failure names the seed that
    repeats it. The first failing case of each class is shrunk while its class
@@ -25,12 +27,12 @@
 
 (defn pick "One of xs." [^java.util.Random r xs] (nth xs (.nextInt r (count xs))))
 
-(defn mixed
-  "gen, given a Random that has drawn a few numbers already: the first ones of
-   seeds next to each other are nearly the same, so a pick made with them
-   always takes the same few elements."
-  [gen]
-  (fn [^java.util.Random r] (dotimes [_ 4] (.nextInt r)) (gen r)))
+(defn random
+  "The Random that makes the case of seed. It has drawn a few numbers already:
+   the first ones of seeds next to each other are nearly the same, so a pick
+   made with them would always take the same few elements."
+  ^java.util.Random [seed]
+  (let [r (java.util.Random. seed)] (dotimes [_ 4] (.nextInt r)) r))
 
 (defn weighted "One x of [[weight x] ...]." [^java.util.Random r pairs]
   (loop [n (.nextInt r (int (reduce + (map first pairs)))) [[w x] & more] pairs]
@@ -45,6 +47,9 @@
   (concat (when (> (count v) 3)
             (let [half (quot (count v) 2)] [(subvec v 0 half) (subvec v half)]))
           (map #(into (subvec v 0 %) (subvec v (inc %))) (range (count v)))))
+
+(defn shuffled "xs in a random order." [^java.util.Random r xs]
+  (vec (doto (java.util.ArrayList. ^java.util.Collection xs) (java.util.Collections/shuffle r))))
 
 (def ^:private pieces
   (into ["a" "B" "0" "_" " " "  " "\t" "\n" "\r\n" "\"" "'" "\\" "%" "%41" "&" "=" "+" "/" "?" "#" "[" "]" "{" ";" ":" "," "." ".." "--"]
@@ -93,14 +98,14 @@
 (defn- in-short [x] (let [s (pr-str x)] (subs s 0 (min 1500 (count s)))))
 
 (defn check!
-  "Runs a simulation as one clojure.test assertion."
-  [label {:keys [gen check n] :as sim}]
+  "Runs a simulation as a clojure.test assertion, and one more for :reaches."
+  [label {:keys [gen check n reaches] :as sim}]
   (reset! covered {})
   (let [n        (* n factor)
         t0       (System/currentTimeMillis)
         failures (reduce (fn [acc i]
                            (let [seed (+ first-seed i)
-                                 c    (gen (java.util.Random. seed))
+                                 c    (gen (random seed))
                                  {cls :class :keys [detail]} (run-check check c)
                                  acc  (cond (nil? cls) acc
                                             (acc cls)  (update-in acc [cls :count] inc)
@@ -112,6 +117,8 @@
       (println "simulation" label "seeds" (str first-seed "-" (+ first-seed n -1))
                "ms" (- (System/currentTimeMillis) t0) "failing" (reduce + 0 (map :count (vals failures))))
       (println " " (in-short (into (sorted-map-by #(compare (str %1) (str %2))) @covered))))
+    (when (and reaches (empty? failures))
+      (is (= [] (remove @covered reaches)) (str label " never reached these")))
     (is (empty? failures)
         (apply str label ": "
                (for [[cls {:keys [count seed case detail]}] failures

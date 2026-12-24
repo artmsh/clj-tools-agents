@@ -5,18 +5,15 @@
    The models are written from docs/anthropic.md and docs/anthropic-agents.md,
    not from the code.
 
-   A case is data and comes from its seed alone. Every run uses the same
-   seeds; SIM_SEED sets the first one and SIM_COUNT the number of cases per
-   model. A failure prints its seed and the case with every operation left
-   out that the failure does not need:
-
-     SIM_SEED=42 SIM_COUNT=5000 bb test-anthropic"
+   A case is data and comes from its seed alone. tools.agents.simulation runs
+   them."
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest]]
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.agents :as ma]
             [tools.agents.anthropic.credentials :as creds]
             [tools.agents.anthropic.support :refer [err-type everything json-reply]]
+            [tools.agents.simulation :as sim :refer [cover!]]
             [tools.agents.temp-files :refer [delete-tree! temp-dir]]
             [tools.agents.token :as token])
   (:import [java.io File]
@@ -24,59 +21,35 @@
            [java.nio.file.attribute PosixFilePermissions]))
 
 ;; ---------------------------------------------------------------------------
-;; Cases, seeds, shrinking
+;; Cases
 ;; ---------------------------------------------------------------------------
-
-(defn- env-long [k default] (or (some-> (System/getenv k) parse-long) default))
 
 (def ^:private ^:dynamic ^java.util.Random *random* nil)
 
 (defn- rint [n] (.nextInt *random* (int n)))
 (defn- pct [n] (< (rint 100) n))
-(defn- pick [xs] (nth xs (rint (count xs))))
+(defn- pick [xs] (sim/pick *random* xs))
 (defn- times "n results of f, evaluated now." [n f] (vec (repeatedly n f)))
 
 (defn- weighted
   "One of the keys of kvs, a flat vector of key and weight."
   [kvs]
-  (loop [x (rint (reduce + (take-nth 2 (rest kvs)))), [k w & more] kvs]
-    (if (< x w) k (recur (- x w) more))))
+  (sim/weighted *random* (map (fn [[k w]] [w k]) (partition 2 kvs))))
 
 (defn- outcome "{:value v} or {:error e}." [f]
   (try {:value (f)} (catch Exception e {:error e})))
 
-(defn- checked
-  "The problem check finds in the case, or nil; what check throws is one too."
-  [check c]
-  (try (check c)
-       (catch Exception e {:kind [:check-threw (str e)]})))
-
 (defn- without [v i] (into (subvec v 0 i) (subvec v (inc i))))
 
-(defn- shrunk
-  "c with every operation left out that the same kind of problem does not need."
-  [check c]
-  (let [kind (:kind (checked check c))]
-    (loop [c c, i (dec (count (:ops c)))]
-      (if (neg? i)
-        c
-        (let [smaller (update c :ops without i)]
-          (recur (if (= kind (:kind (checked check smaller))) smaller c) (dec i)))))))
-
 (defn- simulate
-  "Check cases of (generate), each from its own seed, up to the first problem."
-  [generate check cases]
-  (let [first-seed (env-long "SIM_SEED" 2153)]
-    (doseq [seed (range first-seed (+ first-seed (env-long "SIM_COUNT" cases)))
-            :let [c (binding [*random* (java.util.Random. (* 1000003 (inc seed)))] (generate))
-                  problem (checked check c)]
-            :while (or (nil? problem)
-                       (let [small (shrunk check c)]
-                         (is (nil? problem) (str "seed " seed "\nshrunk case " (pr-str small)
-                                                 "\nits problem " (pr-str (checked check small))))
-                         false))]
-      nil)
-    (is true "every case ran")))
+  "check gives nil or {:kind k ...}; a failing case loses every operation that
+   the same kind of problem does not need."
+  [label generate check cases]
+  (sim/check! (str "anthropic, " label)
+              {:gen     (fn [r] (binding [*random* r] (generate)))
+               :check   (fn [c] (when-let [problem (check c)] {:class (:kind problem) :detail (dissoc problem :kind)}))
+               :smaller (fn [c] (map #(assoc c :ops %) (sim/drop-each (:ops c))))
+               :n       cases}))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. A streamed message
@@ -234,6 +207,7 @@
                   (if error {:error (err-type error)} {:message value :complete (a/stream-complete? value)}))
         want    (message-model ops)
         got     (summary (outcome #(a/accumulate-stream ops)))]
+    (cover! (or (:error want) [:complete (:complete want)]))
     (cond
       (not= want got) {:kind [:accumulate (:error want) (:error got)] :want want :got got}
       (every? #(string? (get % "type")) ops)
@@ -241,7 +215,7 @@
             streamed (summary (outcome #(a/accumulate-stream (a/messages-stream client {}))))]
         (when (not= want streamed) {:kind [:over-the-wire (:error want) (:error streamed)] :want want :got streamed})))))
 
-(deftest accumulated-message-simulation (simulate generate-message check-message 600))
+(deftest accumulated-message-simulation (simulate "message" generate-message check-message 600))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. A session: await-idle, resume-stream, await-resumed
@@ -361,6 +335,7 @@
         new-ids (remove old (keep #(get % "id") (subvec ops open)))
         waited  (idle-result (outcome #(ma/await-idle ops)))
         woken   (idle-result (outcome #(ma/await-resumed (ma/resume-stream client "s"))))]
+    (cover! [(first (idle-model ops)) (first woken)])
     (cond
       (not= [:stream :list] (take 2 @asked))        {:kind :stream-not-opened-first}
       (not= history (:history resumed))             {:kind :history}
@@ -372,7 +347,7 @@
       (not= (resumed-model history live) woken)     (let [want (resumed-model history live)]
                                                       {:kind [:await-resumed (first want) (first woken)] :want want :got woken}))))
 
-(deftest resumed-session-simulation (simulate generate-session check-session 400))
+(deftest resumed-session-simulation (simulate "session" generate-session check-session 400))
 
 ;; ---------------------------------------------------------------------------
 ;; Files of the next two
@@ -519,10 +494,11 @@
   (let [root (temp-dir)]
     (try
       (let [want (chain-model ops), got (chain-result ops root)]
+        (cover! (take 2 want))
         (when (not= want got) {:kind [:chain (take 2 want) (take 2 got)] :want want :got got}))
       (finally (delete-tree! root)))))
 
-(deftest credential-chain-simulation (simulate generate-chain check-chain 250))
+(deftest credential-chain-simulation (simulate "credential chain" generate-chain check-chain 250))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Tokens that expire: file, server and clock change between the calls
@@ -639,6 +615,7 @@
                        ;; A caller that comes after a failure asks again, and
                        ;; may fail for another reason: the refresh token is used up.
                        again?  (and (> callers 1) (= :error (first result)))]
+                   (cover! kinds)
                    (cond
                      (some :leak answers) {:problem {:kind [:leak kinds] :leaked (some :leak answers)}}
                      (not (and (some #(= result (:result %)) answers)
@@ -717,4 +694,4 @@
                           ops)))
       (finally (delete-tree! dir)))))
 
-(deftest token-refresh-simulation (simulate generate-refresh check-refresh 200))
+(deftest token-refresh-simulation (simulate "token refresh" generate-refresh check-refresh 200))
