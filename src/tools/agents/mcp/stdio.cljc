@@ -110,22 +110,24 @@
    Safe from any thread. A stream gets every change notified after its
    acknowledgment, once, and none after its cancellation was handled."
   [conn notification]
-  (locking (:lock conn)
-    (let [tagged (keep (fn [sub] (server/subscription-notification sub notification))
-                       (vals @(:subscriptions conn)))]
-      (doseq [n tagged] ((:send! conn) n))
-      (count tagged))))
+  (let [lock (:lock conn)]
+    (locking lock
+      (let [tagged (keep (fn [sub] (server/subscription-notification sub notification))
+                         (vals @(:subscriptions conn)))]
+        (doseq [n tagged] ((:send! conn) n))
+        (count tagged)))))
 
 (defn close-subscriptions!
   "End every open subscription gracefully — the server SHOULD answer the
    original `subscriptions/listen` request before the stream goes away, so
    the client can tell a clean close from a dropped transport."
   [conn]
-  (locking (:lock conn)
-    (let [ids (keys @(:subscriptions conn))]
-      (reset! (:subscriptions conn) {})
-      (doseq [id ids]
-        ((:send! conn) (server/close-subscription id))))))
+  (let [lock (:lock conn)]
+    (locking lock
+      (let [ids (keys @(:subscriptions conn))]
+        (reset! (:subscriptions conn) {})
+        (doseq [id ids]
+          ((:send! conn) (server/close-subscription id)))))))
 
 (defn- send-response!
   "Write a response. One that JSON cannot hold (a handler returned a Date, a
@@ -145,7 +147,8 @@
     sent))
 
 (defn- dispatch! [conn message]
-  (let [;; :emit! flushes each notification as it is produced rather than
+  (let [lock (:lock conn)
+        ;; :emit! flushes each notification as it is produced rather than
         ;; after the handler returns, which is what makes progress reporting
         ;; on a long-running tool actually progressive.
         res (server/handle (:server conn) message {:emit! (:send! conn)})]
@@ -154,7 +157,7 @@
     (when-let [cancelled (:cancelled res)]
       ;; On stdio, notifications/cancelled is also how a client closes a
       ;; subscription stream: it references the listen request's id.
-      (locking (:lock conn)
+      (locking lock
         (swap! (:subscriptions conn) dissoc (:request-id cancelled))))
     (if-let [r (:response res)]
       (assoc res :response (send-response! conn r))
@@ -165,8 +168,9 @@
    as soon as the client has the acknowledgment reaches it. The id of an open
    stream cannot name a second one: the client could not tell them apart."
   [conn message]
-  (locking (:lock conn)
-    (let [id (get message "id")]
+  (let [lock (:lock conn)
+        id (get message "id")]
+    (locking lock
       (if (contains? @(:subscriptions conn) id)
         {:response (send-response! conn (mcp/error-response id mcp/invalid-request
                                                             "A subscriptions/listen stream with this id is open"))

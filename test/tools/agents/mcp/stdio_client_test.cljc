@@ -16,10 +16,11 @@
   [& lines] (str/join "\n" (map #(str "printf '%s\\n' '" % "'") lines)))
 
 (defmacro ^:private with-child
-  "Runs body with name bound to a transport to a sh running script. The child
-   is ended whatever happens; body has 30 s."
-  [[name script opts] & body]
-  `(let [~name (stdio/connect! ["sh" "-c" ~script] ~opts)
+  "Runs body with name bound to the transport of a child. The child is ended
+   whatever happens; body has 30 s."
+  {:clj-kondo/lint-as 'clojure.core/let}
+  [[name transport] & body]
+  `(let [~name ~transport
          done# (promise)]
      (doto (Thread. (fn [] (when (= :late (deref done# 30000 :late)) (.destroyForcibly ^Process (:process ~name)))))
        (.setDaemon true) (.start))
@@ -28,9 +29,11 @@
             (deliver done# true)
             (run! #(.destroyForcibly ^java.lang.ProcessHandle %)
                   (iterator-seq (.iterator (.descendants (.toHandle ^Process (:process ~name))))))
-            (.destroyForcibly ^Process (:process ~name)))))
+            (.destroyForcibly ^Process (:process ~name))))))
 
-  )
+(defn- sh
+  "A transport to a sh running script."
+  [script opts] (stdio/connect! ["sh" "-c" script] opts))
 
 (defn- outcome
   "The value of f, or [:type cause?] of what it throws."
@@ -54,33 +57,33 @@
 ;; ---------------------------------------------------------------------------
 
 (deftest lines-that-are-no-message-are-skipped
-  (with-child [t (str "read l\n" (say "Debugger listening on port 5" "" "   " "5" "[]" "null" "{not json" (answer 1))
-                      "\nread l\n" (say (answer 2))) nil]
+  (with-child [t (sh (str "read l\n" (say "Debugger listening on port 5" "" "   " "5" "[]" "null" "{not json" (answer 1))
+                      "\nread l\n" (say (answer 2))) nil)]
     (is (= {"id" 1} (dissoc (get (ask t 1) "result") "resultType")))
     (is (= 2 (get (ask t 2) "id")))))
 
 (deftest an-answer-nobody-asked-for-is-a-violation
-  (with-child [t (str "read l\n" (say (answer 77)) "\nread l\n" (say (answer 1) (answer 2)) "\nread l") nil]
+  (with-child [t (sh (str "read l\n" (say (answer 77)) "\nread l\n" (say (answer 1) (answer 2)) "\nread l") nil)]
     (is (= [protocol-violation false] (outcome #(ask t 1))))
     (testing "and the next request gets its own answer"
       (is (= 2 (get (ask t 2) "id"))))))
 
 (deftest an-error-without-an-id-answers-the-one-request-that-waits
-  (with-child [t (str "read l\n" (say (mcp/write-json (mcp/error-response nil -32700 "Parse error"))) "\nread l") nil]
+  (with-child [t (sh (str "read l\n" (say (mcp/write-json (mcp/error-response nil -32700 "Parse error"))) "\nread l") nil)]
     (is (= -32700 (get-in (ask t 1) ["error" "code"])))))
 
 (deftest notifications-arrive-before-the-answer-they-precede
   (let [seen (atom [])
         note (fn [i] (mcp/write-json (mcp/notification "notifications/x" {"i" i})))]
-    (with-child [t (str "read l\n" (apply say (concat (map note (range 50)) [(answer 1)])) "\nread l")
-                 {:on-notification #(swap! seen conj (get-in % ["params" "i"]))}]
+    (with-child [t (sh (str "read l\n" (apply say (concat (map note (range 50)) [(answer 1)])) "\nread l")
+                 {:on-notification #(swap! seen conj (get-in % ["params" "i"]))})]
       (ask t 1)
       (is (= (range 50) @seen)))))
 
 (deftest an-on-notification-that-throws-reaches-the-caller-and-no-other-request
   (let [thrown? (atom false)]
-    (with-child [t (str "read l\n" (say (mcp/write-json (mcp/notification "notifications/x")) (answer 1)) "\nread l\n" (say (answer 2)) "\nread l")
-                 {:on-notification (fn [_] (when (compare-and-set! thrown? false true) (throw (ex-info "mine" {:type ::mine}))))}]
+    (with-child [t (sh (str "read l\n" (say (mcp/write-json (mcp/notification "notifications/x")) (answer 1)) "\nread l\n" (say (answer 2)) "\nread l")
+                 {:on-notification (fn [_] (when (compare-and-set! thrown? false true) (throw (ex-info "mine" {:type ::mine}))))})]
       (is (= [::mine false] (outcome #(ask t 1))))
       (is (= 2 (get (ask t 2) "id"))))))
 
@@ -90,8 +93,8 @@
 
 (deftest an-on-stderr-that-throws-does-not-stop-the-child
   (let [lines (atom 0)]
-    (with-child [t (str "read l\nyes 0123456789012345678901234567890123456789 | head -c 1000000 >&2\n" (say (answer 1)) "\nread l")
-                 {:on-stderr (fn [_] (swap! lines inc) (throw (ex-info "x" {})))}]
+    (with-child [t (sh (str "read l\nyes 0123456789012345678901234567890123456789 | head -c 1000000 >&2\n" (say (answer 1)) "\nread l")
+                 {:on-stderr (fn [_] (swap! lines inc) (throw (ex-info "x" {})))})]
       (is (= 1 (get (deref (in-thread #(ask t 1)) 15000 {}) "id")))
       (is (< 1000 @lines)))))
 
@@ -100,12 +103,12 @@
 ;; ---------------------------------------------------------------------------
 
 (deftest a-child-that-is-gone-is-a-transport-error
-  (with-child [t "exit 3" nil]
+  (with-child [t (sh "exit 3" nil)]
     (.waitFor ^Process (:process t))
     (is (= transport-error (first (outcome #(ask t 1)))))
     (is (= transport-error (first (outcome #(ask t 2)))))
     (is (= 3 ((:close! t)))))
-  (with-child [t "read l" nil]
+  (with-child [t (sh "read l" nil)]
     (is (= transport-error (first (outcome #(ask t 1)))))))
 
 (deftest a-command-that-cannot-be-started
@@ -124,8 +127,8 @@
 (deftest a-cancelled-request-returns-nil-at-once-and-its-late-answer-is-skipped
   ;; The child answers request 1 only after it has read the cancellation and request 2.
   (let [reading (promise)]
-    (with-child [t (str "read l\necho reading >&2\nread cancel\nread l\n" (say (answer 1) (answer 2)) "\nread l")
-                 {:on-stderr (fn [_] (deliver reading true))}]
+    (with-child [t (sh (str "read l\necho reading >&2\nread cancel\nread l\n" (say (answer 1) (answer 2)) "\nread l")
+                 {:on-stderr (fn [_] (deliver reading true))})]
       (let [c (client/client {:name "c" :send! (:send! t)})
             pending (in-thread #(ask t 1))]
         (is (true? (deref reading 10000 false)))
@@ -134,7 +137,7 @@
         (is (= 2 (get (ask t 2) "id")))))))
 
 (deftest close!-ends-what-waits-and-returns-the-exit-code
-  (with-child [t "while read l; do echo reading >&2; done; exit 4" nil]
+  (with-child [t (sh "while read l; do echo reading >&2; done; exit 4" nil)]
     (let [pending (in-thread #(ask t 1))
           closed (in-thread #((:close! t)))]
       (is (= 4 (deref closed 10000 :blocked)))
@@ -145,7 +148,7 @@
 
 (deftest close!-during-a-request-returns-nil-from-it
   (let [reading (promise)]
-    (with-child [t "read l; echo reading >&2; read l" {:on-stderr (fn [_] (deliver reading true))}]
+    (with-child [t (sh "read l; echo reading >&2; read l" {:on-stderr (fn [_] (deliver reading true))})]
       (let [pending (in-thread #(ask t 1))]
         (is (true? (deref reading 10000 false)))
         ((:close! t))
@@ -156,8 +159,8 @@
     (testing label
       (let [pid (promise)]
         ;; the loop's sleep is a process of its own, which must go too
-        (with-child [t (str trap "sleep 300 &\necho $! >&2\nwhile :; do sleep 0.1; done")
-                     {:on-stderr (fn [l] (deliver pid (parse-long (str/trim l)))) :close-timeout-ms 200}]
+        (with-child [t (sh (str trap "sleep 300 &\necho $! >&2\nwhile :; do sleep 0.1; done")
+                     {:on-stderr (fn [l] (deliver pid (parse-long (str/trim l)))) :close-timeout-ms 200})]
           (let [grandchild (deref pid 10000 nil)]
             (is (integer? (deref (in-thread #((:close! t))) 10000 :blocked)))
             (is (not (.isAlive ^Process (:process t))))
@@ -169,8 +172,8 @@
 (deftest an-interrupted-request-throws-and-leaves-the-connection-usable
   (let [reading (promise)
         result (promise)]
-    (with-child [t (str "read l\necho reading >&2\nread l\n" (say (answer 1) (answer 2)) "\nread l")
-                 {:on-stderr (fn [_] (deliver reading true))}]
+    (with-child [t (sh (str "read l\necho reading >&2\nread l\n" (say (answer 1) (answer 2)) "\nread l")
+                 {:on-stderr (fn [_] (deliver reading true))})]
       (let [thread (doto (Thread. (fn [] (deliver result (try (ask t 1) (catch InterruptedException _ :interrupted) (catch Throwable e e)))))
                      (.setDaemon true) (.start))]
         (is (true? (deref reading 10000 false)))

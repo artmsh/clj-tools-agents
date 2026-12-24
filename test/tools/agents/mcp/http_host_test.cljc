@@ -24,9 +24,10 @@
 (defn- text-of [response] (mcp/output-text (get (mcp/read-json (:body response)) "result")))
 
 (defmacro ^:private with-server
-  "Runs body with name bound to what serve! returned for srv and opts."
-  [[name srv opts] & body]
-  `(let [~name (http/serve! ~srv ~opts)]
+  "Runs body with name bound to a started server, and stops it."
+  {:clj-kondo/lint-as 'clojure.core/let}
+  [[name started] & body]
+  `(let [~name ~started]
      (try ~@body (finally ((:stop! ~name))))))
 
 (deftest handlers-run-beside-each-other
@@ -37,7 +38,7 @@
         waiting (java.util.concurrent.CountDownLatch. n)
         srv (server/server {:name "s" :tools [{:name "wait" :handler (fn [_ _] (.countDown waiting) (deref gate 15000 "gave up"))}
                                               {:name "open" :handler (fn [_ _] (deliver gate "opened") "ok")}]})]
-    (with-server [s srv nil]
+    (with-server [s (http/serve! srv nil)]
       (let [calls (mapv (fn [_] (let [p (promise)]
                                   (doto (Thread. (fn [] (deliver p (try (text-of (post (:port s) (call-message "wait")))
                                                                         (catch Exception e (class e))))))
@@ -56,7 +57,7 @@
 
 (deftest silent-clients-keep-nobody-waiting
   (let [srv (server/server {:name "s" :tools [{:name "t" :handler (fn [_ _] "ran")}]})]
-    (with-server [s srv nil]
+    (with-server [s (http/serve! srv nil)]
       (let [sockets (mapv (fn [i]
                             (half-request (:port s)
                                           (case (int (mod i 3))
@@ -74,7 +75,7 @@
         code (fn [r] [(:status r) (get-in (mcp/read-json (:body r)) ["error" "code"]) (contains? (mcp/read-json (:body r)) "id")])
         text (fn [n] (str/join (repeat n "x")))
         chunked (fn [n] (java.io.ByteArrayInputStream. (.getBytes ^String (text n) "UTF-8")))]
-    (with-server [s srv {:max-body-bytes 1000}]
+    (with-server [s (http/serve! srv {:max-body-bytes 1000})]
       ;; not JSON, so a body that is let through is a parse error
       (doseq [[body expected] [[(text 1000) [400 -32700 false]] [(text 1001) [413 -32600 false]] [(text 1900) [413 -32600 false]]
                                [(chunked 1000) [400 -32700 false]] [(chunked 1001) [413 -32600 false]]]]
@@ -82,7 +83,7 @@
       (testing "and the server serves on"
         (is (= "ran" (text-of (post (:port s) (call-message "t")))))))
     (testing "the limit is 64 MiB unless it is given"
-      (with-server [s srv nil]
+      (with-server [s (http/serve! srv nil)]
         (is (= [400 -32700 false] (code (post-text (:port s) (text 9000000)))))))))
 
 (deftest a-limit-that-is-none-is-refused
@@ -111,7 +112,7 @@
   (let [srv (server/server {:name "s" :tools [{:name "t" :handler (fn [_ _] "ran")
                                                :input-schema {"type" "object" "properties" {"r" {"type" "string" "x-mcp-header" "R"}}}}]})
         message (assoc-in (call-message "t") ["params" "arguments"] {"r" "eu"})]
-    (with-server [s srv nil]
+    (with-server [s (http/serve! srv nil)]
       (is (= 200 (:status (post (:port s) message {"Mcp-Param-R" "eu"}))))
       (doseq [twice [["eu" "us"] ["us" "eu"]]]
         (is (= 400 (:status (post (:port s) message {"Mcp-Param-R" twice}))) (pr-str twice))))))

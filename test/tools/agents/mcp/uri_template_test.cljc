@@ -1,7 +1,7 @@
 (ns tools.agents.mcp.uri-template-test
   "Which URI templates a server takes, and what their variables match."
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+            [clojure.test :refer [deftest is]]
             [tools.agents.mcp :as mcp]
             [tools.agents.mcp.server :as server]))
 

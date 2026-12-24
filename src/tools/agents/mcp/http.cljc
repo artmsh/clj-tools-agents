@@ -626,8 +626,9 @@
    absolute http(s) URL with a host and no user information."
   [url]
   (or (validate/userinfo-problem url)
-      (let [uri (when (string? url)
-                  (try (java.net.URI. url) (catch java.net.URISyntaxException _ nil)))]
+      (let [^java.net.URI uri
+            (when (string? url)
+              (try (java.net.URI. url) (catch java.net.URISyntaxException _ nil)))]
         (when-not (and uri
                        (contains? #{"http" "https"} (some-> (.getScheme uri) str/lower-case))
                        (.getHost uri))

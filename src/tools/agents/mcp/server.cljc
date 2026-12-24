@@ -383,7 +383,7 @@
         (cond
           (segment-value? v) [v (subs s (+ idx (count lit)))]
           (str/includes? v "/") nil
-          :else (recur (inc idx)))))))
+          :else (recur (inc (long idx))))))))
 
 (defn match-uri-template
   "Match `uri` against `template`, returning a map of variable name -> value,
