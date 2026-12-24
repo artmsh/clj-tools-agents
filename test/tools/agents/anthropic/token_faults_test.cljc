@@ -119,3 +119,41 @@
       (is (= [:tools.agents.anthropic.error/token-exchange 400] ((juxt :type :status) (ex-data e))))
       (is (str/includes? (ex-message e) "[REDACTED]"))
       (is (not-any? #(leaks? e %) ["OLDACCESSSECRET" "REFRESHSECRET"]) (pr-str body)))))
+
+;; ---------------------------------------------------------------------------
+;; The credentials file as a source of tokens
+;; ---------------------------------------------------------------------------
+
+(deftest unusable-stored-access-token-is-a-profile-error
+  (doseq [bad           [5 true {"v" "STOREDSECRET"} "  " "STOREDSECRET\n"]
+          [kind config] {"user_oauth" oauth-config "externally rotated" (update oauth-config "authentication" dissoc "client_id")
+                         "oidc_federation" (oidc-config)}
+          expires-at    (if (= "user_oauth" kind) [1 9999999999] [9999999999])]
+    (testing (str kind " " (pr-str bad) " " expires-at)
+      (let [dir (profile-dir config {"access_token" bad "refresh_token" "r" "expires_at" expires-at})
+            [http requests] (recorder (constantly (json-reply good-reply)))
+            e (thrown #(token/token! (default-source dir http)))]
+        (is (= [:tools.agents.anthropic.error/profile (str (profile-file dir "credentials"))]
+               ((juxt :type :path) (ex-data e))))
+        (is (not (leaks? e "STOREDSECRET")))
+        (is (= [] @requests))))))
+
+(deftest unusable-stored-refresh-token-is-not-posted
+  (doseq [bad [5 true {"v" "STOREDSECRET"} "  "]]
+    (let [[http requests] (recorder (constantly (json-reply good-reply)))
+          e (thrown #(token/token! (default-source (profile-dir oauth-config (assoc expired-creds "refresh_token" bad)) http)))]
+      (is (= :tools.agents.anthropic.error/token-exchange (err-type e)) (pr-str bad))
+      (is (not (leaks? e "STOREDSECRET")))
+      (is (= [] @requests)))))
+
+(deftest symlink-as-oidc-cache-is-refused-also-when-it-dangles
+  (doseq [target [(java.io.File. (str (profile-dir oauth-config expired-creds)) "missing")
+                  (profile-file (profile-dir oauth-config expired-creds) "credentials")]]
+    (let [dir  (profile-dir (oidc-config) nil)
+          link (.toPath (profile-file dir "credentials"))]
+      (.mkdirs (.getParentFile (profile-file dir "credentials")))
+      (java.nio.file.Files/createSymbolicLink link (.toPath ^java.io.File target)
+                                              (make-array java.nio.file.attribute.FileAttribute 0))
+      (is (= :tools.agents.anthropic.error/profile
+             (err-type (thrown #(token/token! (default-source dir (constantly (json-reply good-reply))))))))
+      (is (java.nio.file.Files/isSymbolicLink link) "left as it was"))))
