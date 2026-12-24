@@ -274,7 +274,7 @@
                    here, since the client record is associative.
      :webhook-secret  secret for tools.agents.openai.webhooks verification
                    (falls back to OPENAI_WEBHOOK_SECRET; key absent when
-                   unset). An explicit `:secret` passed to verify-signature /
+                   unset or \"\"). An explicit `:secret` passed to verify-signature /
                    unwrap still wins.
      :timeout-ms   request deadline in ms, default 600000 (openai-python's
                    `DEFAULT_TIMEOUT` 600 s); nil disables it. Covers the whole
@@ -327,7 +327,7 @@
    (let [creds (resolve-client-credentials opts getenv)
          org   (or (:organization opts) (getenv "OPENAI_ORG_ID"))
          proj  (or (:project opts) (getenv "OPENAI_PROJECT_ID"))
-         whsec (if (some? (:webhook-secret opts)) (:webhook-secret opts) (getenv "OPENAI_WEBHOOK_SECRET"))]
+         whsec (or (not-empty (:webhook-secret opts)) (not-empty (getenv "OPENAI_WEBHOOK_SECRET")))]
      (map->OpenAIClient
       (cond-> (merge {:base-url    (or (:base-url opts) (getenv "OPENAI_BASE_URL") default-base-url)
                       :max-retries (if (number? (:max-retries opts))
@@ -873,6 +873,16 @@
                            (str arg " " problem ", got " (pr-str id))))
                     {:type :tools.agents.openai/invalid-request})))
   id)
+
+(defn decode-base64
+  "The bytes of a standard-alphabet, padded base64 String, or nil when s is
+   anything else: java.util.Base64's MIME decoder skips what is not base64
+   and its basic one accepts missing padding. Public (not ^:private) for the
+   sibling namespaces only."
+  ^bytes [s]
+  (when (and (string? s) (zero? (rem (count s) 4)))
+    (try (.decode (java.util.Base64/getDecoder) ^String s)
+         (catch IllegalArgumentException _ nil))))
 
 (defn- model-path
   "\"/models/{model}\", the id encoded as the SDK's `path_template`
