@@ -348,6 +348,9 @@
                        (throw (ex-info (str "tools.agents.anthropic/client: " k " must be nil or a positive "
                                             "number of milliseconds, got: " (pr-str (get opts k)))
                                        {:type :tools.agents.anthropic.error/invalid-options :option k})))
+         _           (when-let [problem (validate/userinfo-problem explicit)]
+                       (throw (ex-info (str "tools.agents.anthropic/client: the base URL " problem)
+                                       {:type :tools.agents.anthropic.error/invalid-credentials})))
          creds       (resolve-client-credentials opts getenv (or explicit default-base-url)
                                                  (or http-opt http/request!))
          ;; kwarg > ANTHROPIC_BASE_URL > profile base_url > default (_client.py:231-240,260-274)

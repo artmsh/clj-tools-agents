@@ -52,12 +52,12 @@
    No assertion, access token or refresh token ever appears in an error
    message or ex-data.
 
-   Depends on tools.agents.http and tools.agents.json only, never on
-   tools.agents.anthropic (which requires this namespace)."
+   Never depends on tools.agents.anthropic (which requires this namespace)."
   (:require [clojure.string :as str]
             [tools.agents.http :as http]
             [tools.agents.json :as json]
-            [tools.agents.token :as token])
+            [tools.agents.token :as token]
+            [tools.agents.validate :as validate])
   (:import [java.nio.file CopyOption FileSystems Files LinkOption OpenOption
             StandardCopyOption StandardOpenOption]
            [java.nio.file.attribute FileAttribute PosixFilePermission PosixFilePermissions]
@@ -170,23 +170,19 @@
 ;; Base URL (_constants.py:116-132 _require_https)
 ;; ---------------------------------------------------------------------------
 
-(defn- https-or-loopback? [url]
-  (let [lowered (str/lower-case (str url))]
-    (or (str/starts-with? lowered "https://")
-        (str/starts-with? lowered "http://localhost")
-        (str/starts-with? lowered "http://127.0.0.1")
-        (str/starts-with? lowered "http://[::1]"))))
-
-(defn- cleartext-message [field url]
-  (str field " must use https (got " (pr-str url) "); the token-exchange "
-       "endpoint carries secret material and cannot be used over cleartext HTTP."))
+(defn- insecure-url-message
+  "nil when a secret may be sent to url: https, or http to a loopback host
+   (localhost, 127.0.0.0/8 or ::1, by the PARSED host), and no user
+   information in it. Else the message for field. The URL is not shown, it
+   may hold a password."
+  [field url]
+  (when-let [problem (validate/secure-url-problem url)]
+    (str field " " problem "; the token-exchange endpoint carries secret material.")))
 
 (defn- require-https!
-  "The token POST carries the assertion, so only https:// or a loopback
-   http:// URL is accepted."
+  "The token POST carries the assertion, see insecure-url-message."
   [url]
-  (when-not (https-or-loopback? url)
-    (invalid-options! (cleartext-message "base-url" url))))
+  (some-> (insecure-url-message "base-url" url) invalid-options!))
 
 (defn- strip-trailing-slashes [s]
   (str/replace s #"/+$" ""))
@@ -1051,16 +1047,15 @@
          config-file (profile-file dir "configs" profile)
          bound       (when (some? base-url)
                        (let [b (strip-trailing-slashes (str base-url))]
-                         (when-not (https-or-loopback? b)
-                           (profile-error! (cleartext-message (str config-file ": base_url") b) config-file))
+                         (some-> (insecure-url-message "the client's base URL" b) (profile-error! config-file))
                          b))
          config      (load-config! config-file profile getenv)
          auth        (get config "authentication")
          cfg-base    (when (truthy? (get config "base_url"))
                        (strip-trailing-slashes (str (get config "base_url"))))
          token-base  (or cfg-base bound default-base-url)
-         _           (when-not (https-or-loopback? token-base)
-                       (profile-error! (cleartext-message (str config-file ": base_url") token-base) config-file))
+         _           (some-> (insecure-url-message (str config-file ": base_url") token-base)
+                             (profile-error! config-file))
          override    (get auth "credentials_path")
          creds-file  (if (truthy? override)
                        (java.io.File. ^String (expand-user (str override) home))
@@ -1126,8 +1121,8 @@
          dir  (config-dir opts)]
      (when (try (.isFile (profile-file dir "configs" (active-profile (assoc opts :config-dir dir))))
                 (catch Exception _ false))
-       (when (and (some? base-url) (not (https-or-loopback? (strip-trailing-slashes (str base-url)))))
-         (profile-error! (cleartext-message "base-url" base-url)))
+       (when (some? base-url)
+         (some-> (insecure-url-message "base-url" (strip-trailing-slashes (str base-url))) profile-error!))
        (try
          (profile-source (assoc opts :config-dir dir))
          (catch clojure.lang.ExceptionInfo e
