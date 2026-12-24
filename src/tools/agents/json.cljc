@@ -16,6 +16,11 @@
    string, and the MCP stdio transport's newline framing depends on an
    encoded message never containing a raw newline.
 
+   STRICT both ways (RFC 8259): what is no JSON is refused and never guessed
+   at, and nothing but JSON is written. Arrays and objects may be nested 1,000
+   levels deep (`max-depth`), on every thread of both runtimes: neither
+   direction recurses, so the size of the stack does not matter.
+
    ERROR CONTRACT. Every failure is an ex-info whose message starts with
    `<prefix>/write-json: `, `<prefix>/read-json: ` or `<prefix>/read-jsonl: `
    and whose ex-data carries `:type` — `:encode-type` for encoding,
@@ -40,9 +45,18 @@
 ;; Encoding
 ;; ---------------------------------------------------------------------------
 
-(defn- encode-error! [{:keys [prefix encode-type]} v]
-  (throw (ex-info (str prefix "/write-json: unsupported value: " (pr-str v))
-                  {:type encode-type})))
+(def max-depth
+  "How many arrays and objects may be nested in one another, for reading and
+   for writing, on both runtimes. One level more is a typed error."
+  1000)
+
+(defn- encode-error! [{:keys [prefix encode-type]} msg]
+  (throw (ex-info (str prefix "/write-json: " msg) {:type encode-type})))
+
+(defn- unsupported!
+  "Names the class and never the value: it may hold a credential."
+  [opts v]
+  (encode-error! opts (str "unsupported value: " (if (nil? v) "nil" (.getName (class v))))))
 
 (defn json-key->str
   "Coerce a map key (string/keyword/symbol) to its wire string form, verbatim
@@ -54,229 +68,251 @@
      (string? k) k
      (keyword? k) (name k)
      (symbol? k) (name k)
-     :else (encode-error! opts k))))
+     :else (unsupported! opts k))))
 
-(defn- control-char? [c] (< (int c) 0x20))
-
-(defn- escape-controls
-  "Slow path: \\u00XX-escape every remaining character below 0x20. Entered
-   only when one is actually present, so an ordinary string pays a single
-   linear scan and no allocation."
-  [s]
-  (str/join (map (fn [c] (if (control-char? c) (format "\\u%04x" (int c)) (str c))) s)))
+(def ^:private unwritable-char
+  "What is left to escape after the short escapes: the other characters below
+   0x20, and a surrogate without its other half, which no encoding of the text
+   could carry. Java matches by code point, so a complete pair is no match."
+  #"[\x00-\x1f\x{D800}-\x{DFFF}]")
 
 (defn- encode-string [s]
-  (let [escaped (-> s
-                    (str/replace "\\" "\\\\")   ;; MUST run first — later rules insert backslashes
-                    (str/replace "\"" "\\\"")
-                    (str/replace "\n" "\\n")
-                    (str/replace "\r" "\\r")
-                    (str/replace "\t" "\\t")
-                    (str/replace "\b" "\\b")
-                    (str/replace "\f" "\\f"))]
-    (str "\""
-         (if (some control-char? escaped) (escape-controls escaped) escaped)
-         "\"")))
+  (str "\""
+       (-> s
+           (str/replace "\\" "\\\\")   ;; MUST run first — later rules insert backslashes
+           (str/replace "\"" "\\\"")
+           (str/replace "\n" "\\n")
+           (str/replace "\r" "\\r")
+           (str/replace "\t" "\\t")
+           (str/replace "\b" "\\b")
+           (str/replace "\f" "\\f")
+           (str/replace unwritable-char #(format "\\u%04x" (int (first %)))))
+       "\""))
+
+(defn- encode-number [opts v]
+  (cond
+    (ratio? v) (unsupported! opts v)
+    (and (float? v) (or (Double/isNaN (double v)) (Double/isInfinite (double v))))
+    (encode-error! opts "unsupported value: a number that is not finite")
+    :else (str v)))
+
+(defn- members
+  "The [encoded-key value] pairs of a map, whose keys must differ as text."
+  [opts m]
+  (let [names (mapv #(json-key->str opts %) (keys m))]
+    (when-not (or (every? string? (keys m)) (= (count names) (count (set names))))
+      (encode-error! opts "two keys of one object have the same text, as :a and \"a\" do"))
+    (map vector (map encode-string names) (vals m))))
+
+(defn- write-value
+  "Encode v without recursion: a stack of [closing-bracket rest-of-the-items
+   first?] frames, one for each open container. An item of an object is a
+   pair."
+  [opts v]
+  (let [out (StringBuilder.)]
+    (loop [v v, stack ()]
+      (let [object? (map? v)
+            array?  (and (not object?) (or (vector? v) (seq? v)))
+            stack   (if (or object? array?)
+                      (do (when (= max-depth (count stack))
+                            (encode-error! opts (str "nested deeper than " max-depth " levels")))
+                          (.append out (if object? "{" "["))
+                          (conj stack (if object? ["}" (members opts v) true] ["]" v true])))
+                      (do (.append out ^String (cond
+                                                 (string? v)  (encode-string v)
+                                                 (nil? v)     "null"
+                                                 (true? v)    "true"
+                                                 (false? v)   "false"
+                                                 (number? v)  (encode-number opts v)
+                                                 (keyword? v) (encode-string (name v))
+                                                 :else        (unsupported! opts v)))
+                          stack))
+            ;; Close every container that has no item left.
+            stack   (loop [stack stack]
+                      (let [[close items] (first stack)]
+                        (if (or (nil? close) (seq items))
+                          stack
+                          (do (.append out ^String close) (recur (rest stack))))))]
+        (if-let [[close items first?] (first stack)]
+          (let [item (first items)
+                object? (= "}" close)]
+            (when-not first? (.append out ","))
+            (when object? (.append out ^String (first item)) (.append out ":"))
+            (recur (if object? (second item) item)
+                   (conj (rest stack) [close (rest items) false])))
+          (str out))))))
 
 (defn write-json
   "Encode a Clojure value as a JSON string. Map keys may be strings, keywords
-   or symbols (encoded via `name`, verbatim). Keyword values are encoded the
-   same way as strings. A ratio is rejected rather than emitted as invalid
-   `n/d`. The output never contains a raw character below 0x20."
+   or symbols (encoded via `name`, verbatim, so without a namespace). Keyword
+   values are encoded the same way as strings.
+
+   Only valid JSON leaves this function. Refused with the typed encode
+   ex-info, which names the class of a value and never the value: a ratio, NaN
+   and the infinities, two keys of one map with the same text (:a and \"a\",
+   :x/id and :y/id), nesting deeper than `max-depth`, and any type not listed
+   in the ns docstring. The output never contains a raw character below 0x20,
+   and a surrogate without its other half is written as an escape."
   ([v] (write-json default-opts v))
   ([opts v]
-   (cond
-     (nil? v) "null"
-     (true? v) "true"
-     (false? v) "false"
-     (string? v) (encode-string v)
-     (keyword? v) (encode-string (name v))
-     (and (number? v) (ratio? v)) (encode-error! opts v)
-     (number? v) (str v)
-     (map? v) (str "{"
-                   (str/join "," (map (fn [[k val]]
-                                        (str (encode-string (json-key->str opts k)) ":" (write-json opts val)))
-                                      v))
-                   "}")
-     (or (vector? v) (list? v) (seq? v)) (str "[" (str/join "," (map #(write-json opts %) v)) "]")
-     :else (encode-error! opts v))))
+   (try
+     (write-value opts v)
+     ;; Not from the nesting; a lazy seq of the caller can still overflow.
+     (catch StackOverflowError _
+       (encode-error! opts "the value is too deeply nested")))))
 
 ;; ---------------------------------------------------------------------------
 ;; Decoding. Every helper takes `fail`, a fn of one message that throws the
 ;; caller's typed parse ex-info.
 ;; ---------------------------------------------------------------------------
 
-(defn- ws-char? [c] (contains? #{" " "\t" "\n" "\r"} c))
-(defn- digit-str? [c] (contains? #{"0" "1" "2" "3" "4" "5" "6" "7" "8" "9"} c))
+(def ^:private token
+  "One token and the white space before it. Groups: 1 the text of a string up
+   to its end or its first escape, 2 the closing quote if it came to that;
+   3 punctuation; 4 the integer part of a number, 5 the rest of it; 6 a
+   literal. The quantifiers are possessive: linear, and without recursion."
+  (re-pattern (str "[ \\t\\n\\r]*+(?:"
+                   "\"([^\"\\\\\\x00-\\x1f]*+)(\"?+)"
+                   "|([\\[\\]{},:])"
+                   "|(-?+(?:0|[1-9][0-9]*+))((?:\\.[0-9]++)?+(?:[eE][+-]?+[0-9]++)?+)"
+                   "|(true|false|null))")))
 
-(defn- peek-char [s i]
-  (when (< i (count s)) (subs s i (inc i))))
+(def ^:private escape
+  "One escape of a string and the plain text after it. Groups: 1 a short
+   escape, 2 four hexadecimal digits, 3 the text, 4 the closing quote."
+  (re-pattern (str "\\\\(?:([\"\\\\/bfnrt])|u([0-9a-fA-F]{4}))"
+                   "([^\"\\\\\\x00-\\x1f]*+)(\"?+)")))
 
-(defn- skip-ws [s i]
-  (let [n (count s)]
+(def ^:private short-escapes
+  {"n" "\n" "\"" "\"" "\\" "\\" "/" "/" "r" "\r" "t" "\t" "b" "\b" "f" "\f"})
+
+(defn- match-at
+  "Does m match in s from i on?"
+  [^java.util.regex.Matcher m ^String s i]
+  (.lookingAt (.region m (int i) (.length s))))
+
+(defn- unexpected! [fail s i]
+  (let [i (loop [i i] (if (contains? #{\space \tab \newline \return} (get s i)) (recur (inc i)) i))]
+    (fail (if (< i (count s))
+            (str "unexpected character at position " i)
+            "unexpected end of input"))))
+
+(defn- parse-escapes
+  "The rest of a string whose escape-free beginning is `text` and whose first
+   escape stands at i, as [string end]. A surrogate pair needs no special case:
+   its two halves decode to two UTF-16 chars whose concatenation IS the
+   supplementary code point."
+  [fail s text i]
+  (let [^java.util.regex.Matcher m (re-matcher escape s)
+        out (StringBuilder. ^String text)]
     (loop [i i]
-      (if (and (< i n) (ws-char? (subs s i (inc i))))
-        (recur (inc i))
-        i))))
+      (when-not (match-at m s i)
+        (fail (cond
+                (>= i (count s)) "unterminated string"
+                (= \\ (get s i)) (str "invalid escape at position " i)
+                :else            (str "unescaped control character at position " i))))
+      (.append out ^String (if-let [c (.group m 1)]
+                             (get short-escapes c)
+                             (str (char (Integer/parseInt (.group m 2) 16)))))
+      (.append out (.group m 3))
+      (if (= "" (.group m 4))
+        (recur (.end m))
+        [(str out) (.end m)]))))
 
-(declare parse-value)
+(defn- parse-number [fail ^String integer rest-of-it i]
+  (if (= "" rest-of-it)
+    (if (< (count integer) 19)
+      (Long/parseLong integer)
+      (let [n (BigInteger. integer)]
+        (if (< (.bitLength n) 64) (.longValue n) (bigint n))))
+    (let [n (Double/parseDouble (str integer rest-of-it))]
+      (when (Double/isInfinite n)
+        (fail (str "number out of range at position " i)))
+      n)))
 
-(defn- parse-literal [fail s i lit val]
-  (let [end (+ i (count lit))]
-    (if (and (<= end (count s)) (= (subs s i end) lit))
-      [val end]
-      (fail (str "invalid literal at position " i)))))
-
-(defn- int-leading-zero?
-  "True when tok is an integer token (no '.'/'e'/'E') with a disallowed
-   leading zero, e.g. \"010\" or \"-010\". JSON's number grammar forbids this
-   shape, but Clojure's reader silently treats such tokens as OCTAL literals
-   (\"010\" -> 8) — so parse-number must reject them itself rather than hand
-   them to `read-string`."
-  [tok]
-  (let [digits (if (str/starts-with? tok "-") (subs tok 1) tok)]
-    (and (> (count digits) 1)
-         (str/starts-with? digits "0")
-         (every? digit-str? (map str digits)))))
-
-(defn- parse-number [fail s i]
-  (let [n (count s) start i]
-    (loop [j i]
-      (if (and (< j n)
-               (let [c (subs s j (inc j))]
-                 (or (digit-str? c) (contains? #{"-" "+" "." "e" "E"} c))))
-        (recur (inc j))
-        (if (= j start)
-          (fail (str "invalid number at position " i))
-          (let [tok (subs s start j)]
-            (if (and (not (str/includes? tok "."))
-                     (not (str/includes? tok "e"))
-                     (not (str/includes? tok "E"))
-                     (int-leading-zero? tok))
-              (fail (str "invalid number (leading zero) at position " i))
-              [(read-string tok) j])))))))
-
-(defn- parse-string-escaped
-  "Slow path for a JSON string that actually contains a backslash escape.
-   i points at the opening quote. A surrogate pair (`\\ud83c\\udf89`) needs
-   no special case: its two halves decode to two UTF-16 chars whose
-   concatenation IS the supplementary code point."
-  [fail s i]
-  (let [n (count s)]
-    (loop [j (inc i) pieces []]
-      (when (>= j n) (fail "unterminated string"))
-      (let [c (subs s j (inc j))]
-        (cond
-          (= c "\"") [(str/join pieces) (inc j)]
-
-          (= c "\\")
-          (do
-            (when (>= (inc j) n) (fail "unterminated escape"))
-            (let [esc (subs s (inc j) (+ j 2))]
+(defn- parse
+  "Decode the one JSON value s holds, without recursion: `acc` is the
+   container being filled, nil outside of any; k the key its next value
+   belongs to; `stack` the [acc k] of the containers around it. `state` says
+   what may come next:
+     :value  :item (a value or ])  :key  :member (a key or })
+     :colon  :next (a comma or the closing bracket)  :end"
+  [fail s]
+  (let [^java.util.regex.Matcher m (re-matcher token s)]
+    (loop [i 0, state :value, acc nil, k nil, stack ()]
+      (if (= :end state)
+        (if (re-matches #"[ \t\n\r]*+" (subs s i))
+          acc
+          (fail (str "text after the value, at position " i)))
+        (let [_      (when-not (match-at m s i) (unexpected! fail s i))
+              end    (.end m)
+              punct  (.group m 3)
+              value? (or (= :value state) (= :item state))]
+          (cond
+            ;; a string, number or literal
+            (nil? punct)
+            (let [text    (.group m 1)
+                  [v end] (cond
+                            (nil? text)            [(if-let [n (.group m 4)]
+                                                      (parse-number fail n (.group m 5) i)
+                                                      (case (.group m 6) "true" true "false" false nil))
+                                                    end]
+                            (not= "" (.group m 2)) [text end]
+                            :else                  (parse-escapes fail s text end))
+                  end     (long end)]
               (cond
-                (= esc "\"") (recur (+ j 2) (conj pieces "\""))
-                (= esc "\\") (recur (+ j 2) (conj pieces "\\"))
-                (= esc "/")  (recur (+ j 2) (conj pieces "/"))
-                (= esc "n")  (recur (+ j 2) (conj pieces "\n"))
-                (= esc "r")  (recur (+ j 2) (conj pieces "\r"))
-                (= esc "t")  (recur (+ j 2) (conj pieces "\t"))
-                (= esc "b")  (recur (+ j 2) (conj pieces "\b"))
-                (= esc "f")  (recur (+ j 2) (conj pieces "\f"))
-                (= esc "u")
-                (do
-                  (when (> (+ j 6) n) (fail "unterminated unicode escape"))
-                  (let [code (Integer/parseInt (subs s (+ j 2) (+ j 6)) 16)]
-                    (recur (+ j 6) (conj pieces (str (char code))))))
-                :else (fail (str "invalid escape at position " j)))))
+                value?
+                (cond
+                  (nil? acc)    (recur end :end v nil stack)
+                  (vector? acc) (recur end :next (conj acc v) nil stack)
+                  :else         (recur end :next (assoc acc k v) nil stack))
 
-          ;; Literal run: take it to the next quote or backslash in ONE piece,
-          ;; so the piece count tracks the number of escapes rather than the
-          ;; length of the string.
-          :else
-          (let [k (loop [k j]
-                    (if (or (>= k n)
-                            (= (subs s k (inc k)) "\"")
-                            (= (subs s k (inc k)) "\\"))
-                      k
-                      (recur (inc k))))]
-            (recur k (conj pieces (subs s j k)))))))))
+                (and text (or (= :key state) (= :member state)))
+                (recur end :colon acc v stack)
 
-(defn- parse-string
-  "Decode a JSON string starting at the opening quote i. Fast path: scan to
-   the closing quote and, if no backslash was seen on the way, one `subs` IS
-   the result — no per-character work. Only a string that actually contains
-   an escape falls through to parse-string-escaped."
-  [fail s i]
-  (let [n (count s)]
-    (loop [j (inc i)]
-      (if (>= j n)
-        (fail "unterminated string")
-        (let [c (subs s j (inc j))]
-          (cond
-            (= c "\"") [(subs s (inc i) j) (inc j)]
-            (= c "\\") (parse-string-escaped fail s i)
-            :else (recur (inc j))))))))
+                :else (unexpected! fail s i)))
 
-(defn- parse-array [fail s i]
-  (let [i (skip-ws s (inc i))]
-    (if (= (peek-char s i) "]")
-      [[] (inc i)]
-      (loop [i i acc []]
-        (let [[v i2] (parse-value fail s i)
-              acc (conj acc v)
-              i3 (skip-ws s i2)
-              c (peek-char s i3)]
-          (cond
-            (= c ",") (recur (skip-ws s (inc i3)) acc)
-            (= c "]") [acc (inc i3)]
-            :else (fail (str "expected ',' or ']' at position " i3))))))))
+            (and value? (or (= "{" punct) (= "[" punct)))
+            (do (when (= max-depth (count stack))
+                  (fail (str "nested deeper than " max-depth " levels at position " i)))
+                (if (= "{" punct)
+                  (recur end :member {} nil (conj stack [acc k]))
+                  (recur end :item [] nil (conj stack [acc k]))))
 
-(defn- parse-object [fail s i]
-  (let [i (skip-ws s (inc i))]
-    (if (= (peek-char s i) "}")
-      [{} (inc i)]
-      (loop [i i acc {}]
-        (when (not= (peek-char s i) "\"") (fail (str "expected string key at position " i)))
-        (let [[k i2] (parse-string fail s i)
-              i3 (skip-ws s i2)]
-          (when (not= (peek-char s i3) ":") (fail (str "expected ':' at position " i3)))
-          (let [i4 (skip-ws s (inc i3))
-                [v i5] (parse-value fail s i4)
-                acc (assoc acc k v)
-                i6 (skip-ws s i5)
-                c (peek-char s i6)]
-            (cond
-              (= c ",") (recur (skip-ws s (inc i6)) acc)
-              (= c "}") [acc (inc i6)]
-              :else (fail (str "expected ',' or '}' at position " i6)))))))))
+            (and (= "," punct) (= :next state))
+            (recur end (if (vector? acc) :value :key) acc nil stack)
 
-(defn- parse-value [fail s i]
-  (let [i (skip-ws s i)
-        c (peek-char s i)]
-    (cond
-      (nil? c) (fail "unexpected end of input")
-      (= c "{") (parse-object fail s i)
-      (= c "[") (parse-array fail s i)
-      (= c "\"") (parse-string fail s i)
-      (= c "t") (parse-literal fail s i "true" true)
-      (= c "f") (parse-literal fail s i "false" false)
-      (= c "n") (parse-literal fail s i "null" nil)
-      (or (digit-str? c) (= c "-")) (parse-number fail s i)
-      :else (fail (str "unexpected character '" c "' at position " i)))))
+            (and (= ":" punct) (= :colon state))
+            (recur end :value acc k stack)
+
+            (or (and (= "}" punct) (or (= :member state) (and (= :next state) (map? acc))))
+                (and (= "]" punct) (or (= :item state) (and (= :next state) (vector? acc)))))
+            (let [[outer k] (first stack)
+                  stack     (rest stack)]
+              (cond
+                (nil? outer)    (recur end :end acc nil stack)
+                (vector? outer) (recur end :next (conj outer acc) nil stack)
+                :else           (recur end :next (assoc outer k acc) nil stack)))
+
+            :else (unexpected! fail s i)))))))
 
 (defn read-json
   "Decode a JSON string into a Clojure value: objects become maps with STRING
    keys, arrays become vectors, numbers stay numbers (integers stay
-   integers). Throws a typed parse ex-info on malformed input — never
-   returns a partial result."
+   integers, of any size; one with a fraction or an exponent is a double).
+
+   Strict RFC 8259: s holds one value and white space, nothing else. Throws a
+   typed parse ex-info on anything else, on a number beyond the range of a
+   double and on nesting deeper than `max-depth` — never returns a partial
+   result."
   ([s] (read-json default-opts s))
   ([{:keys [prefix parse-type]} s]
    (let [fail (fn [msg] (throw (ex-info (str prefix "/read-json: " msg) {:type parse-type})))]
+     (when-not (string? s)
+       (fail (str "not a String: " (if (nil? s) "nil" (.getName (class s))))))
      (try
-       (first (parse-value fail s (skip-ws s 0)))
-       (catch Exception e
-         (throw (ex-info (str prefix "/read-json: malformed JSON: " e)
-                         {:type parse-type})))))))
+       (parse fail s)
+       (catch StackOverflowError _ (fail "nested too deeply"))))))
 
 (declare ^:private read-lines)
 
@@ -333,6 +369,8 @@
   (fn [x]
     (try
       (f x)
+      (catch StackOverflowError _
+        (throw (ex-info (str prefix "/" fn-name ": nested too deeply for this codec") {:type type})))
       (catch Exception e
         (if (= type (:type (ex-data e)))
           (throw e)
@@ -342,9 +380,10 @@
 
 (defn wrap-codec
   "Bind a caller-supplied codec {:read (fn [s]) :write (fn [v])} to one error
-   contract (opts as for `codec`), returning a full codec map. Any exception
-   the caller's fns throw becomes this contract's typed ex-info (message
-   `<prefix>/read-json: ` / `<prefix>/write-json: `, the original as cause);
+   contract (opts as for `codec`), returning a full codec map. Any exception,
+   and any stack overflow, of the caller's fns becomes this contract's typed
+   ex-info (message `<prefix>/read-json: ` / `<prefix>/write-json: `, an
+   exception as cause);
    one already carrying the contract's :type passes through. :read-jsonl is
    derived from :read with `read-jsonl`'s laziness, blank-line and `:line`
    rules. :key->str stays the built-in coercion. Wrapping twice is harmless."

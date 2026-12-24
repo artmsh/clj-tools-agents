@@ -161,6 +161,89 @@
         (is (= ::json/parse-error (:type (ex-data e))))
         (is (str/starts-with? (ex-message e) "tools.agents.json/read-json: "))))))
 
+(defn- outcome "[:ok v], or the :type and class of what f throws, an Error too." [f]
+  (try [:ok (f)] (catch Throwable e [(:type (ex-data e)) (.getName (class e))])))
+
+(defn- nested-text [open middle close n]
+  (str (str/join (repeat n open)) middle (str/join (repeat n close))))
+
+(defn- depth "Without recursion, unlike = on such a value." [v]
+  (loop [v v n 0]
+    (cond (map? v) (recur (get v "a") (inc n)) (vector? v) (recur (first v) (inc n)) :else n)))
+
+(deftest nesting-is-limited-to-1000-levels-on-every-thread
+  ;; The stack of a pooled thread is much smaller than that of the main one.
+  (doseq [[where run] {"this thread" #(%) "a pooled thread" #(deref (future (%)))}
+          [kind text value]
+          [["arrays" #(nested-text "[" "" "]" %) #(nth (iterate vector []) (dec %))]
+           ["objects" #(nested-text "{\"a\":" "1" "}" %) #(nth (iterate (partial hash-map "a") 1) %)]
+           ["both" #(nested-text "[{\"a\":" "1" "}]" (quot % 2)) #(nth (iterate (fn [v] [{"a" v}]) 1) (quot % 2))]]]
+    (testing (str kind " on " where)
+      (is (= [:ok 1000] (run (fn [] (outcome #(depth (json/read-json (text 1000))))))))
+      (is (= [:ok (text 1000)] (run (fn [] (outcome #(json/write-json (value 1000)))))))
+      (doseq [n [1002 100000]]
+        (is (= [::json/parse-error "clojure.lang.ExceptionInfo"] (run (fn [] (outcome #(depth (json/read-json (text n))))))) n)
+        (is (= [::json/encode-error "clojure.lang.ExceptionInfo"] (run (fn [] (outcome #(count (json/write-json (value n))))))) n))))
+  (testing "containers beside one another do not add up"
+    (is (= (vec (repeat 3000 [])) (json/read-json (json/write-json (repeat 3000 []))))))
+  (testing "100,000 open brackets and nothing else"
+    (is (= ::json/parse-error (first (outcome #(json/read-json (str/join (repeat 100000 "["))))))))
+  (testing "a codec of the caller that overflows"
+    (letfn [(overflow [x] (inc (overflow x)))]
+      (let [c (json/wrap-codec {:read overflow :write overflow} {})]
+        (is (= ::json/parse-error (first (outcome #((:read c) "1")))))
+        (is (= ::json/encode-error (first (outcome #((:write c) 1)))))))))
+
+(deftest an-encoding-error-names-the-class-not-the-value
+  (doseq [v [#{"SECRET"} (java.util.HashMap. {"api_key" "SECRET"}) {["SECRET"] 1} {"tool" (java.util.ArrayList. ["SECRET"])}
+             (with-meta #{1} {:type "SECRET"})]]
+    (let [e (thrown #(json/write-json v))]
+      (is (= ::json/encode-error (:type (ex-data e))))
+      (is (not (str/includes? (str (ex-message e) (ex-data e)) "SECRET"))))
+    (is (str/starts-with? (str (ex-message (thrown #(json/write-json #{1})))) "tools.agents.json/write-json: unsupported value: clojure.lang."))))
+
+(deftest read-json-accepts-one-rfc-8259-value-and-nothing-else
+  (doseq [bad (concat
+               ;; text after the value
+               ["{\"a\":1} x" "{\"a\":1}{\"b\":2}" "1 2" "[1]]" "nullx" "truefalse" "0x10" "2r1" "\"a\"\"b\"" "{}," "1 //"]
+               ;; numbers outside of the grammar, or out of range
+               (for [n ["-" "--1" "-.5" "-e" "1." "1.e5" "01.5" "-01.5" "00.1" "1e" "1e+" "1-2" "+1" ".5" "1.5.5" "1e5e5"
+                        "00" "NaN" "Infinity" "-Infinity" "1e400" "-1e400" "1N" "1/2"]
+                     form [n (str "[" n "]") (str "{\"a\":" n "}")]]
+                 form)
+               ;; strings
+               ["\"\\u+123\"" "\"\\u-123\"" "\"\\u00 1\"" "\"\\u12G4\"" "\"\\u\"" "\"a\nb\"" "\"a\tb\"" "\"\\n\n\"" "{\"a\nb\":1}"
+                (str "\"" (char 0) "\"") (str "\"\\u" (apply str (repeat 4 (char 0x661))) "\"")]
+               ;; punctuation, and what JSON does not have
+               ["[,]" "[1,]" "{,}" "{\"a\":1,}" "{\"a\"}" "{1:2}" "[1 2]" "[1:2]" "[}" "{]" "]" ":" "'a'" "[1}" "{\"a\":1]"
+                "True" (str (char 0xfeff) "{}") (str (char 0xa0) "1") "\f1"])]
+    (is (= ::json/parse-error (:type (ex-data (thrown #(json/read-json bad))))) (pr-str bad)))
+  (testing "what is left is accepted"
+    (doseq [[text v] {" \t\r\n1 \t\r\n" 1 "-0" 0 "0" 0 "-0.0" -0.0 "1E+2" 100.0 "1e-2" 0.01 "0e999" 0.0 "1e308" 1e308 "1e-400" 0.0
+                      "9223372036854775807" Long/MAX_VALUE "-9223372036854775808" Long/MIN_VALUE
+                      "9223372036854775808" 9223372036854775808N "-123456789012345678901" -123456789012345678901N
+                      (str "\"" (char 127) (char 0x2028) "\"") (str (char 127) (char 0x2028))}]
+      (is (= v (json/read-json text)) (pr-str text)))
+    (is (= "-0.0" (str (json/read-json "-0.0"))))
+    (is (= [Long Long] (map (comp class json/read-json) ["9223372036854775807" "-9223372036854775808"])))))
+
+(deftest write-json-refuses-what-json-cannot-say
+  (testing "numbers that are not finite"
+    (doseq [v [##NaN ##Inf ##-Inf Float/NaN Float/POSITIVE_INFINITY]
+            form [v [v] {"a" v}]]
+      (is (= ::json/encode-error (:type (ex-data (thrown #(json/write-json form))))) (pr-str form))))
+  (testing "two keys with the same text"
+    (doseq [m [{:a 1 "a" 2} {:x/id 1 :y/id 2} {'a 1 :a 2} {"m" [{:a 1 "a" 1}]}]]
+      (is (= ::json/encode-error (:type (ex-data (thrown #(json/write-json m))))) (pr-str m)))
+    (is (= "{\"id\":1}" (json/write-json {:x/id 1})) "a namespace alone is dropped, as documented")))
+
+(deftest a-surrogate-without-its-other-half-survives-utf-8
+  (let [high (str (char 0xd83c)) low (str (char 0xdf89))
+        utf8 (fn [^String s] (String. (.getBytes s "UTF-8") "UTF-8"))]
+    (doseq [v [(str "a" high "b") low (str low high) (str high high low) (str high low low) {high 1} (str high "\n")]]
+      (is (= v (json/read-json (utf8 (json/write-json v)))) (pr-str (map int (if (map? v) high v)))))
+    (is (= (str "\"" high low "\"") (json/write-json (str high low))) "a pair is written as it is")))
+
 ;; ---------------------------------------------------------------------------
 ;; JSON Lines
 ;; ---------------------------------------------------------------------------

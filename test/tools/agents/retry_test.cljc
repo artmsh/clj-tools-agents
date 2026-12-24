@@ -167,3 +167,23 @@
     (retry/with-retries (status-policy [{:status 500} {:status 200}] calls slept
                                        :delay (constantly 7.5)))
     (is (= [7.5] @slept))))
+
+(deftest an-interruption-ends-the-call-at-once
+  (doseq [[what e] {"as it is"            (InterruptedException. "stop")
+                    "wrapped by a client" (ex-info "connection failed" {:type ::connection}
+                                                   (java.io.IOException. (InterruptedException. "stop")))}]
+    (testing what
+      (let [calls (atom []) slept (atom []) asked (atom 0)
+            t     (try (retry/with-retries (status-policy [e {:status 200}] calls slept
+                                                          :rethrow? (fn [_] (swap! asked inc) false)
+                                                          :finish   (fn [o] (ex-info "typed" {} (:error o)))))
+                       (catch Throwable t t))]
+        (is (instance? InterruptedException t))
+        (is (= 1 (count @calls)) "nothing is sent again")
+        (is (= [[] 0] [@slept @asked])))))
+  (testing "during the pause before a retry"
+    (let [calls (atom [])]
+      (is (thrown? InterruptedException
+                   (retry/with-retries (status-policy [{:status 500} {:status 200}] calls (atom [])
+                                                      :sleep! (fn [_] (throw (InterruptedException.)))))))
+      (is (= 1 (count @calls))))))

@@ -4,7 +4,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [tools.agents.json :as json]
             [tools.agents.stream :as stream]
-            [tools.agents.test-support :refer [start-server! start-abort-server!]]))
+            [tools.agents.test-support :refer [input-stream start-server! start-abort-server! start-stall-server!]]))
 
 (defn- url [port path] (str "http://127.0.0.1:" port path))
 
@@ -269,3 +269,61 @@
              :on-error (fn [resp] (reset! seen (:body resp)))})
            (catch Exception _ nil))
       (is (= "boom" @seen)))))
+
+(deftest an-interrupted-reduce-throws-the-interruption
+  (let [{:keys [port stop!]}
+        (start-abort-server! 0 {:headers sse-headers :chunks ["data: 1\n\n"] :close-delay-ms 20000})]
+    (try
+      (let [s       (open port "/s" :on-read-error (fn [e] (ex-info "conn" {:type :client/connection} e)))
+            got-one (promise)
+            result  (promise)
+            t       (Thread. (fn [] (deliver result (try (reduce (fn [_ _] (deliver got-one true)) nil s)
+                                                         (catch Throwable e e)))))]
+        (.start t)
+        (is (true? (deref got-one 10000 :timeout)))
+        (.interrupt t)
+        (is (instance? InterruptedException (deref result 10000 :timeout)))
+        (is (= :failed (stream/outcome s))))
+      (finally (stop!)))))
+
+(defn- fake-stream [text opts]
+  (stream/open-event-stream (merge {:request {:method :post :url "https://fake.example/x"}
+                                    :send!   (fn [_] {:status 200 :headers {} :body (input-stream text)})}
+                                   opts)))
+
+(deftest no-event-is-delivered-after-close!
+  ;; All of the text arrives in one read, so the later events are buffered when close! comes.
+  (doseq [[what text opts after]
+          [["an event"          "data: 1\n\ndata: 2\n\ndata: 3\n\n" {} identity]
+           ["the end"           "data: 1\n\n" {} identity]
+           ["the last event"    "data: 1\n\ndata: [DONE]\n\n" {:done? #(= "[DONE]" (:data %))} identity]
+           ["a malformed event" "data: 1\n\ndata: {\n\n" {:decode json/read-json} identity]
+           ["reduced"           "data: 1\n\ndata: 2\n\n" {} reduced]]]
+    (testing (str "close! during the first event, then " what)
+      (let [s (fake-stream text opts)]
+        (is (= 1 (reduce (fn [n _] (stream/close! s) (after (inc n))) 0 s)))
+        (is (= :cancelled (stream/outcome s))))))
+  (testing "a close! that comes after the end changes nothing"
+    (doseq [[outcome text opts f] [[:eof "data: 1\n\n" {} conj]
+                                   [:done "data: 1\n\n" {:done? (constantly true)} conj]
+                                   [:reduced "data: 1\n\n" {} (fn [acc _] (reduced acc))]]]
+      (let [s (fake-stream text opts)]
+        (reduce f [] s)
+        (stream/close! s)
+        (is (= outcome (stream/outcome s)))))))
+
+(deftest the-timeout-bounds-the-body-of-a-non-2xx-answer
+  (let [{:keys [port stop! closed]} (start-stall-server! {:mode :body :status 500})
+        slow (start-stall-server! {:mode :trickle :status 500 :chunks (repeat 200 "x") :delay-ms 100})]
+    (try
+      (doseq [[what port] {"a stalled body" port "a slow body" (:port slow)}]
+        (testing what
+          (let [result (future (try (stream/open-event-stream
+                                     {:request  {:method :post :url (url port "/s") :body "{}" :timeout-ms 700}
+                                      :on-error (fn [_] (throw (ex-info "HTTP 500" {:type ::status})))})
+                                    (catch Throwable e e)))
+                r      (deref result 10000 :still-waiting)]
+            (is (instance? java.net.http.HttpTimeoutException r) (pr-str r)))))
+      (Thread/sleep 300)
+      (is (= 1 @closed) "the connection is closed, not left to the server")
+      (finally (stop!) ((:stop! slow))))))

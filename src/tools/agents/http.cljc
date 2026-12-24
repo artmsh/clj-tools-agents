@@ -31,7 +31,9 @@
      :timeout-ms          a deadline from send until `.send`'s response is
                           complete: the WHOLE response, body included, for
                           :as :string/:bytes; only until the response HEADERS
-                          for :as :stream. A stream's body is never cut by it,
+                          for :as :stream, plus the body when it is no
+                          stream but an error to be read (`error-body`). The
+                          body of a 2xx stream is never cut by it,
                           so a long SSE stream (or an MCP subscriptions/listen)
                           may run for hours; bound a stalled stream with
                           tools.agents.stream/close! from a watchdog.
@@ -159,7 +161,9 @@
                    java.nio.file.Path or java.io.InputStream
      :filename     optional; defaults to the file's own name for File/Path
      :content-type optional; defaults to application/octet-stream when the
-                   part has a filename, and is omitted otherwise
+                   part has a filename, and is omitted otherwise. With a
+                   control character, a line break for example, it throws
+                   :tools.agents.http/invalid-request: it could add a header
 
    Names are sent verbatim, so repeated names (`image[]` twice) and
    bracket-style names (`metadata[k]`) are just ordinary parts. Adjacent
@@ -175,6 +179,10 @@
     (doseq [{:keys [content filename content-type] :as part} parts]
       (let [filename     (or filename (file-name-of content))
             content-type (or content-type (when filename "application/octet-stream"))]
+        (when (re-find #"[\x00-\x1f\x7f]" (str content-type))
+          (throw (ex-info (str "tools.agents.http/multipart-chunks: the :content-type of part "
+                               (pr-str (:name part)) " contains a control character")
+                          {:type :tools.agents.http/invalid-request})))
         (write! (utf8 (str "--" boundary "\r\n"
                            "Content-Disposition: form-data; name=\"" (escape-disposition (:name part)) "\""
                            (when filename (str "; filename=\"" (escape-disposition filename) "\""))
@@ -229,6 +237,15 @@
    (into-array java.net.http.HttpRequest$BodyPublisher
                (map publisher (multipart-chunks parts boundary)))))
 
+(defn one-shot-body?
+  "Can the body of this `request!` map be sent only once? True when :body, or
+   the :content of a :multipart part, is an InputStream: a second attempt
+   would send what the first one left of it, usually nothing, and may get a
+   success for it. A client must not send such a request again, neither as a
+   retry nor after a 401. A String, byte[], File or Path can be sent again."
+  [{:keys [body multipart]}]
+  (boolean (some #(instance? java.io.InputStream %) (cons body (map :content multipart)))))
+
 (def default-timeout-ms
   "Default `:timeout-ms`: 600 s, openai-python's and anthropic-sdk-python's
    `DEFAULT_TIMEOUT = httpx.Timeout(timeout=600, connect=5.0)`."
@@ -240,9 +257,18 @@
 
 (defn timeout-option?
   "True for a valid `:timeout-ms` / `:connect-timeout-ms` value: nil
-   (disabled) or a positive number of milliseconds (truncated to a long)."
+   (disabled) or a positive number of milliseconds (truncated to a long), at
+   most 1e15, about 31,000 years: the JDK cannot add much more to a point in
+   time. NaN and the infinities are no timeouts."
   [x]
-  (or (nil? x) (and (number? x) (pos? x))))
+  (or (nil? x) (and (number? x) (pos? x) (<= x 1e15))))
+
+(defn- check-timeouts! [caller opts]
+  (doseq [k     [:timeout-ms :connect-timeout-ms]
+          :let  [v (get opts k)]
+          :when (not (timeout-option? v))]
+    (throw (ex-info (str "tools.agents.http/" caller ": " k " must be nil or a positive number of milliseconds up to 1e15, got: " (pr-str v))
+                    {:type :tools.agents.http/invalid-request :option k}))))
 
 (defn timeout-opts
   "The two timeout keys resolved from an options map: a key present in `opts`
@@ -277,6 +303,15 @@
                       (instance? java.net.SocketTimeoutException %))
                  (take-while some? (iterate #(.getCause ^Throwable %) e)))))
 
+(defn interruption
+  "The InterruptedException that `e` is or has in its cause chain, or nil.
+   The JDK wraps one in an IOException when it ends a read, and a request fn
+   or a token fetch may wrap it again. It is the caller's own wish to stop,
+   not a failure of the connection: rethrow it, and send nothing again."
+  [e]
+  (some #(when (instance? InterruptedException %) %)
+        (take-while some? (iterate #(.getCause ^Throwable %) e))))
+
 (defn client
   "Build a java.net.http.HttpClient pinned to HTTP/1.1. opts:
      :connect-timeout-ms  connect timeout, default `default-connect-timeout-ms`
@@ -285,6 +320,7 @@
    pool; `request!`'s own `:connect-timeout-ms` is then ignored."
   ([] (client nil))
   ([opts]
+   (check-timeouts! "client" (select-keys opts [:connect-timeout-ms]))
    (let [{:keys [connect-timeout-ms]} (timeout-opts opts)
          b (-> (java.net.http.HttpClient/newBuilder)
                (.version java.net.http.HttpClient$Version/HTTP_1_1))]
@@ -324,15 +360,18 @@
   (some (fn [[k _]] (= lc-name (str/lower-case (param-name k)))) headers))
 
 (defn- with-query [url query]
-  (if-let [qs (encode-params query)]
-    (str url (if (str/includes? url "?") "&" "?") qs)
-    url))
+  (let [url (str url)]
+    (if-let [qs (encode-params query)]
+      (str url (if (str/includes? url "?") "&" "?") qs)
+      url)))
 
 (defn- body-handler [as]
   (case (or as :string)
     :string (java.net.http.HttpResponse$BodyHandlers/ofString)
     :bytes  (java.net.http.HttpResponse$BodyHandlers/ofByteArray)
     :stream (java.net.http.HttpResponse$BodyHandlers/ofInputStream)))
+
+(defn- monotonic-ms ^long [] (quot (System/nanoTime) 1000000))
 
 (defn- await-response
   "The response of a sendAsync future, waiting at most timeout-ms (nil: no
@@ -357,6 +396,32 @@
       (.cancel f true)
       (throw e))))
 
+(defn- cannot-build!
+  "A request that never can be sent, whatever the network does. The value is
+   not shown and the JDK's exception, which quotes it, is not the cause: a
+   header may be a credential, and a URL may contain one."
+  ([problem msg] (cannot-build! problem msg nil))
+  ([problem msg extra]
+   (throw (ex-info (str "tools.agents.http/request!: " msg)
+                   (merge {:type :tools.agents.http/invalid-request :problem problem} extra)))))
+
+(defn- request-builder ^java.net.http.HttpRequest$Builder [url]
+  (or (try (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))
+           (catch IllegalArgumentException _ nil))
+      (cannot-build! :url "the :url is not an absolute http(s) URL")))
+
+(defn- add-header! [^java.net.http.HttpRequest$Builder builder header value]
+  (when-not (try (.header builder header (str value)) (catch IllegalArgumentException _ nil))
+    (cannot-build! :header (str "the header " (pr-str header) " cannot be sent: its value has a character that is not"
+                                " allowed, or its name is not allowed")
+                   {:header header})))
+
+(defn- set-method! [^java.net.http.HttpRequest$Builder builder method publisher]
+  (when-not (and (or (keyword? method) (string? method) (symbol? method))
+                 (try (.method builder (str/upper-case (name method)) publisher)
+                      (catch IllegalArgumentException _ nil)))
+    (cannot-build! :method "the :method is not the name of an HTTP method")))
+
 (defn request!
   "Perform one HTTP request. Takes a map:
 
@@ -368,7 +433,10 @@
      :headers     optional map of name -> value (a vector value sends the
                   header once per element; nil values are skipped)
      :body        nil | String (UTF-8) | byte[] | java.io.File |
-                  java.nio.file.Path | java.io.InputStream
+                  java.nio.file.Path | java.io.InputStream. An
+                  InputStream, also in a part of :multipart, can be sent
+                  once (`one-shot-body?`): pass one of the others to a
+                  client that is to retry
      :multipart   parts for `multipart-chunks`, instead of :body. Sets
                   `content-type: multipart/form-data; boundary=...` unless
                   :headers already has a content-type
@@ -376,7 +444,8 @@
                   :stream (java.io.InputStream)
      :timeout-ms  deadline in ms for the whole response with :as
                   :string/:bytes, for the response headers only with :as
-                  :stream (the body of a stream is never timed); default
+                  :stream (the body of a stream is never timed, but see
+                  `error-body`); default
                   `default-timeout-ms` (600 s) when the key is absent, none
                   when nil. See the ns docstring
      :connect-timeout-ms
@@ -391,42 +460,44 @@
 
    With `:as :stream` the call returns once the response headers arrive, and
    the caller owns the body: close it, e.g. with `with-open`, on every path,
-   including non-2xx responses, or the pooled connection stays checked out.
+   including non-2xx responses (`error-body` reads and closes those), or the
+   pooled connection stays checked out.
 
    Throws only when no response arrives: the transport exception (an
    IOException such as ConnectException, HttpConnectTimeoutException or
-   HttpTimeoutException, or an InterruptedException) propagates unwrapped,
-   as does an invalid URL's IllegalArgumentException. `timeout-exception?`
-   tells a timeout apart. An invalid timeout value throws
-   :tools.agents.http/invalid-request before any I/O."
+   HttpTimeoutException, or an InterruptedException) propagates unwrapped.
+   `timeout-exception?` tells a timeout apart.
+
+   A request that cannot be built throws an ex-info of :type
+   :tools.agents.http/invalid-request before any I/O. When the URL, a header
+   or the method is the reason, :problem in its ex-data is :url, :header or
+   :method, and :header is the name of the header. The value is never shown.
+   Sending it again cannot help, so clients must not retry it."
   [{:keys [method url query headers body multipart as] :as req}]
   (when (and (some? body) (some? multipart))
     (throw (ex-info "tools.agents.http/request!: :body and :multipart are mutually exclusive"
                     {:type :tools.agents.http/invalid-request})))
-  (let [{:keys [timeout-ms connect-timeout-ms]} (timeout-opts req)]
-    (doseq [[k v] [[:timeout-ms timeout-ms] [:connect-timeout-ms connect-timeout-ms]]]
-      (when-not (timeout-option? v)
-        (throw (ex-info (str "tools.agents.http/request!: " k " must be nil or a positive number of milliseconds, got: " (pr-str v))
-                        {:type :tools.agents.http/invalid-request :option k}))))
+  (let [{:keys [timeout-ms connect-timeout-ms] :as timeouts} (timeout-opts req)]
+    (check-timeouts! "request!" timeouts)
     (let [boundary  (when multipart (*boundary-fn*))
           headers   (cond-> (or headers {})
                       (and multipart (not (has-header? headers "content-type")))
                       (assoc "content-type" (str "multipart/form-data; boundary=" boundary)))
-          builder   (-> (java.net.http.HttpRequest/newBuilder (java.net.URI/create (with-query url query)))
-                        (.version java.net.http.HttpClient$Version/HTTP_1_1))
+          builder   (.version (request-builder (with-query url query)) java.net.http.HttpClient$Version/HTTP_1_1)
           handler   (body-handler as)]
       (doseq [[k v] headers
               v     (if (sequential? v) v [v])
               :when (some? v)]
-        (.header builder (param-name k) (str v)))
-      (.method builder (str/upper-case (name method))
-               (if multipart (multipart-publisher multipart boundary) (publisher body)))
+        (add-header! builder (param-name k) v))
+      (set-method! builder method (if multipart (multipart-publisher multipart boundary) (publisher body)))
       (let [^java.net.http.HttpClient c (or (:client req) (shared-client connect-timeout-ms))
-            ^java.net.http.HttpResponse resp
-            (await-response (.sendAsync c (.build builder) handler) timeout-ms)]
-        {:status  (.statusCode resp)
-         :headers (normalize-headers (.map (.headers resp)))
-         :body    (.body resp)}))))
+            request  (.build builder)
+            deadline (some-> timeout-ms long (+ (monotonic-ms)))
+            ^java.net.http.HttpResponse resp (await-response (.sendAsync c request handler) timeout-ms)]
+        (with-meta {:status  (.statusCode resp)
+                    :headers (normalize-headers (.map (.headers resp)))
+                    :body    (.body resp)}
+          {::deadline-ms deadline})))))
 
 (defn stream-body
   "The body of an `:as :stream` response as a java.io.InputStream. An
@@ -442,6 +513,41 @@
     :else (throw (ex-info (str "tools.agents.http/stream-body: unsupported :as :stream body "
                                (.getName (class body)))
                           {:type :tools.agents.http/invalid-response}))))
+
+(defn error-body
+  "The body of a response to an `:as :stream` request that will not be
+   streamed, a non-2xx one for example, as a UTF-8 String. Closes the body.
+
+   It is part of the answer, so it has to arrive within the request's
+   `:timeout-ms`: `request!` leaves the time it ends in the metadata of its
+   response. For a response without it, from an injected request fn,
+   `timeout-ms` counts from now (default `default-timeout-ms`; nil: no limit).
+   When the time is up the body is closed, which ends the connection, and
+   HttpTimeoutException is thrown, as for the headers. An interruption closes
+   it too and propagates."
+  (^String [response] (error-body response default-timeout-ms))
+  (^String [{:keys [body] :as response} timeout-ms]
+   (let [in       (stream-body body)
+         deadline (if-let [d (find (meta response) ::deadline-ms)]
+                    (val d)
+                    (some-> timeout-ms long (+ (monotonic-ms))))
+         result   (promise)
+         ;; A thread of its own: nothing else ends a read that the server, or
+         ;; the stream of an injected fn, never answers. A daemon, unlike the
+         ;; threads of `future`, so it cannot delay the end of the process.
+         _        (doto (Thread. (fn [] (deliver result (try {:bytes (.readAllBytes in)}
+                                                             (catch Throwable e {:error e})))))
+                    (.setDaemon true)
+                    (.start))
+         {:keys [bytes error]}
+         (try
+           (if deadline
+             (deref result (max 1 (- deadline (monotonic-ms))) {:error (java.net.http.HttpTimeoutException. "request timed out")})
+             @result)
+           (finally
+             (.close in)))]
+     (when error (throw error))
+     (String. ^bytes bytes "UTF-8"))))
 
 (defn request-fn?
   "True when x can serve as a client's `:http` option: a function or var
