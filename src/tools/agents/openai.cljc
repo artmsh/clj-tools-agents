@@ -131,6 +131,12 @@
 (defn- getenv [name]
   (System/getenv name))
 
+(defn- env-value
+  "The variable's value from getenv-fn, or nil: a blank one counts as unset."
+  [getenv-fn name]
+  (let [v (getenv-fn name)]
+    (when-not (str/blank? v) v)))
+
 (defn- sleep! [millis]
   (let [ms (long millis)]
     (when (pos? ms)
@@ -167,8 +173,8 @@
   [{:keys [api-key]} getenv-fn]
   (if (some? api-key)
     {:api-key (checked-credential "tools.agents.openai/client" ":api-key" api-key)}
-    (let [env-key (getenv-fn "OPENAI_API_KEY")]
-      (if (seq env-key)
+    (let [env-key (env-value getenv-fn "OPENAI_API_KEY")]
+      (if env-key
         {:api-key (checked-credential "tools.agents.openai/client" "OPENAI_API_KEY" env-key)}
         (throw (ex-info (str "tools.agents.openai/client: no credentials found — pass :api-key, "
                               "or set the OPENAI_API_KEY environment variable")
@@ -229,11 +235,43 @@
     :else
     (resolve-credentials opts getenv-fn)))
 
+(defn- invalid-option! [label k msg]
+  (throw (ex-info (str label ": " k " " msg) {:type :tools.agents.openai/invalid-options :option k})))
+
+(defn- checked-base-url
+  "url when requests can be built on it and it carries no user information,
+   which would be printed with the URL; else throws, without showing it."
+  [label url]
+  (when-let [problem (cond (not (string? url)) "is not a string"
+                           (str/blank? url)    "is blank"
+                           :else               (validate/userinfo-problem url))]
+    (invalid-option! label :base-url problem))
+  url)
+
+(defn- checked-header-option
+  "The :organization or :project to send, nil when none is given (nil or
+   blank). One that cannot be a header value throws, without showing it."
+  [label k v]
+  (when-not (or (nil? v) (and (string? v) (str/blank? v)))
+    (when-let [problem (validate/header-value-problem v)] (invalid-option! label k problem))
+    v))
+
+(defn- resolve-max-retries
+  "Retries after the first attempt: a negative number is 0, a fraction is
+   truncated, a non-number is the default. NaN, an infinity or a number no
+   long holds throws."
+  [label n]
+  (cond
+    (not (number? n))                         default-max-retries
+    (<= Long/MIN_VALUE n Long/MAX_VALUE)      (max 0 (long n))
+    :else (invalid-option! label :max-retries (str "must be a number of retries a long can hold, got: " (pr-str n)))))
+
 (defn client
   "Build an OpenAIClient record — the 'client object' analogue of Python's
    OpenAI(...) constructor. Resolves credentials eagerly (fails fast with a
    catchable ex-info BEFORE any network request); a callable :api-key or a
-   :credential-source is only checked here and called per attempt.
+   :credential-source is only checked here and called per attempt. A blank
+   environment variable counts as unset; an option wins over its variable.
 
    opts:
      :api-key      explicit API key -> sent as `Authorization: Bearer <key>`
@@ -263,13 +301,22 @@
                    (falls back to OPENAI_ORG_ID; header omitted entirely when
                    unset, matching the SDK's Omit() behavior)
      :project      optional project id -> `OpenAI-Project` header
-                   (falls back to OPENAI_PROJECT_ID; omitted when unset)
+                   (falls back to OPENAI_PROJECT_ID; omitted when unset).
+                   An :organization or :project that cannot be a header value
+                   throws {:type :tools.agents.openai/invalid-options}.
      :base-url     override API root, default `https://api.openai.com/v1`
                    (also resolved from OPENAI_BASE_URL). NOTE the `/v1` is
                    part of the base-url here, matching openai-python.
+                   A blank one, one that is not a String, or one with user
+                   information (user:password@host) throws
+                   {:type :tools.agents.openai/invalid-options}, here or,
+                   after `assoc`, before the request; it is not shown.
      :max-retries  how many times to retry a failed request, default 2
                    (`default-max-retries`, openai-python's own default). 0
-                   disables retries. The Python `with_options(max_retries=n)`
+                   disables retries. A negative number is 0, a fraction is
+                   truncated, a non-number is the default; NaN, an infinity
+                   or a number out of the long range throws
+                   {:type :tools.agents.openai/invalid-options}. The Python `with_options(max_retries=n)`
                    per-call override is just `(assoc client :max-retries n)`
                    here, since the client record is associative.
      :webhook-secret  secret for tools.agents.openai.webhooks verification
@@ -324,19 +371,19 @@
      (throw (ex-info (str "tools.agents.openai/client: " k " must be nil or a positive number of milliseconds, got: "
                           (pr-str (get opts k)))
                      {:type :tools.agents.openai/invalid-options :option k})))
-   (let [creds (resolve-client-credentials opts getenv)
-         org   (or (:organization opts) (getenv "OPENAI_ORG_ID"))
-         proj  (or (:project opts) (getenv "OPENAI_PROJECT_ID"))
-         whsec (or (not-empty (:webhook-secret opts)) (not-empty (getenv "OPENAI_WEBHOOK_SECRET")))]
+   (let [label "tools.agents.openai/client"
+         creds (resolve-client-credentials opts getenv)
+         pick  (fn [k env-name] (if (some? (get opts k)) (get opts k) (env-value getenv env-name)))
+         org   (checked-header-option label :organization (pick :organization "OPENAI_ORG_ID"))
+         proj  (checked-header-option label :project (pick :project "OPENAI_PROJECT_ID"))
+         whsec (or (not-empty (:webhook-secret opts)) (env-value getenv "OPENAI_WEBHOOK_SECRET"))]
      (map->OpenAIClient
-      (cond-> (merge {:base-url    (or (:base-url opts) (getenv "OPENAI_BASE_URL") default-base-url)
-                      :max-retries (if (number? (:max-retries opts))
-                                     (max 0 (long (:max-retries opts)))
-                                     default-max-retries)}
+      (cond-> (merge {:base-url    (checked-base-url label (or (pick :base-url "OPENAI_BASE_URL") default-base-url))
+                      :max-retries (resolve-max-retries label (:max-retries opts))}
                      (http/timeout-opts opts)
                      creds)
-        (seq org)  (assoc :organization org)
-        (seq proj)    (assoc :project proj)
+        org           (assoc :organization org)
+        proj          (assoc :project proj)
         (some? whsec) (assoc :webhook-secret whsec)
         (:http opts)  (assoc :http (:http opts))
         (:json opts)  (assoc :json (:json opts)))))))
@@ -631,16 +678,18 @@
    never reuses a previous attempt's map, so credentials that change between
    attempts (a refreshed token) land on the retry. `extra` is merged
    last and may override any default."
-  [credential client multipart? extra]
+  [label credential client multipart? extra]
   ;; OpenAI-Organization / OpenAI-Project must be ABSENT (not empty-valued)
-  ;; when unset — the SDK emits Omit() for them. cond->, never assoc-of-nil.
+  ;; when unset — the SDK emits Omit() for them, never assoc-of-nil.
   ;; A multipart body gets its content-type (with boundary) from
   ;; tools.agents.http/request!, so the JSON one is not set there.
-  (merge (cond-> {"authorization" (str "Bearer " credential)}
-           (not multipart?)             (assoc "content-type" "application/json")
-           (seq (:organization client)) (assoc "openai-organization" (:organization client))
-           (seq (:project client))      (assoc "openai-project" (:project client)))
-         extra))
+  (let [org  (checked-header-option label :organization (:organization client))
+        proj (checked-header-option label :project (:project client))]
+    (merge (cond-> {"authorization" (str "Bearer " credential)}
+             (not multipart?) (assoc "content-type" "application/json")
+             org              (assoc "openai-organization" org)
+             proj             (assoc "openai-project" proj))
+           extra)))
 
 (defn- streaming-requested? [body multipart]
   (boolean
@@ -668,10 +717,6 @@
   [e]
   (let [data (ex-data e)]
     (boolean (and data (keyword? (:type data)) (= "tools.agents.openai" (namespace (:type data)))))))
-
-(defn- resolve-max-retries [client]
-  (let [n (:max-retries client)]
-    (if (number? n) (max 0 (long n)) default-max-retries)))
 
 (defn- invalidate-credentials!
   "`request!` calls this on EVERY 401, with the credential that attempt
@@ -773,10 +818,10 @@
        (throw (ex-info (str label ": unsupported :as " (pr-str as) " — expected :json, :string, :bytes or :stream")
                        {:type :tools.agents.openai/invalid-request})))
      (when-not (= as :stream) (reject-streaming! label body multipart))
-     (let [url         (endpoint-url (:base-url client) path)
+     (let [url         (endpoint-url (checked-base-url label (:base-url client)) path)
            codec       (client-codec client)
            body-str    (when (some? body) ((:write codec) body))
-           max-retries (resolve-max-retries client)]
+           max-retries (resolve-max-retries label (:max-retries client))]
        (retry/with-retries
         {:max-retries           max-retries
          ;; Outside the try: a token fetch failure is not a connection failure.
@@ -787,7 +832,7 @@
                                                                    {:method  method
                                                                     :url     url
                                                                     :query   query
-                                                                    :headers (request-headers credential client (some? multipart) headers)
+                                                                    :headers (request-headers label credential client (some? multipart) headers)
                                                                     :as      (case as (:bytes :stream) as :string)}
                                                                    client req)
                                                             body-str  (assoc :body body-str)

@@ -42,13 +42,14 @@
 (defn resolve-webhook-secret
   "Explicit :secret > (:webhook-secret (:client opts)) >
    OPENAI_WEBHOOK_SECRET > throw :tools.agents.openai/missing-webhook-secret.
-   An empty String at any step counts as not given. :client is an optional
+   An empty String at any step, and a blank variable, count as not given.
+   :client is an optional
    tools.agents.openai/client record (the SDK's client-level
    `webhook_secret`). getenv-fn is injected for tests."
   [opts getenv-fn]
   (or (not-empty (:secret opts))
       (not-empty (:webhook-secret (:client opts)))
-      (not-empty (getenv-fn "OPENAI_WEBHOOK_SECRET"))
+      (let [v (getenv-fn "OPENAI_WEBHOOK_SECRET")] (when-not (str/blank? v) v))
       (fail! :tools.agents.openai/missing-webhook-secret
              (str "The webhook secret must either be set using the env var, "
                   "OPENAI_WEBHOOK_SECRET, or passed as :secret"))))
