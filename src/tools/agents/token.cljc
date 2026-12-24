@@ -88,7 +88,9 @@
                       the token's lifetime; default `default-refresh-skew-ms`
      :now-ms          clock, (fn [] epoch-ms); default System/currentTimeMillis
 
-   token! returns the cached token while fresh. Otherwise exactly one caller
+   token! returns the cached token while fresh. A token that expires is not
+   fresh when the clock is behind the time it was fetched at: how much of its
+   life is left cannot be known then. Otherwise exactly one caller
    runs fetch!; concurrent callers wait on that same in-flight fetch. A
    failed fetch throws its exception to the fetching caller and every waiter,
    leaves no in-flight state behind, and the next token! fetches again.
@@ -114,16 +116,16 @@
                          (pr-str refresh-skew-ms))
                     {:type :tools.agents.token/invalid-options})))
   (let [lock  (Object.)
-        ;; {:token :refresh-at :inflight promise :fetcher Thread}; read and
-        ;; written under lock.
+        ;; {:token :fetched-at :refresh-at :inflight promise :fetcher Thread};
+        ;; read and written under lock.
         state (atom {})
         claim!
         (fn []
           (locking lock
-            (let [{:keys [token inflight fetcher] :as s} @state
-                  ra (:refresh-at s)]
+            (let [{:keys [token fetched-at inflight fetcher] ra :refresh-at} @state]
               (cond
-                (and token (or (nil? ra) (< (now-ms) ra))) [:cached token]
+                (and token (or (nil? ra) (let [now (now-ms)] (and (<= fetched-at now) (< now ra)))))
+                [:cached token]
                 (nil? inflight) (let [p (promise)]
                                   (swap! state assoc :inflight p :fetcher (Thread/currentThread))
                                   [:fetch p])
@@ -134,16 +136,14 @@
         run-fetch!
         (fn []
           (try
-            (select-keys (check-fetch-result (fetch!)) [:token :expires-at])
+            (let [{:keys [token expires-at]} (check-fetch-result (fetch!))
+                  now (now-ms)]
+              {:token token :fetched-at now :refresh-at (refresh-at expires-at now refresh-skew-ms)})
             (catch Throwable e {:error e})))
         finish!
         (fn [p outcome]
           (locking lock
-            (swap! state (fn [s]
-                           (cond-> (dissoc s :inflight :fetcher)
-                             (contains? outcome :token)
-                             (assoc :token (:token outcome)
-                                    :refresh-at (refresh-at (:expires-at outcome) (now-ms) refresh-skew-ms))))))
+            (swap! state #(merge (dissoc % :inflight :fetcher) (dissoc outcome :error))))
           (deliver p outcome))]
     (reify TokenSource
       (-token [_]
