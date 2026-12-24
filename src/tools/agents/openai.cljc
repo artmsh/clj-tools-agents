@@ -426,11 +426,17 @@
       (when (and hh mm) (* sign (+ (* 3600 hh) (* 60 mm)))))
     :else nil))
 
+(defn- digits
+  "The value of a token of 1 to n digits, else nil."
+  [n s]
+  (when (re-matches (re-pattern (str "\\d{1," n "}")) s) (parse-long s)))
+
 (defn- parse-http-date-ms
   "Epoch millis for an RFC-1123 HTTP-date (\"Wed, 21 Oct 2015 07:28:00 GMT\"),
    or nil. Only the RFC-1123 spelling is handled — the obsolete RFC-850 and
    asctime forms that Python's email.utils.parsedate_tz also accepts fall
-   through to nil, and callers then fall back to exponential backoff."
+   through to nil, and callers then fall back to exponential backoff. So does
+   a field with more digits than the format has (a year past 9999)."
   [s]
   (let [toks (vec (remove str/blank? (str/split (str/trim (str s)) #"[\s,]+")))
         ;; Find the month token.
@@ -440,20 +446,34 @@
                  (contains? month-index (nth toks i)) i
                  :else (recur (inc i))))]
     (when (and idx (>= idx 1) (>= (count toks) (+ idx 3)))
-      (let [day        (parse-long (nth toks (dec idx)))
+      (let [day        (digits 2 (nth toks (dec idx)))
             month      (get month-index (nth toks idx))
-            year       (parse-long (nth toks (inc idx)))
+            year       (digits 4 (nth toks (inc idx)))
             time-parts (str/split (nth toks (+ idx 2)) #":")
             tz         (when (> (count toks) (+ idx 3)) (nth toks (+ idx 3)))]
         (when (and day year (= 3 (count time-parts)))
-          (let [hh  (parse-long (nth time-parts 0))
-                mm  (parse-long (nth time-parts 1))
-                ss  (parse-long (nth time-parts 2))
+          (let [hh  (digits 2 (nth time-parts 0))
+                mm  (digits 2 (nth time-parts 1))
+                ss  (digits 2 (nth time-parts 2))
                 off (tz-offset-seconds tz)]
             (when (and hh mm ss off)
               (* 1000 (- (+ (* 86400 (days-from-civil year month day))
                             (* 3600 hh) (* 60 mm) ss)
                          off)))))))))
+
+(defn- parse-decimal
+  "The double a header value spells in decimal, else nil. `parse-double` alone
+   also reads Java's `5d`, `0x1p3` and `Infinity`. May overflow to ##Inf."
+  [s]
+  (when (re-matches #"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?" s) (parse-double s)))
+
+(defn- wait-ms
+  "A wait of x ms (a double) as a long. A wait over the two-minute limit stays
+   over it whatever its fraction or size, so that it is still a veto."
+  [x]
+  (if (> x max-retry-after-delay-ms)
+    (long (min (Math/ceil x) 1e15))
+    (long (max x -1e15))))
 
 (defn parse-retry-after-ms
   "Server-directed retry delay in MILLISECONDS, or nil when unspecified —
@@ -462,20 +482,21 @@
 
    Precedence, exactly as in the SDK: the non-standard `retry-after-ms`
    header first (more precise than integer seconds), then `retry-after` as a
-   number of seconds (floats accepted, as the SDK does), then `retry-after` as
+   number of seconds (decimal, fractions and exponents accepted), then `retry-after` as
    an HTTP-date relative to now-ms. May legitimately return a zero or negative
-   value — the caller applies the SDK's `0 < v <= MAX_RETRY_AFTER_DELAY` gate."
+   value — the caller applies the SDK's `0 < v <= MAX_RETRY_AFTER_DELAY` gate.
+   Never throws: a value that is neither a number nor a date is ignored."
   [headers now-ms]
   (let [ms-header (header-value headers "retry-after-ms")
-        ms-val    (when (some? ms-header) (parse-double (str/trim (str ms-header))))]
+        ms-val    (when (some? ms-header) (parse-decimal (str/trim (str ms-header))))]
     (if (some? ms-val)
-      (long ms-val)
+      (wait-ms ms-val)
       (let [ra (header-value headers "retry-after")]
         (when (some? ra)
           (let [s    (str/trim (str ra))
-                secs (parse-double s)]
+                secs (parse-decimal s)]
             (if (some? secs)
-              (long (* 1000.0 secs))
+              (wait-ms (* 1000.0 secs))
               (let [epoch-ms (parse-http-date-ms s)]
                 (when epoch-ms (- epoch-ms now-ms))))))))))
 
