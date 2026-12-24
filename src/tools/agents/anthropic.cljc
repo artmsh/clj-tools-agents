@@ -566,11 +566,12 @@
 
 (defn- merge-headers
   "A caller's extra headers over the client's own: names are compared in
-   lower case, and an anthropic-beta is joined with the client's flags,
-   which the request needs."
+   lower case, and an anthropic-beta, a string or a vector of them, is
+   joined with the client's flags, which the request needs."
   [own extra]
   (let [extra (into {} (map (fn [[k v]] [(str/lower-case (name k)) v])) extra)
-        beta  (beta-header-value (get own "anthropic-beta") [(get extra "anthropic-beta")])]
+        betas (get extra "anthropic-beta")
+        beta  (beta-header-value (get own "anthropic-beta") (if (sequential? betas) betas [betas]))]
     (cond-> (merge own (dissoc extra "anthropic-beta"))
       beta (assoc "anthropic-beta" beta))))
 
@@ -708,7 +709,8 @@
      :body     optional request map, JSON-encoded ONCE before the retry loop;
                nil sends no body
      :headers  optional extra headers, merged over the auth headers whatever
-               the case of their names; an anthropic-beta is joined with the
+               the case of their names; a vector sends its header once per
+               element. An anthropic-beta, a vector too, is joined with the
                flags the client sends, not put in their place
      :object?  true when the caller needs a JSON object: a 2xx body that is
                other JSON throws :tools.agents.anthropic.error/invalid-response.
