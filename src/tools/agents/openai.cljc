@@ -1247,9 +1247,18 @@
 
 (declare accumulate-delta)
 
+(defn- entry-index
+  "The \"index\" of the entry at position pos of an accumulated list; an
+   entry without one counts by its position."
+  [pos entry]
+  (let [i (when (map? entry) (get entry "index"))] (if (integer? i) i pos)))
+
 (defn- merge-indexed-entry
   "One entry of an indexed list delta (e.g. tool_calls): merged into the
-   entry at its \"index\", or appended when there is none yet."
+   entry with the same \"index\", or put in index order when there is none
+   yet. DIVERGENCE: _deltas.py uses the index as a list position, so entries
+   that arrive out of order, or whose indexes have a gap, are fused or torn
+   apart there."
   [v entry]
   (let [bad (fn [msg] (ex-info (str "tools.agents.openai/accumulate-chat-completion-chunk: " msg)
                                {:type :tools.agents.openai/invalid-response :status nil :body nil}))]
@@ -1258,12 +1267,15 @@
     (let [i (get entry "index")]
       (when-not (and (integer? i) (not (neg? i)))
         (throw (bad (str "list delta entry has no non-negative integer \"index\": " (pr-str entry)))))
-      (if (< i (count v))
-        (let [existing (nth v i)]
-          (when-not (map? existing)
-            (throw (bad (str "list entry at index " i " is not an object"))))
-          (assoc v i (accumulate-delta existing entry)))
-        (conj v entry)))))
+      (let [indexes (map-indexed entry-index v)
+            pos     (first (keep-indexed (fn [p x] (when (= i x) p)) indexes))]
+        (if (nil? pos)
+          (let [[before after] (split-at (count (take-while #(< % i) indexes)) v)]
+            (-> (vec before) (conj entry) (into after)))
+          (let [existing (nth v pos)]
+            (when-not (map? existing)
+              (throw (bad (str "list entry at index " i " is not an object"))))
+            (assoc v pos (accumulate-delta existing entry))))))))
 
 (defn- accumulate-delta
   "_deltas.py `accumulate_delta`: merge a delta object into acc. An absent or
@@ -1338,7 +1350,7 @@
      - choices are merged by \"index\" into a vector sorted by index. The
        delta merges into \"message\" (`accumulate_delta`): role and other
        scalars set once, content and refusal concatenated, tool_calls merged
-       by their own \"index\" (id, type and function.name set, then
+       by their own \"index\" in any arrival order and kept in index order (id, type and function.name set, then
        function.arguments concatenated); a truthy finish_reason replaces;
        logprobs.content / .refusal arrays are appended;
      - \"usage\" and \"system_fingerprint\" are taken from every chunk, so the
