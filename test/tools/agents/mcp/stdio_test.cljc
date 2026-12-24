@@ -63,7 +63,7 @@
         (is (= "line one\nline two\r\nline three"
                (mcp/output-text (get (mcp/read-json out) "result"))))))))
 
-(deftest a-bad-line-is-a-parse-error-with-a-null-id
+(deftest a-bad-line-is-a-parse-error-without-an-id
   ;; The only case in which a JSON-RPC error response may omit the id.
   (let [[written conn] (capturing-connection)
         res (stdio/handle-line! conn "{not json")]
@@ -178,14 +178,14 @@
       (is (= 1 (get resp "id")))
       (is (= "2025-06-18" (get-in resp ["result" "protocolVersion"]))
           "echoes the client's requested version back")
-      (is (= {"tools" {}} (get-in resp ["result" "capabilities"])))
+      (is (= {"tools" {} "resources" {}} (get-in resp ["result" "capabilities"])))
       (is (= {"name" "stdio-demo" "version" "0.1"} (get-in resp ["result" "serverInfo"]))))))
 
-(deftest legacy-initialize-falls-back-to-latest-version-when-the-client-omits-one
+(deftest legacy-initialize-falls-back-to-the-latest-version-with-a-handshake-when-the-client-omits-one
   (let [[written conn] (capturing-connection)]
     (stdio/handle-line-legacy! conn (mcp/write-json {"jsonrpc" mcp/jsonrpc-version "id" 1
                                                       "method" "initialize" "params" {}}))
-    (is (= mcp/latest-protocol-version (get-in (mcp/read-json (first @written)) ["result" "protocolVersion"])))))
+    (is (= "2025-11-25" (get-in (mcp/read-json (first @written)) ["result" "protocolVersion"])))))
 
 (deftest legacy-notifications-initialized-produces-no-output
   (let [[written conn] (capturing-connection)]
@@ -230,7 +230,7 @@
                                    mcp/meta-client-caps {}}}})
               "params"))))
 
-(deftest a-legacy-bad-line-is-still-a-parse-error-with-a-null-id
+(deftest a-legacy-bad-line-is-still-a-parse-error-without-an-id
   (let [[written conn] (capturing-connection)
         res (stdio/handle-line-legacy! conn "{not json")]
     (is (some? (:parse-error res)))
