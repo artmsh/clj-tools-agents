@@ -180,3 +180,21 @@
     (.interrupt t)
     (.join t 10000)
     (is (= "ok" (token/token! c)) "the next call fetches again")))
+
+(deftest a-clock-behind-the-time-of-the-fetch-makes-the-token-stale
+  (let [now   (atom 1000000)
+        calls (atom 0)
+        c     (token/token-cache {:fetch! (counting-fetch calls (fn [_] (+ @now 100000))) :now-ms #(deref now)})]
+    (is (= "t1" (token/token! c)))
+    (reset! now 999999)
+    (is (= "t2" (token/token! c)) "how much of its life is left cannot be known")
+    (is (= "t2" (token/token! c)) "fetched at the new time, so fresh")
+    (reset! now 1000000)
+    (is (= "t2" (token/token! c)))
+    (is (= 2 @calls)))
+  (testing "a token that never expires does not depend on the clock"
+    (let [now (atom 1000) calls (atom 0)
+          c   (token/token-cache {:fetch! (counting-fetch calls (constantly nil)) :now-ms #(deref now)})]
+      (token/token! c)
+      (reset! now 0)
+      (is (= "t1" (token/token! c))))))
