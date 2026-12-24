@@ -23,7 +23,7 @@ Every row holds on the JVM and on Babashka: `script/test-all.sh` runs all suites
 
 ## By hand
 
-CORE-118 has no test in the gate, because its run takes three times as long as the suites. On macOS, `./script/isolation.sh [REV]` runs all suites with a clean environment and twice at once with fake values for the variables `src` names. A sandbox kills a process that connects beyond loopback or looks up a name. Listening sockets are sampled every second, so a short-lived one can be missed. Last run, 2026-12-24 at 84807e3: exit 0, equal counts in all three, 12 live tests skipped in each, no listener beyond loopback.
+CORE-118 has no test in the gate, because its run takes three times as long as the suites. On macOS, `./script/isolation.sh [REV]` runs all suites with a clean environment and twice at once with fake values for the variables `src` names. A sandbox kills a process that connects beyond loopback or looks up a name. Listening sockets are sampled every second, so a short-lived one can be missed. Last run, 2026-12-24 at f959be5: exit 0, equal counts in all three, 12 live tests skipped in each, no listener beyond loopback.
 
 ## Rulings
 
