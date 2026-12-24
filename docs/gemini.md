@@ -266,7 +266,7 @@ python-genai (`models.py` path `'{model}:streamGenerateContent?alt=sse'`,
 googleapis/python-genai @ b88fded). Without `alt=sse` the body is a JSON
 array, not SSE (Google REST convention; the reference page does not say
 so). Each `data:` line is one complete `GenerateContentResponse`
-chunk. There are no event names and no `[DONE]`.
+chunk; one with blank data (a proxy's keep-alive) is skipped. There are no event names and no `[DONE]`.
 
 **Lifecycle.** `generate-content-stream` sends the request at call time and
 returns the `tools.agents.stream` reducible. It is single-use: one reduce

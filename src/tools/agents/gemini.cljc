@@ -736,6 +736,7 @@
        connection is closed;
      - a mid-stream transport failure — :tools.agents.gemini/api-connection-error;
      - an undecodable chunk — :tools.agents.gemini/json-parse-error.
+   A frame whose data is blank is skipped.
 
    There is no terminal event: EOF ends a complete stream and a cut-off one
    alike, and (tools.agents.stream/outcome s) is :eof for both. Check
@@ -781,12 +782,13 @@
       :open!         open!
       :on-error      (fn [{:keys [status body]}]
                        (throw (http-status-error codec fn-name status body @retries)))
+      ;; A frame with blank data (a keep-alive of a proxy) is no chunk.
       :decode        (fn [data]
-                       (let [chunk ((:read codec) data)]
+                       (let [chunk (if (str/blank? data) ::blank ((:read codec) data))]
                          (if (error-chunk? chunk)
                            (throw (stream-error fn-name chunk data @retries))
                            chunk)))
-      :xform         (map :data)
+      :xform         (comp (map :data) (remove #{::blank}))
       :on-read-error (fn [e]
                        (ex-info (str "tools.agents.gemini/" fn-name ": connection failed mid-stream: " e)
                                 {:type :tools.agents.gemini/api-connection-error :status nil :body nil
