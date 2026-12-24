@@ -62,26 +62,26 @@ Details: [anthropic](anthropic.md), [anthropic-agents](anthropic-agents.md), [an
 - **A2** read the reply's text with `output-text` and its request id with `request-id`, in order to show an answer and quote the id to support. All text blocks are joined, and a reply without any throws. The id is metadata, so the decoded body stays as sent. (`f8b71eb`, `a86d141`, #3)
 - **A3** read tool calls and append their results, in order to write a tool loop. Results of parallel calls go back in one user turn, as the API requires. (`f8b71eb`)
 - **A4** write content blocks as short vectors, in order to compose prompts with ordinary Clojure. `nil` items are dropped, and an unknown form throws `invalid-content-block`. (`f8b71eb`)
-- **A5** stream a message and rebuild it as the map `messages-create` would return, in order to reuse the same accessors. The stream is complete once `message_stop` arrives. An overload reported inside the stream is typed `overloaded`; a 529 before it is `internal-server`. (`5b32bb2`, #22)
+- **A5** stream a message and rebuild it as the map `messages-create` would return, in order to reuse the same accessors. The stream is complete once `message_stop` arrives, and an event sequence that breaks the protocol throws. An overload reported inside the stream is typed `overloaded`; a 529 before it is `internal-server`. (`5b32bb2`, #22)
 - **A6** submit message batches, follow them and read the results lazily, in order to process many requests offline. Results are read line by line and keyed by `custom_id`; the library makes that one request and does not first check that the batch has ended. (`d12b144`, #13)
 - **A7** list and retrieve models, in order to choose one at run time or check that a gateway serves it. `models-list-all` follows the paging. (`de86e82`, #58)
 - **A8** print a conversation as text and check requests with `clojure.spec`, in order to debug one. Printing shortens long blocks; the specs are not applied unless I instrument them. (`f8b71eb`)
-- **A9** have a retry respect the server's `retry-after`, in order not to be limited again. Statuses 408, 409, 429 and 5xx and failed connections are retried twice by default. Only a value in seconds is honoured, and it is capped at 60 s. (`f8b71eb`, `471e72a`)
+- **A9** have a retry respect the server's `retry-after`, in order not to be limited again. Statuses 408, 409, 429 and 5xx and failed connections are retried twice by default. Only a value in seconds is honoured, and it is capped at 60 s. A failed token exchange or refresh is not repeated. (`f8b71eb`, `471e72a`)
 
 ### Credentials
 
-- **A10** have credentials found in the Python SDK's order, in order to move between the two without reconfiguring. The order is explicit option, environment key or token, named profile, workload identity, then the default profile. Conflicting explicit options throw. (`f8b71eb`, `221ef42`, `700b6f5`, #14)
-- **A11** authenticate with a workload identity token, in order to run in CI without a stored key. The identity file is read again for each exchange, the exchange goes only to HTTPS or loopback, and errors never contain a token. (`221ef42`, #35)
+- **A10** have credentials found in the Python SDK's order, in order to move between the two without reconfiguring. The order is explicit option, environment key or token, named profile, workload identity, then the default profile. A blank variable is unset. An API key wins over a token; only `:credential-source` and `:profile` conflict with other credentials and throw. A credential that no header can carry is refused without showing it. (`f8b71eb`, `221ef42`, `700b6f5`, #14)
+- **A11** authenticate with a workload identity token, in order to run in CI without a stored key. The identity file is read again for each exchange, the exchange goes only to HTTPS or to a host that really is loopback, and errors never contain a token. (`221ef42`, #35)
 - **A12** use a profile written by `ant auth login`, in order to share that login. A refreshed token is written back atomically with mode 0600, and a credentials file that is a symlink or readable by others is refused. No lock guards two processes that refresh together. (`700b6f5`, #36)
 
 ### Managed agents
 
 - **A13** manage agents, environments and sessions, in order to run a task on Anthropic's hosted harness from Clojure, which previously needed curl. Every request carries the managed-agents beta header, and an empty id throws before any request. Agents are versioned and archived, not deleted. (`e786d00`, `5a9a117`, #56)
 - **A14** store vaults and their credentials, in order to give a hosted agent access to other services. All operations of the SDK's two resources are present, with paging. (`2819f17`, #61, `6935660`, #62)
-- **A15** pass and read kebab-case keywords for agents, vaults and sessions, in order to write ordinary Clojure maps. String keys still work, and metadata and tool schemas are never converted. Environments and events keep the wire's string keys. (`c86d977` → `3428729` → `9600f53` → `aee41ea`, #63)
-- **A16** send a message, an interrupt, a tool result or a tool confirmation, and wait for the session to go idle, in order to drive a turn to its end. `await-idle` returns on a normal stop and throws a typed error when the session failed, needs an action I did not allow for, or the stream was cut. (`e786d00`, `5a9a117`, #56)
-- **A17** reconnect to a session after a lost stream, in order not to lose or repeat events. `resume-stream` opens the new stream before reading the history and drops events already seen, by id. (`5a9a117`, #56)
-- **A18** stream until a turn ends and then wait for the session status to settle, in order to send the next request without a conflict. The status is polled every 250 ms for up to 5 s. (`6a8d5e1`)
+- **A15** pass and read kebab-case keywords for agents, vaults and sessions, in order to write ordinary Clojure maps. String keys still work, metadata and tool schemas are never converted, and two spellings of one field throw. Environments and events keep the wire's string keys. (`c86d977` → `3428729` → `9600f53` → `aee41ea`, #63)
+- **A16** send a message, an interrupt, a tool result or a tool confirmation, and wait for the session to go idle, in order to drive a turn to its end. `await-idle` returns the event on a normal stop and when the session waits for my answer (`requires_action`). It throws a typed error when the session failed, was refused or out of budget, or the stream was cut. (`e786d00`, `5a9a117`, #56)
+- **A17** reconnect to a session after a lost stream, in order not to lose or repeat events. `resume-stream` opens the new stream before reading the history and drops events already seen, by id. `await-resumed` answers from the history when the turn is already over, and waits when work I sent is still pending. (`5a9a117`, #56)
+- **A18** stream until a turn ends and then wait for the session status to settle, in order to send the next request without a conflict. The status is polled every 250 ms for up to 5 s, a limit that bounds the whole call. (`6a8d5e1`)
 
 ## OpenAI
 
@@ -150,6 +150,7 @@ Details: [mcp](mcp.md).
 - **Older MCP handshake:** the reply omits `:instructions`, echoes any protocol version, and always advertises `tools` alone, so such a client is not told of resources or prompts (`src/tools/agents/mcp/stdio.cljc:151-165`). (#64, #65, dk 2136)
 - **HTTP server streams:** notifications are collected and sent with the response, so progress is not live and a listen stream ends after its acknowledgment. The JVM matches `:path` as a prefix and Babashka exactly. (`b8bf4c3`, `678ec02`)
 - **MCP Tasks and other revisions** are not implemented, apart from the older handshake over stdio. (`926c979`)
+- **Anthropic profile write-back:** a process killed during it can leave a temporary file with tokens, mode 0600, beside the credentials file. (`700b6f5`)
 - **Not verified live:** Anthropic workload identity, profiles and vaults; OpenAI workload identity and Azure, and in its Agents API event streaming, vaults, templates, subagents and session updates; TypeSafe's own host, which was reached only through a gateway. They are tested against mock servers built from the vendors' documents. (`221ef42`, `700b6f5`, `6935660`, `4bd8c50`, `21ac3a4`, #49, `e5e53a3`)
 - **Not ported from the OpenAI SDK:** Assistants, the Realtime WebSocket, `admin_api_key`, the older Azure client, X.509 workload identity, multi-part uploads, graders and parsing of structured output. (#15, #16, #40)
 - **Not ported from the Anthropic SDK:** `with_options`, the stream helper object, parsed output and the guard against very long non-streaming requests. (`f8b71eb`, `5b32bb2`)
@@ -166,9 +167,6 @@ Left as they are, because this pass writes no other document. The code was run o
 - **HTTP code per runtime:** `docs/divergences.md:192-193` and `src/tools/agents/mcp/stdio.cljc:7-9` describe a leaf behind a reader conditional; `http/request!` has none, as `docs/openai.md:651-653` says. (`83237b6`)
 - **HTTP methods:** `docs/divergences.md:27` says OpenAI's resource methods and Gemini use POST only; both also use GET, and OpenAI DELETE (`docs/openai.md:334-351`, `docs/gemini.md:90`). (`de86e82`)
 - **Unsupported fusion provider:** `docs/fusion.md:201-202` says it throws; it is returned as a result with `:status :error`, as `docs/fusion.md:101` says of failures (run). (`b36e5fe`)
-- **Anthropic status 529:** `docs/anthropic.md:415` gives it as an example of `api-status`; it is `internal-server`, as `docs/anthropic.md:413` and `:858-859` say (run). (`5b32bb2`)
-- **Anthropic credential order:** `docs/anthropic.md:36-38` leaves out profiles; the table at `docs/anthropic.md:87-94` has them. (`700b6f5`)
-- **Keyword fields:** `docs/anthropic-vaults.md:52-53` limits them to `vaults-*`; `docs/anthropic-agents.md:152-161` extends them to agents and sessions, which is right. (`9600f53`, `aee41ea`)
 - **Exported keys in tests:** `docs/gemini.md:393-395` and `docs/openai.md:849-852` ask for a shell without them; `README.md:319-322` says they change nothing, and both suites passed with fake keys exported (run). (`19b9c40`)
 - **Fixed test ports:** `docs/openai.md:796` mentions fixed port bands; `docs/openai.md:826` says every server binds port 0, which is right. (`f5d6adc`, `24c282b`)
 - **Agents error events:** `docs/openai-agents.md:287` says they are delivered verbatim; `docs/openai-agents.md:359-364` says they throw, which is right since #46. (`cdcffaa`)

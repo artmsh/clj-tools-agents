@@ -106,6 +106,10 @@ The fn has exactly `request!`'s contract:
 - for `:as :stream` the body is a `java.io.InputStream`; a String or byte[]
   body is accepted and wrapped.
 
+What your fn writes into its own exceptions is your fn's responsibility: the
+client repeats their message and attaches them as the cause, so do not put
+headers or request bodies there, which may hold credentials.
+
 ```clojure
 ;; pseudocode: adapt a hato-style client
 (defn hato-http [{:keys [method url headers body query as timeout-ms]}]
