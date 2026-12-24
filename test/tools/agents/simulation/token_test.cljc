@@ -131,14 +131,18 @@
                      (.setDaemon t true)
                      (swap! threads assoc id t)
                      (.start t)))
-        waiting? #(contains? #{Thread$State/WAITING Thread$State/TIMED_WAITING} (.getState ^Thread (@threads %)))]
+        waiting? #(contains? #{Thread$State/WAITING Thread$State/TIMED_WAITING} (.getState ^Thread (@threads %)))
+        ;; What the callers behind the fetching one are parked on: the promise of the fetch they joined.
+        joined   (fn [pending] (set (map #(java.util.concurrent.locks.LockSupport/getBlocker (@threads %)) (disj pending (first @fetching)))))]
     (try
       (loop [[op & more] ops state {:pending #{} :cached nil} id 0]
         (when op
           (let [state (assoc state :fetcher (first @fetching))
                 [act done {:keys [pending] :as state2}]
                 (step op state {:id id :fetches @fetches :start! start! :finish! #(.put gate %)
-                                :interrupt! #(.interrupt ^Thread (@threads %)) :invalidate! #(token/invalidate! cache)})]
+                                :interrupt! #(.interrupt ^Thread (@threads %)) :invalidate! #(token/invalidate! cache)})
+                ;; The interrupted fetch. Until a waiter has left it, it is no waiter of the next one.
+                left (if (= op [:interrupt-fetcher]) (joined (:pending state)) #{})]
             (cond
               (nil? act) (recur more state id)
               (do (cover! (if (and (= op [:interrupt-fetcher]) (next (:pending state))) :interrupt-fetcher-with-waiters op))
@@ -146,6 +150,7 @@
                   (settles? #(and (= done (select-keys @results (keys done)))
                                   (= (min 1 (count pending)) (count @fetching))
                                   (every? waiting? pending)
+                                  (let [fetches (joined pending)] (and (<= (count fetches) 1) (not-any? left fetches) (not (contains? fetches nil))))
                                   (not-any? @results pending))))
               (recur more state2 (inc id))
               :else {:class  (first op)

@@ -63,10 +63,10 @@
         failures (reduce (fn [acc i]
                            (let [seed (+ first-seed i)
                                  c    (gen (java.util.Random. seed))
-                                 cls  (:class (run-check check c))
+                                 {cls :class :keys [detail]} (run-check check c)
                                  acc  (cond (nil? cls) acc
                                             (acc cls)  (update-in acc [cls :count] inc)
-                                            :else      (assoc acc cls {:count 1 :seed seed :case c}))]
+                                            :else      (assoc acc cls {:count 1 :seed seed :case c :detail detail}))]
                              ;; A failing case may have waited long: a minute of them is enough.
                              (if (and (seq acc) (> (- (System/currentTimeMillis) t0) 60000)) (reduced acc) acc)))
                          {} (range n))]
@@ -76,8 +76,10 @@
       (println " " (in-short (into (sorted-map-by #(compare (str %1) (str %2))) @covered))))
     (is (empty? failures)
         (apply str label ": "
-               (for [[cls {:keys [count seed case]}] failures
-                     :let [small (shrink sim case cls)]]
+               (for [[cls {:keys [count seed case detail]}] failures
+                     :let [small (shrink sim case cls)
+                           again (run-check check small)]]
                  (str cls ", " count " cases, first SIM_SEED=" seed
                       "\n  case   " (in-short small)
-                      "\n  detail " (in-short (:detail (run-check check small))) "\n"))))))
+                      "\n  detail " (in-short (if again (:detail again) detail))
+                      (when-not again " (the first time; it did not fail again)") "\n"))))))
