@@ -967,8 +967,10 @@
    TokenCache's force flag: invalidate! of the token last fetched arms a
    one-shot force? so the next fetch bypasses the disk freshness check
    instead of re-serving a revoked token. The flag is cleared only after a
-   successful fetch. A token-endpoint 401 is retried once with force? true."
-  [fetch refresh-skew-ms now-ms]
+   successful fetch. With retry-401? a token-endpoint 401 is retried once
+   with force? true; not for a refresh grant, whose refresh token may be
+   used up by the first POST."
+  [fetch retry-401? refresh-skew-ms now-ms]
   (let [force? (atom false)
         last   (atom nil)
         cache  (token/token-cache
@@ -977,7 +979,8 @@
                                                    (fetch @force?)
                                                    (catch clojure.lang.ExceptionInfo e
                                                      (let [{:keys [type status]} (ex-data e)]
-                                                       (if (and (= type :tools.agents.anthropic.error/token-exchange)
+                                                       (if (and retry-401?
+                                                                (= type :tools.agents.anthropic.error/token-exchange)
                                                                 (= status 401))
                                                          (fetch true)
                                                          (throw e)))))]
@@ -1081,7 +1084,7 @@
                                                 (pr-str auth-type-user-oauth) ".")
                                            config-file))))
          workspace   (get config "workspace_id")]
-     {:credential-source  (forcing-source fetch refresh-skew-ms now-ms)
+     {:credential-source  (forcing-source fetch (= auth-type-oidc-federation (get auth "type")) refresh-skew-ms now-ms)
       :profile            profile
       :credential-headers (if (and (not= auth-type-oidc-federation (get auth "type")) (truthy? workspace))
                             {"anthropic-workspace-id" (str workspace)}

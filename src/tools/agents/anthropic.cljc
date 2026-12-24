@@ -111,7 +111,7 @@
 
 ;; ---------------------------------------------------------------------------
 ;; Process boundary — `getenv` is the env-var seam. Network I/O is
-;; tools.agents.http/request!, called from post-json! below.
+;; tools.agents.http/request!, called from send-http! below.
 ;; ---------------------------------------------------------------------------
 
 (defn- getenv [name]
@@ -493,7 +493,7 @@
 (defn request-with-retries!
   "Calls (attempt-fn) up to (inc max-retries) times total. attempt-fn performs
    one full attempt and either returns the decoded response map or throws a
-   typed ex-info (see status->type / post-json!). Retries only on
+   typed ex-info (see status->type). Retries only on
    :tools.agents.anthropic.error/api-connection and on retryable-status? HTTP
    statuses, honoring a Retry-After header (ex-data :headers) when present.
    Any other error — including the permanent refusals like
@@ -511,12 +511,18 @@
                        means the credential was invalidated: attempt-fn runs
                        once more at once, without backoff and without
                        consuming a retry. A second 401, or a falsy return,
-                       throws. Absent (the 2-arity), a 401 is never retried."
+                       throws. Absent (the 2-arity), a 401 is never retried.
+     :prepare          (fn []), called before every attempt; attempt-fn then
+                       takes what it returned as its one argument. An
+                       exception it throws is never retried: a token
+                       exchange that failed is not a failed request, and a
+                       refresh token must not be sent twice."
   ([max-retries attempt-fn] (request-with-retries! max-retries attempt-fn nil))
-  ([max-retries attempt-fn {:keys [on-unauthorized]}]
+  ([max-retries attempt-fn {:keys [on-unauthorized prepare]}]
    (retry/with-retries
     {:max-retries     max-retries
-     :attempt         (fn [_] (attempt-fn))
+     :prepare         (fn [_] (when prepare (prepare)))
+     :attempt         (fn [prepared] (if prepare (attempt-fn prepared) (attempt-fn)))
      :unauthorized?   (fn [{:keys [error]}] (= 401 (:status (ex-data error))))
      :on-unauthorized (when on-unauthorized (fn [_] (on-unauthorized)))
      :retryable?      (fn [{:keys [error]}]
@@ -614,11 +620,6 @@
                               timeout? (assoc :timeout? true))
                             e))))))))
 
-(defn- post-json!
-  "POST body-str to url with headers — send-http! with :method :post."
-  [client caller-name url headers body-str]
-  (send-http! client caller-name {:method :post :url url :headers headers :body body-str}))
-
 (defn- decode-or-throw!
   "Shared response handling for every request: 2xx decodes the body and
    attaches resp's :headers as metadata (see request-id below) — or, with
@@ -637,37 +638,6 @@
              detail  (cond err-msg err-msg (seq resp-body) resp-body :else nil)]
          (throw (ex-info (str caller-name ": HTTP " status (when detail (str " " detail)))
                           {:type (status->type status) :status status :body resp-body :headers (:headers resp)})))))))
-
-(defn- attempt-request!
-  "One HTTP round trip: build headers, POST body-str to url, decode-or-throw!
-   the response. Shared by messages-create/count-tokens.
-
-   headers-fn is called at the start of EVERY attempt, so credentials that
-   change between attempts (a refreshed token) land on the retry. url and
-   body-str are computed ONCE by the caller before entering
-   request-with-retries! — re-serializing the whole request via write-json
-   on every retry would be wasted work identical across attempts."
-  [client caller-name url headers-fn body-str]
-  (let [headers (headers-fn)]
-    (decode-or-throw! (client-codec client) caller-name (post-json! client caller-name url headers body-str))))
-
-(defn- post-request!
-  "Shared body of every resource method: build the URL, encode the request,
-   POST it under the client's retry policy with headers rebuilt per attempt.
-   A :credential-source client's first 401 invalidates the token it sent and
-   retries once outside :max-retries; static credentials never retry a 401.
-   caller-name prefixes any error message; path is appended to the client's
-   base-url."
-  [client caller-name path request]
-  (let [url        (api-url (:base-url client) path)
-        src        (:credential-source client)
-        used-token (volatile! nil)
-        headers-fn #(auth-headers client (fn [tok] (vreset! used-token tok)))
-        body-str   ((:write (client-codec client)) request)]
-    (request-with-retries! (or (:max-retries client) default-max-retries)
-                           #(attempt-request! client caller-name url headers-fn body-str)
-                           (when src
-                             {:on-unauthorized #(boolean (token/invalidate! src @used-token))}))))
 
 (defn request!
   "The general request function every Anthropic resource method can build on
@@ -709,9 +679,8 @@
         used-token (volatile! nil)]
     (request-with-retries!
      (or (:max-retries client) default-max-retries)
-     (fn []
-       (let [auth (auth-headers client (fn [tok] (vreset! used-token tok)))
-             resp (send-http! client caller-name
+     (fn [auth]
+       (let [resp (send-http! client caller-name
                               (cond-> (merge (select-keys opts [:timeout-ms :connect-timeout-ms])
                                              {:method method :url url :query query
                                               :headers (merge auth headers)
@@ -725,8 +694,8 @@
                                  (assoc resp :body (with-open [^java.io.InputStream in in]
                                                      (String. (.readAllBytes in) "UTF-8"))))))
            (decode-or-throw! codec caller-name resp as))))
-     (when src
-       {:on-unauthorized #(boolean (token/invalidate! src @used-token))}))))
+     {:prepare         #(auth-headers client (fn [tok] (vreset! used-token tok)))
+      :on-unauthorized (when src #(boolean (token/invalidate! src @used-token)))})))
 
 (defn messages-create
   "POST request (a plain map, passed through to JSON almost verbatim — model,
@@ -745,7 +714,7 @@
    a Retry-After header — see request-with-retries!. Permanent refusals
    (:streaming-unsupported, 4xx other than 408/409/429)
    are never retried, except a :credential-source client's first 401,
-   retried once after invalidating its token (see post-request!).
+   retried once after invalidating its token (see request!).
 
    Throws ex-info on any failure, message prefixed
    \"tools.agents.anthropic/messages-create: \", ex-data
@@ -757,7 +726,7 @@
     (throw (ex-info (str "tools.agents.anthropic/messages-create: :stream true is not supported — "
                           "use tools.agents.anthropic/messages-stream. See docs/anthropic.md.")
                      {:type :tools.agents.anthropic.error/streaming-unsupported})))
-  (post-request! client "tools.agents.anthropic/messages-create" "/v1/messages" request))
+  (request! client "tools.agents.anthropic/messages-create" {:path "/v1/messages" :body request}))
 
 (defn count-tokens
   "POST request (same shape as messages-create's request map — model,
@@ -768,7 +737,7 @@
 
    Same retry policy, error hierarchy and ex-data shape as messages-create."
   [client request]
-  (post-request! client "tools.agents.anthropic/count-tokens" "/v1/messages/count_tokens" request))
+  (request! client "tools.agents.anthropic/count-tokens" {:path "/v1/messages/count_tokens" :body request}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — Models (client.models.list/retrieve, resources/models.py)
@@ -944,15 +913,15 @@
         open!       (fn [attempt]
                       (let [resp (request-with-retries!
                                   (or (:max-retries client) default-max-retries)
-                                  (fn []
-                                    (vreset! headers (auth-headers client (fn [tok] (vreset! used-token tok))))
+                                  (fn [auth]
+                                    (vreset! headers auth)
                                     (let [resp (attempt)]
                                       (if (and (:status resp) (<= 200 (:status resp) 299))
                                         resp
                                         ;; non-2xx :body is already a String
                                         (decode-or-throw! codec caller-name resp))))
-                                  (when src
-                                    {:on-unauthorized #(boolean (token/invalidate! src @used-token))}))]
+                                  {:prepare         #(auth-headers client (fn [tok] (vreset! used-token tok)))
+                                   :on-unauthorized (when src #(boolean (token/invalidate! src @used-token)))})]
                         (vreset! resp-hdrs (:headers resp))
                         resp))]
     (stream/open-event-stream
