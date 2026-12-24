@@ -68,6 +68,7 @@
    Runs unmodified on JVM Clojure and Babashka."
   (:require [clojure.string :as str]
             [tools.agents.anthropic :as a]
+            [tools.agents.http :as http]
             [tools.agents.stream :as stream]))
 
 (def beta
@@ -104,16 +105,21 @@
   "Lazy seq of every item across the pages `(list-page-fn params)` returns,
    fetching the next page only when the seq is realized that far. Follows
    \"next_page\" (sent back as \"page\"); a null cursor or an empty page ends
-   the seq. Accepts wire-keyed or keywordized page envelopes. Other params
-   (\"limit\", filters) carry over to every page."
+   the seq, a cursor already followed throws
+   :tools.agents.anthropic.error/invalid-response. Accepts wire-keyed or
+   keywordized page envelopes. Other params (\"limit\", filters) carry over
+   to every page."
   [list-page-fn params]
-  (lazy-seq
-   (let [page (list-page-fn params)
-         data (a/page-items (caller "list-all") (get page "data" (:data page)))
-         cur  (get page "next_page" (:next-page page))]
-     (concat data
-             (when (and (seq data) (string? cur) (seq cur))
-               (list-all list-page-fn (assoc (dissoc (or params {}) :page) "page" cur)))))))
+  (let [caller-name (caller "list-all")]
+    (a/page-seq caller-name
+                (fn [{:keys [params]}]
+                  (let [page (list-page-fn params)
+                        data (a/page-items caller-name (get page "data" (:data page)))
+                        cur  (get page "next_page" (:next-page page))]
+                    {:items data
+                     :next  (when (and (seq data) (string? cur) (seq cur))
+                              {:cursor cur :params (assoc (dissoc (or params {}) :page) "page" cur)})}))
+                {:params params :cursor (get params "page" (:page params))})))
 
 ;; ---------------------------------------------------------------------------
 ;; Vaults and credentials — client.beta.vaults{,.credentials}
@@ -915,22 +921,42 @@
 (defn- nano-time [] (System/nanoTime))
 (defn- pause! [ms] (Thread/sleep (long ms)))
 
+(defn- retrieve-within
+  "(sessions-retrieve client session-id), or nil when it has not answered
+   within (left) ms: each attempt's timeout is cut to what is left, and a
+   retry whose pause would go past the end is not made."
+  [client session-id left]
+  (let [send!     (or (:http client) http/request!)
+        sleep-fn  a/*sleep-fn*
+        cut       (fn [timeout-ms] (let [ms (max 1 (left))] (if timeout-ms (min timeout-ms ms) ms)))]
+    (try
+      (binding [a/*sleep-fn* (fn [seconds]
+                               (when (>= (* 1000 seconds) (left)) (throw (ex-info "out of time" {::out-of-time true})))
+                               (sleep-fn seconds))]
+        (sessions-retrieve (assoc client :http #(send! (update % :timeout-ms cut))) session-id))
+      (catch clojure.lang.ExceptionInfo e
+        (when-not (or (::out-of-time (ex-data e))
+                      (and (:timeout? (ex-data e)) (not (pos? (left)))))
+          (throw e))))))
+
 (defn wait-for-idle-status
   "Poll sessions-retrieve every 250 ms until its status is idle, then return
    nil. max-wait-ms defaults to 5000; expiration also returns nil, as in the
-   cookbook's wait_for_idle_status. The deadline is monotonic; an in-flight
-   request and the final sleep can overrun it. HTTP errors propagate.
+   cookbook's wait_for_idle_status. The limit is measured on a monotonic
+   clock and bounds the whole call: a poll's own timeout and its retries are
+   cut to what is left (a token exchange keeps its own timeout). At least one
+   poll is made. HTTP errors propagate.
 
    The end_turn SSE event can precede the retrieve status becoming idle;
    this absorbs that race before an immediate sessions-archive."
   ([client session-id] (wait-for-idle-status client session-id 5000))
   ([client session-id max-wait-ms]
-   (let [deadline (+ (nano-time) (* 1000000 max-wait-ms))]
+   (let [start (nano-time)
+         left  #(- max-wait-ms (quot (- (nano-time) start) 1000000))]
      (loop []
-       (when (< (nano-time) deadline)
-         (when-not (= "idle" (:status (sessions-retrieve client session-id)))
-           (pause! 250)
-           (recur)))))))
+       (when-not (= "idle" (:status (retrieve-within client session-id left)))
+         (when (pos? (left)) (pause! (min 250 (left))))
+         (when (pos? (left)) (recur)))))))
 
 (defn stream-until-end-turn
   "Port of claude-cookbooks managed_agents/utilities.py's

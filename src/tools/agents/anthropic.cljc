@@ -795,18 +795,45 @@
                     {:type :tools.agents.anthropic.error/invalid-response :status nil :body nil})))
   data)
 
+(defn page-seq
+  "Lazy seq of the items of every page. (fetch position) gives {:items
+   :next}, :next the position after it, {:cursor c ...}, or nil at the end. A
+   cursor already followed throws :tools.agents.anthropic.error/invalid-response
+   where the next page would begin, instead of asking for ever. Public for
+   sibling namespaces."
+  [caller-name fetch position]
+  (letfn [(from [position seen]
+            (lazy-seq
+             (let [{:keys [items next]} (fetch position)]
+               (concat items
+                       (when next
+                         (if (contains? seen (:cursor next))
+                           (lazy-seq
+                            (throw (ex-info (str caller-name ": the server repeated the page cursor "
+                                                 (pr-str (:cursor next)))
+                                            {:type :tools.agents.anthropic.error/invalid-response
+                                             :status nil :body nil})))
+                           (from next (conj seen (:cursor next)))))))))]
+    (from position #{(:cursor position)})))
+
 (defn list-all
   "Lazy seq of every item across the pages (list-page-fn params) returns,
    fetching the next page only when the seq is realized that far — the SDK's
    auto-paging iteration over a SyncPage. Pages follow next-page-params; an
-   empty page also ends the seq. A page whose \"data\" is no list throws
-   :invalid-response."
+   empty page also ends the seq. A page whose \"data\" is no list, or a
+   cursor already followed, throws :invalid-response."
   [list-page-fn params]
-  (lazy-seq
-   (let [page  (list-page-fn params)
-         data  (page-items "tools.agents.anthropic/list-all" (get page "data"))
-         nextp (when (seq data) (next-page-params params page))]
-     (concat data (when nextp (list-all list-page-fn nextp))))))
+  (let [caller-name "tools.agents.anthropic/list-all"
+        position    (fn [params]
+                      {:params params
+                       :cursor (some #(get params %) ["before_id" :before_id "after_id" :after_id])})]
+    (page-seq caller-name
+              (fn [{:keys [params]}]
+                (let [page (list-page-fn params)
+                      data (page-items caller-name (get page "data"))]
+                  {:items data
+                   :next  (when (seq data) (some-> (next-page-params params page) position))}))
+              (position params))))
 
 (defn path-segment
   "id as one URL path segment, percent-encoded. An id that is no String or is

@@ -182,9 +182,9 @@
 
 (deftest cookbook-idle-status-deadline-expires-without-throwing
   (with-mock (fn [_] {:status 200 :body "{\"status\":\"running\"}"})
-    (fn [client captured]
-      (is (nil? (ma/wait-for-idle-status client "sesn_1" 0)))
-      (is (empty? @captured)))))
+    (fn [client _]
+      ;; One poll is made even then (R51): resume-test counts them on a clock of its own.
+      (is (nil? (ma/wait-for-idle-status client "sesn_1" 0))))))
 
 (deftest cookbook-stream-propagates-stream-and-poll-errors
   (doseq [[phase expected requests] [[:stream :tools.agents.anthropic.error/overloaded 1]
