@@ -225,17 +225,112 @@
                             (finally (Thread/interrupted)))))
         (is (= 1 (count @requests)))))))
 
+(defn- stored [dir field] (get (a/read-json (slurp (profile-file dir "credentials"))) field))
+
+(defn- rotating-server
+  "A token endpoint that takes each refresh token once and answers when
+   :release is delivered. A status in :failing is answered once, instead."
+  [& {:keys [failing]}]
+  (let [s {:posts (atom []) :arrived (promise) :release (promise) :failing (atom failing)}]
+    (assoc s :http (fn [{:keys [body]}]
+                     (let [sent (get (a/read-json body) "refresh_token")
+                           n    (count (swap! (:posts s) conj sent))]
+                       (deliver (:arrived s) true)
+                       @(:release s)
+                       (if-let [status @(:failing s)]
+                         (do (reset! (:failing s) nil) (json-reply status {"error" "server_error"}))
+                         (if (= n (count (distinct @(:posts s))))
+                           (json-reply {"access_token" (str "AT" n) "refresh_token" (str "RT" n) "expires_in" 600})
+                           (json-reply 400 {"error" "invalid_grant"}))))))))
+
+(defn- caller
+  "A thread asking src for a token: {:thread :result}, :result a promise of the
+   token or the exception."
+  [src]
+  (let [result (promise)]
+    {:result result
+     :thread (doto (Thread. ^Runnable (fn [] (deliver result (try (token/token! src) (catch Throwable e e)))))
+               (.setDaemon true)
+               (.start))}))
+
+(defn- result-of [{:keys [result]}] (deref result 20000 :no-answer))
+(defn- interrupt! [{:keys [^Thread thread] :as c}] (.interrupt thread) (class (result-of c)))
+
+(defn- eventually [f]
+  (loop [n 0] (or (f) (when (< n 1000) (Thread/sleep 10) (recur (inc n))))))
+
+(deftest interrupted-refresh-runs-to-its-end-and-is-posted-once ; C1, R81
+  (doseq [waiters [0 1 3]]
+    (testing (str waiters " waiting callers")
+      (let [{:keys [http posts arrived release]} (rotating-server)
+            dir     (profile-dir oauth-config expired-creds)
+            src     (default-source dir http)
+            first-  (caller src)
+            _       (deref arrived 20000 nil)
+            others  (mapv (fn [_] (caller src)) (range waiters))]
+        (is (= InterruptedException (interrupt! first-)) "at once: the server has not answered")
+        (let [late (caller src)]
+          (deliver release true)
+          (is (= (repeat (inc waiters) "AT1") (map result-of (conj others late)))))
+        (is (= ["AT1" "RT1"] [(stored dir "access_token") (stored dir "refresh_token")]))
+        (is (= "AT1" (token/token! src)))
+        (is (= ["REFRESHSECRET"] @posts))))))
+
+(deftest refresh-that-outlives-its-only-caller-is-used-by-the-next ; C1, R81
+  (doseq [forced? [false true]]
+    (testing (if forced? "forced by a 401" "expired")
+      (let [{:keys [http posts arrived release]} (rotating-server)
+            dir   (profile-dir oauth-config (cond-> expired-creds forced? (assoc "expires_at" 99999999999)))
+            src   (default-source dir http)]
+        (when forced? (token/invalidate! src (token/token! src)))
+        (let [c (caller src)]
+          (deref arrived 20000 nil)
+          (is (= InterruptedException (interrupt! c))))
+        (when forced? (token/invalidate! src "OLDACCESSSECRET"))
+        (deliver release true)
+        (is (eventually #(= "RT1" (stored dir "refresh_token"))))
+        (is (= "AT1" (token/token! src)))
+        (is (= ["REFRESHSECRET"] @posts))
+        (testing "a later 401 refreshes again, with the new token"
+          (token/invalidate! src "AT1")
+          (is (= "AT2" (token/token! src)))
+          (is (= ["REFRESHSECRET" "RT1"] @posts)))))))
+
+(deftest refresh-that-fails-is-not-kept ; C1, R81
+  (doseq [waiting? [true false]]
+    (let [{:keys [http posts arrived release failing]} (rotating-server :failing 500)
+          dir    (profile-dir oauth-config expired-creds)
+          src    (default-source dir (fn [req] (let [r (http req)] (swap! posts #(if (= 500 (:status r)) [] %)) r)))
+          c      (caller src)
+          _      (deref arrived 20000 nil)
+          waiter (when waiting? (caller src))]
+      (when waiting? (Thread/sleep 100))
+      (is (= InterruptedException (interrupt! c)))
+      (when waiting? (Thread/sleep 100))
+      (deliver release true)
+      (when waiting?
+        (is (= :tools.agents.anthropic.error/token-exchange (err-type (result-of waiter)))))
+      (is (eventually #(nil? @failing)))
+      (is (= "AT1" (eventually #(try (token/token! src) (catch clojure.lang.ExceptionInfo _ nil)))))
+      (is (= "RT1" (stored dir "refresh_token"))))))
+
+(deftest refresh-is-not-begun-for-an-interrupted-caller ; C1, R81
+  (let [[http requests] (recorder (fn [_] (json-reply {})))
+        src (default-source (profile-dir oauth-config expired-creds) http)]
+    (.interrupt (Thread/currentThread))
+    (is (instance? InterruptedException (try (token/token! src) (catch Exception e e) (finally (Thread/interrupted)))))
+    (is (= [] @requests))))
+
 (deftest interruption-does-not-cost-the-login ; R24
-  (testing "between the refresh and the write-back: the rotated token is stored"
-    (doseq [config [oauth-config (oidc-config)]]
-      (let [dir   (profile-dir config expired-creds)
-            src   (default-source dir (fn [_]
-                                        (.interrupt (Thread/currentThread))
-                                        (json-reply {"access_token" "new" "refresh_token" "rotated" "expires_in" 600})))
-            token (try (token/token! src) (catch Exception e e))
-            flag  (Thread/interrupted)]
-        (is (= ["new" true] [token flag]) "the caller still learns that it was interrupted")
-        (is (= "new" (get (a/read-json (slurp (profile-file dir "credentials"))) "access_token"))))))
+  (testing "between the exchange and the write-back: the new token is stored"
+    (let [dir   (profile-dir (oidc-config) expired-creds)
+          src   (default-source dir (fn [_]
+                                      (.interrupt (Thread/currentThread))
+                                      (json-reply {"access_token" "new" "expires_in" 600})))
+          token (try (token/token! src) (catch Exception e e))
+          flag  (Thread/interrupted)]
+      (is (= ["new" true] [token flag]) "the caller still learns that it was interrupted")
+      (is (= "new" (stored dir "access_token")))))
   (testing "before the file is read"
     (let [src (default-source (profile-dir oauth-config (assoc expired-creds "expires_at" 99999999999)) (constantly nil))]
       (.interrupt (Thread/currentThread))
