@@ -216,11 +216,12 @@
                   state))
 
               :else ; content_block_stop
-              (let [json (get inputs i)]
-                (if (empty? json)
-                  state
-                  (let [{:keys [value error]} (outcome #(a/read-json json))]
-                    (if error (fail "json-parse") (update (then ["input"] value) :inputs dissoc i))))))))]
+              (let [json (get inputs i)
+                    {:keys [value error]} (when (seq json) (outcome #(a/read-json json)))]
+                (cond
+                  (empty? json) state
+                  error         (fail "json-parse")
+                  :else         (update (then ["input"] value) :inputs dissoc i))))))]
     (let [{:keys [error message complete]} (reduce step {:message nil :inputs {} :complete false} events)]
       (if error {:error error} {:message message :complete (boolean complete)}))))
 
