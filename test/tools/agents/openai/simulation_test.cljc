@@ -2,66 +2,40 @@
   "Random runs of the stateful parts of the OpenAI area against small models
    of what the documents promise: both stream accumulators, the retry loop,
    the two polls, await-root-turn, webhooks, batch files. No sockets, no
-   sleeping. A failure prints the seed and the shrunk case.
-
-     SIM_SEED=5000 SIM_COUNT=20000 bb test-openai   other or more runs"
+   sleeping. tools.agents.simulation runs them."
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest]]
             [tools.agents.openai :as oai]
             [tools.agents.openai.agents :as agents]
             [tools.agents.openai.batches :as batches]
             [tools.agents.openai.files :as files]
             [tools.agents.openai.webhooks :as wh]
-            [tools.agents.token :as token])
-  (:import (java.util Random)))
+            [tools.agents.simulation :as sim]
+            [tools.agents.token :as token]))
 
 ;; ---------------------------------------------------------------------------
-;; Harness. A simulation is gen, which makes a case {:steps [...] ...} from
-;; *random*, and run, which returns {:label k} or {:fail [signature & details]}.
+;; A simulation is gen, which makes a case {:steps [...] ...} from *random*, and
+;; run, which returns {:label k} or {:fail [signature & details]}.
 ;; ---------------------------------------------------------------------------
 
 (def ^:private ^:dynamic *random* nil)
 
-(defn- rnd [n] (.nextInt ^Random *random* (int n)))
-(defn- pick [coll] (nth coll (rnd (count coll))))
+(defn- rnd [n] (.nextInt ^java.util.Random *random* (int n)))
+(defn- pick [coll] (sim/pick *random* coll))
 (defn- chance [percent] (< (rnd 100) percent))
-(defn- many [lo hi f] (vec (repeatedly (+ lo (rnd (inc (- hi lo)))) f)))
-
-(defn- setting [variable default]
-  (or (some-> (System/getenv variable) parse-long) default))
-
-(defn- run-case [run seed c]
-  (binding [*random* (Random. (+ 7 (long seed)))]
-    (try (run c) (catch Throwable t {:fail [:simulation-error (str t)]}))))
-
-(defn- shrink
-  "Drop steps of a failing case as long as it fails the same way."
-  [run seed c signature]
-  (loop [c c, i 0]
-    (if (>= i (count (:steps c)))
-      c
-      (let [smaller (update c :steps #(into (subvec % 0 i) (subvec % (inc i))))]
-        (if (= signature (first (:fail (run-case run seed smaller))))
-          (recur smaller i)
-          (recur c (inc i)))))))
+(defn- many [lo hi f] (sim/many *random* lo hi f))
 
 (defn- simulate
-  "Run seeds until one fails; `labels` are the ends the default runs have to
-   reach, so that a generator that no longer gets there is noticed."
-  [what default-count labels gen run]
-  (let [first-seed (setting "SIM_SEED" 1)
-        n          (setting "SIM_COUNT" default-count)]
-    (loop [seed first-seed, reached #{}]
-      (if (= seed (+ first-seed n))
-        (is (or (< n default-count) (every? reached labels))
-            (str what " never reached " (pr-str (remove reached labels))))
-        (let [c      (binding [*random* (Random. seed)] (gen))
-              result (run-case run seed c)]
-          (if-let [[signature] (:fail result)]
-            (let [small (shrink run seed c signature)]
-              (is (nil? (:fail (run-case run seed small)))
-                  (str what " fails: SIM_SEED=" seed " SIM_COUNT=1, shrunk case " (pr-str small))))
-            (recur (inc seed) (conj reached (:label result)))))))))
+  "labels are the ends that the cases have to reach."
+  [what n labels gen run]
+  (sim/check! (str "openai, " what)
+              {:gen     (fn [r] (binding [*random* r] (gen)))
+               :check   (fn [c]
+                          (let [{:keys [label] [signature & details] :fail} (run c)]
+                            (if signature {:class signature :detail details} (sim/cover! label))))
+               :smaller (fn [c] (map #(assoc c :steps %) (sim/drop-each (:steps c))))
+               :reaches labels
+               :n       n}))
 
 (defn- error-type [short-name] (keyword "tools.agents.openai" (name short-name)))
 

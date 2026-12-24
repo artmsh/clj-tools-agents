@@ -5,6 +5,7 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [tools.agents.gemini :as g]
+            [tools.agents.simulation :as sim]
             [tools.agents.stream :as stream]
             [tools.agents.token :as token]
             [tools.agents.test-support :refer [recording-http input-stream recording-codec throwing-codec]]))
@@ -548,18 +549,23 @@
     (is (= "ab" (g/output-text (parts [{"text" "a"} {"text" "t" "thought" true} {"functionCall" {}} {"text" "b"}]))))))
 
 (deftest a-text-is-the-same-however-it-is-split-into-chunks
-  (doseq [seed (range 500)]
-    (let [r     (java.util.Random. seed)
-          part  #(case (.nextInt r 4)
-                   0 {"text" "th" "thought" true}
-                   1 {"functionCall" {"name" "f"}}
-                   {"text" (str (char (+ 97 (.nextInt r 26))))})
-          chunk (fn [] {"candidates" [{"index" 0 "content" {"role" "model" "parts" (vec (repeatedly (.nextInt r 3) part))}}]})
-          cs    (vec (repeatedly (.nextInt r 8) chunk))
-          k     (.nextInt r (inc (count cs)))
-          all   (g/accumulate-stream cs)]
-      (is (= (apply str (map g/output-text cs)) (str (g/output-text all))) (str "seed " seed))
-      (is (= all (g/accumulate-stream (remove nil? (map g/accumulate-stream [(subvec cs 0 k) (subvec cs k)])))) (str "seed " seed)))))
+  (let [parts [{"text" "th" "thought" true} {"functionCall" {"name" "f"}}]
+        gen   (fn [r]
+                {:cut    (.nextInt ^java.util.Random r 100)
+                 :chunks (sim/many r 0 7 (fn [] (sim/many r 0 2 #(sim/weighted r [[1 (parts 0)] [1 (parts 1)] [2 {"text" (str (char (+ 97 (.nextInt ^java.util.Random r 26))))}]]))))})]
+    (sim/check! "gemini, split text"
+                {:gen     gen
+                 :check   (fn [{:keys [chunks cut]}]
+                            (let [cs  (mapv (fn [parts] {"candidates" [{"index" 0 "content" {"role" "model" "parts" parts}}]}) chunks)
+                                  k   (mod cut (inc (count cs)))
+                                  all (g/accumulate-stream cs)]
+                              (sim/cover! (count cs))
+                              (cond (not= (apply str (map g/output-text cs)) (str (g/output-text all)))
+                                    {:class :text :detail all}
+                                    (not= all (g/accumulate-stream (remove nil? (map g/accumulate-stream [(subvec cs 0 k) (subvec cs k)]))))
+                                    {:class :halves :detail all})))
+                 :smaller sim/smaller-parts
+                 :n       500})))
 
 (deftest many-calls-with-one-refused-token-refresh-it-once
   (let [n       20
