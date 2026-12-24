@@ -987,33 +987,40 @@
    TokenCache's force flag: invalidate! of the token last fetched arms a
    one-shot force? so the next fetch bypasses the disk freshness check
    instead of re-serving a revoked token. The flag is cleared only after a
-   successful fetch. With retry-401? a token-endpoint 401 is retried once
-   with force? true; not for a refresh grant, whose refresh token may be
-   used up by the first POST."
+   successful fetch; when that fetch read the file while the very token it
+   returns was invalidated, it runs again, forced. With retry-401? a
+   token-endpoint 401 is retried once with force? true; not for a refresh
+   grant, whose refresh token may be used up by the first POST."
   [fetch retry-401? refresh-skew-ms now-ms]
-  (let [force? (atom false)
-        last   (atom nil)
+  (let [state  (atom {:force? false :last nil})
+        fetch* (fn [force?]
+                 (try
+                   (fetch force?)
+                   (catch clojure.lang.ExceptionInfo e
+                     (let [{:keys [type status]} (ex-data e)]
+                       (if (and retry-401?
+                                (= type :tools.agents.anthropic.error/token-exchange)
+                                (= status 401))
+                         (fetch true)
+                         (throw e))))))
         cache  (token/token-cache
                 {:fetch!          (fn []
-                                    (let [result (try
-                                                   (fetch @force?)
-                                                   (catch clojure.lang.ExceptionInfo e
-                                                     (let [{:keys [type status]} (ex-data e)]
-                                                       (if (and retry-401?
-                                                                (= type :tools.agents.anthropic.error/token-exchange)
-                                                                (= status 401))
-                                                         (fetch true)
-                                                         (throw e)))))]
-                                      (reset! force? false)
-                                      (reset! last (:token result))
-                                      result))
+                                    (loop []
+                                      (let [{:keys [force?]} @state
+                                            {:keys [token] :as result} (fetch* force?)
+                                            after (swap! state (fn [now]
+                                                                 (if (and (:force? now) (not force?) (= token (:last now)))
+                                                                   now
+                                                                   {:force? false :last token})))]
+                                        (if (:force? after) (recur) result))))
                  :refresh-skew-ms refresh-skew-ms
                  :now-ms          now-ms})]
     (reify token/TokenSource
       (-token [_] (token/token! cache))
       (-invalidate [_ used-token]
-        (when (or (nil? used-token) (= used-token @last))
-          (reset! force? true))
+        (swap! state (fn [now]
+                       (cond-> now
+                         (or (nil? used-token) (= used-token (:last now))) (assoc :force? true))))
         (token/invalidate! cache used-token)))))
 
 ;; ---------------------------------------------------------------------------
