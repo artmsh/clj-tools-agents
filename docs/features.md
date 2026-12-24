@@ -34,7 +34,7 @@ Details: [README](../README.md), [divergences](divergences.md), [gemini](gemini.
 - **C8** tell a complete stream from a cut one, in order not to treat half an answer as whole. A truncated body is not an error by itself, so each client has a completeness check, and `stream/outcome` says how reading ended. `close!`, from any thread, ends the reduce with the events delivered so far; none follows it, also none already read, and the outcome is `:cancelled`. (`a9e1493`, #12, `e530154`)
 - **C9** have an error event inside a stream thrown as a typed exception in every client, in order to handle it like any other API error. Events before it have already reached the reducer. (`cdcffaa`, #46)
 - **C10** catch errors by a flat `:type` keyword with the status and body beside it, in order to handle failures without exception classes. Missing or unusable credentials and invalid options throw before any request, and no error of the library shows a credential. (`f8b71eb`, `16f8e5c`, `b94ec85`)
-- **C11** build tool schemas with `tools.agents.schema`, in order to avoid hand-writing nested string-keyed maps. The result is a plain JSON Schema map. The constructors do not validate it, and `:required` must be given explicitly. (`e780718`, #45)
+- **C11** build tool schemas with `tools.agents.schema`, in order to avoid hand-writing nested string-keyed maps. The result is a plain JSON Schema map. The constructors do not validate it, but refuse two properties with one name, and `:required` must be given explicitly. (`e780718`, #45)
 
 ### Gemini and TypeSafe
 

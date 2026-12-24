@@ -142,8 +142,8 @@
   "Explicit :api-key -> TYPESAFE_API_KEY (via getenv-fn) -> throw
    {:type :tools.agents.typesafe/missing-credentials}; a blank variable counts
    as unset. Returns {:api-key s}.
-   A key that cannot be sent as a header (blank, or with a line break or
-   another control character) throws
+   A key that cannot be sent as a header (blank, or with a line break,
+   another control character or a character above U+007E) throws
    :tools.agents.typesafe/invalid-credentials."
   [{:keys [api-key]} getenv-fn]
   (if (some? api-key)

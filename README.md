@@ -110,6 +110,7 @@ The fn has exactly `request!`'s contract:
 - it takes `{:method :url :headers :body :multipart :query :as :timeout-ms
   :connect-timeout-ms}`; `:as` is `:string`, `:bytes` or `:stream`; clients
   always pass both timeout keys, nil meaning disabled (see Timeouts below);
+- a `:query` goes before a `#fragment` of the URL, which is not sent;
 - it returns `{:status :headers :body}` for **any** status, with lower-cased
   header names, and throws only when no response arrives (the client types
   that as its connection error and retries it);
@@ -205,7 +206,8 @@ things end a call at once, on every client:
   `InterruptedException` itself propagates.
 - **A request that cannot be built**: a base URL that is none, a `:path` of
   `request!` that does not begin with `/`, a credential with a line break, a
-  header that may not be set. It throws the client's
+  header that may not be set or whose value has anything but visible ASCII,
+  spaces and tabs (the JDK would send `?` for an `é`). It throws the client's
   `invalid-options`, `invalid-credentials` or `invalid-request` before any I/O.
   `tools.agents.http/request!` on its own throws
   `:tools.agents.http/invalid-request` with `:problem` (`:url`, `:header` or
@@ -241,7 +243,7 @@ openai (and so openai.agents) and gemini clients:
   `:tools.agents.token/recursive-fetch`. A clock that went back behind the time
   of the fetch makes a token that expires stale.
 - A source that returns no usable token (nil, blank, not a String, or with a
-  control character) throws the client's `invalid-credentials`, and nothing is
+  character no header can carry) throws the client's `invalid-credentials`, and nothing is
   sent. `token-cache` does not keep such a token: the next call fetches again.
 - On a 401 the client calls `(token/invalidate! src used-token)` and retries
   **once**, outside `:max-retries` and without backoff. A second 401 throws

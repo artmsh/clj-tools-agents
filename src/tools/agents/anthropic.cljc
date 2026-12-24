@@ -165,7 +165,7 @@
    {:auth-token s}.
 
    A credential that cannot be sent as a header (blank, not a String, a line
-   break or another control character in it) throws
+   break, another control character or one above U+007E in it) throws
    :tools.agents.anthropic.error/invalid-credentials, which does not show
    it. A blank env var is unset."
   [{:keys [api-key auth-token]} getenv-fn]

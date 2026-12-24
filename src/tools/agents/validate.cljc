@@ -12,23 +12,30 @@
    Pure functions, identical on JVM Clojure and Babashka."
   (:require [clojure.string :as str]))
 
+(def ^:private control-character
+  "contains a control character (a line break at its end, for example)")
+
 (defn header-value-problem
-  "Can s be sent as a header value? Refuses what is not a String, control
-   characters (NUL, CR, LF, tab, DEL, ...), and characters above U+00FF, which
-   java.net.http refuses with an exception that quotes the whole value."
+  "Can s be sent as a header value? Visible ASCII, spaces and tabs can.
+   Refuses what is not a String, the other control characters (NUL, CR, LF,
+   DEL, ...), and every character above U+007E: up to U+00FF java.net.http
+   sends \"?\" for it, so another value than the one given, and above that it
+   throws an exception that quotes the whole value."
   [s]
   (cond
     (not (string? s))
     "is not a string"
-    (some #(let [c (int %)] (or (< c 32) (= c 127))) s)
-    "contains a control character (a line break at its end, for example)"
-    (some #(> (int %) 255) s)
+    (some #(let [c (int %)] (or (and (< c 32) (not= c 9)) (= c 127))) s)
+    control-character
+    (some #(> (int %) 126) s)
     "contains a character that cannot be sent in a header"))
 
 (defn credential-problem
-  "Can s be sent as an API key or token? A header value that is not blank."
+  "Can s be sent as an API key or token? A header value that is not blank and
+   has no tab, which got there by a mistake in copying it."
   [s]
   (or (header-value-problem s)
+      (when (str/includes? s "\t") control-character)
       (when (str/blank? s) "is blank")))
 
 (defn- authority

@@ -117,6 +117,10 @@ Decisions made where the documents, the code and the vendors' SDKs disagreed. Mi
 | R102 | stdio client: unread messages do not hold up a write, and a server that has exited ends the waiting requests soon, also when a child of it holds its stdout. |
 | R103 | MCP over HTTP: a `:send!` during or after `:close!` returns nil or throws `transport`; it never stays open. |
 | R104 | MCP over HTTP: a cancellation that fails on its connection is posted once more, then throws `transport`. |
+| R106 | A header value holds only visible ASCII, spaces and tabs, a credential no tab either. Everything else is refused in every client, naming the header and not the value: the JDK would send `?` for U+0080 to U+00FF. |
+| R109 | A schema builder refuses two keys of one map with the same name, such as `"a"` and `:a`. |
+| R111 | What JSON reads (R71) the functions that walk data also take, on a thread with the default stack: no recursion over the depth of the data. |
+| R112 | `:query` goes before a `#fragment` of the URL, and the fragment is not sent. |
 
 ## Open
 

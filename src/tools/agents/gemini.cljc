@@ -208,8 +208,8 @@
    Precedence: explicit :api-key -> GOOGLE_API_KEY env var -> GEMINI_API_KEY
    env var -> throw; a blank variable counts as unset. Same order and same two env vars as python-genai's
    `get_env_api_key` (see ns docstring's AUTH section). Returns {:api-key s}.
-   A key that cannot be sent as a header (blank, or with a line break or
-   another control character) throws :tools.agents.gemini/invalid-credentials."
+   A key that cannot be sent as a header (blank, or with a line break,
+   another control character or a character above U+007E) throws :tools.agents.gemini/invalid-credentials."
   [{:keys [api-key]} getenv-fn]
   (if (some? api-key)
     {:api-key (check-credential! "client" "the :api-key" api-key)}
@@ -432,8 +432,8 @@
 (defn- request-headers
   "Headers for ONE attempt, plus the token they carry (nil for a static key):
    [headers used-token]. A :credential-source fetch failure propagates as-is;
-   a token that cannot be sent (nil, blank, with a control character) throws
-   :tools.agents.gemini/invalid-credentials."
+   a token that cannot be sent (nil, blank, with a control character or one above
+   U+007E) throws :tools.agents.gemini/invalid-credentials."
   [fn-name client]
   (if-let [src (:credential-source client)]
     (let [tok (check-credential! fn-name "the token of the :credential-source" (token/token! src))]

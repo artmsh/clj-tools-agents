@@ -175,7 +175,8 @@
           lines    (map #(str/split % #":" 2) (rest head))
           qs       (http/encode-params query)
           before-# (first (str/split (str "/p" suffix) #"#"))
-          target   (str before-# (when qs (str (if (str/includes? before-# "?") "&" "?") qs)))]
+          ;; Without a query the JDK drops a "?" at the end.
+          target   (if qs (str before-# (if (str/includes? before-# "?") "&" "?") qs) (str/replace before-# #"\?$" ""))]
       (cover! (if refused? :refused :sent))
       (cond
         refused? (let [{:keys [type problem header]} (ex-data error)]
