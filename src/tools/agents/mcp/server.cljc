@@ -727,6 +727,22 @@
          (nil? v) {"values" []}
          :else (mcp/internal-error! "Completion handler returned an unusable value"))})))
 
+(defn- requested-subscription-filter
+  "The `notifications` filter a `subscriptions/listen` must carry, or -32602.
+   Field names this revision does not know are ignored."
+  [params]
+  (let [requested (get params "notifications")
+        uris (get requested "resourceSubscriptions")]
+    (when-not (map? requested)
+      (mcp/invalid-params! "subscriptions/listen requires an object \"notifications\" param"))
+    (doseq [k ["toolsListChanged" "promptsListChanged" "resourcesListChanged"]
+            :let [v (get requested k)]]
+      (when-not (or (nil? v) (boolean? v))
+        (mcp/invalid-params! (str "\"" k "\" must be a boolean"))))
+    (when-not (or (nil? uris) (and (sequential? uris) (every? string? uris)))
+      (mcp/invalid-params! "\"resourceSubscriptions\" must be an array of URIs"))
+    requested))
+
 (defn- agreed-subscription-filter
   "The subset of the requested filter this server will honour. The
    acknowledgment reflects what was agreed, not what was asked; types the
@@ -842,7 +858,7 @@
                                        "requested" pv}})))
              (let [ctx (make-context srv message emit)]
                (if (= "subscriptions/listen" method)
-                 (let [requested (get params "notifications" {})
+                 (let [requested (requested-subscription-filter params)
                        agreed (agreed-subscription-filter srv requested)]
                    ;; The acknowledgment MUST be the first message on the
                    ;; subscription, and every message on it — this one
