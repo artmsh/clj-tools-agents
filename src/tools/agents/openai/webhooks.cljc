@@ -26,6 +26,7 @@
    Errors (ex-info, :type in ex-data):
      :tools.agents.openai/missing-webhook-secret           no :secret, no client secret, no env var, or each of them blank (SDK ValueError)
      :tools.agents.openai/missing-webhook-header           header absent, :header in ex-data (SDK ValueError)
+     :tools.agents.openai/invalid-options                  :secret or the client's :webhook-secret is not a String, :option in ex-data
      :tools.agents.openai/invalid-webhook-secret           `whsec_` remainder is empty or not strict base64 (SDK binascii.Error)
      :tools.agents.openai/invalid-webhook-signature-error  bad timestamp format, too old, too new,
                                                            or no signature matches (SDK InvalidWebhookSignatureError)"
@@ -36,18 +37,22 @@
   "Replay window in seconds, both directions — the SDK's `tolerance=300`."
   300)
 
+(def ^:private label "tools.agents.openai.webhooks/verify-signature")
+
 (defn- fail! [type msg & [data]]
-  (throw (ex-info (str "tools.agents.openai.webhooks/verify-signature: " msg) (merge {:type type} data))))
+  (throw (ex-info (str label ": " msg) (merge {:type type} data))))
 
 (defn resolve-webhook-secret
   "Explicit :secret > (:webhook-secret (:client opts)) >
    OPENAI_WEBHOOK_SECRET > throw :tools.agents.openai/missing-webhook-secret.
-   A blank String at any step counts as not given. :client is an optional
+   A blank String at any step counts as not given; one that is not a String
+   throws :tools.agents.openai/invalid-options. :client is an optional
    tools.agents.openai/client record (the SDK's client-level
    `webhook_secret`). getenv-fn is injected for tests."
   [opts getenv-fn]
-  (or (some #(when-not (str/blank? %) %)
-            [(:secret opts) (:webhook-secret (:client opts)) (getenv-fn "OPENAI_WEBHOOK_SECRET")])
+  (or (oai/checked-secret label :secret (:secret opts))
+      (oai/checked-secret label :webhook-secret (:webhook-secret (:client opts)))
+      (oai/checked-secret label "OPENAI_WEBHOOK_SECRET" (getenv-fn "OPENAI_WEBHOOK_SECRET"))
       (fail! :tools.agents.openai/missing-webhook-secret
              (str "The webhook secret must either be set using the env var, "
                   "OPENAI_WEBHOOK_SECRET, or passed as :secret"))))
@@ -68,6 +73,8 @@
 (defn- secret-key-bytes
   "The HMAC key of secret, never empty (see the ns docstring)."
   ^bytes [^String secret]
+  (when-not (string? secret)
+    (fail! :tools.agents.openai/invalid-webhook-secret "webhook secret is not a string"))
   (let [raw (if (str/starts-with? secret "whsec_")
               (or (oai/decode-base64 (subs secret 6))
                   (fail! :tools.agents.openai/invalid-webhook-secret

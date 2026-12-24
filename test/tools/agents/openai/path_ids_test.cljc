@@ -120,6 +120,19 @@
         (is (= (or (some (fn [[m fnames]] (when (fnames fname) m)) not-get) :get) method))
         (is (= (when (re-find #"^/(agents|vaults)/" path) "agents=v1") (get headers "openai-beta")))))))
 
+(deftest json-that-is-no-object-is-an-invalid-response
+  (doseq [[fname _ f :as entry] id-fns
+          :when (not (contains? #{"files-content" "sessions-artifacts-content" "sessions-events-stream"
+                                  "sessions-events-create" "send-message" "cancel-turn" "send-tool-result"} fname))
+          body ["[]" "null"]]
+    (testing (str fname " " body)
+      (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body body}))
+            c   (oai/client {:api-key "k" :base-url "https://fake.example/v1" :http http :max-retries 2})
+            ids (repeat (count (places (str/split (second entry) #"/"))) "ID")
+            e   (try (apply f c ids) nil (catch Exception e e))]
+        (is (= [:tools.agents.openai/invalid-response 200 body] ((juxt :type :status :body) (ex-data e))))
+        (is (= 1 (count @calls)))))))
+
 (defn- decode [segment]
   (java.net.URLDecoder/decode ^String (str/replace segment "+" "%2B") "UTF-8"))
 
