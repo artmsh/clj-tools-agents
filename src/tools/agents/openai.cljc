@@ -826,7 +826,7 @@
         [type msg extra]
         (cond
           option
-          [:invalid-options (str option " must be nil or a positive number of milliseconds up to 1e15") {:option option}]
+          [:invalid-options (str option " must be nil or a positive number of milliseconds") {:option option}]
           (and (= :url problem) (not (http/absolute-http-url? base-url)))
           [:invalid-options ":base-url is not an absolute http(s) URL" {:option :base-url}]
           (and (= :header problem) (= "authorization" (str/lower-case (str header))))
