@@ -409,7 +409,8 @@ workspace selection, auth maps, nested ids, cursor paging and HTTP errors)
 and `agents_stream_test.cljc` (stream, cookbook printing and idle settling,
 `await-idle`, the
 `requires_action` round trip with two blocking ids, `resume-stream`
-dropping duplicates), `resume_test.cljc` (what `await-resumed` settles from
+dropping duplicates), `turns_test.cljc` (closed streams, exceptions in
+`:on-event`, failing history pages), `resume_test.cljc` (what `await-resumed` settles from
 the history, cursors and the idle poll's deadline) and `fields_test.cljc`
 (keyword and wire spellings, there and back) run against `tools.agents.test-support/start-server!`
 in the anthropic suite on both runtimes:

@@ -1027,6 +1027,12 @@ use an injected `:http` fn or temporary directories, most of them as tables:
   headers, ids, `request-id`.
 - `accumulate_test.cljc` — event sequences that break the protocol, and what a
   `message_delta` leaves out.
+- `wire_test.cljc` — what one call sends, how often each status is tried, and
+  what stops a retry: a request that cannot be built, an interruption.
+- `simulation_test.cljc` — random cases against models of a streamed message, a
+  resumed session, the credential chain and token refreshes. The seeds are
+  fixed; `SIM_SEED` and `SIM_COUNT` change the first seed and the number of
+  cases per model, and a failure prints its seed and the shrunk case.
 
 `test/tools/agents/anthropic/stream_test.cljc` — `messages-stream` against
 the streaming mock servers on OS-assigned ports: request line, body

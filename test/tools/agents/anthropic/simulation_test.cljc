@@ -221,9 +221,9 @@
                 (cond
                   (empty? json) state
                   error         (fail "json-parse")
-                  :else         (update (then ["input"] value) :inputs dissoc i))))))]
-    (let [{:keys [error message complete]} (reduce step {:message nil :inputs {} :complete false} events)]
-      (if error {:error error} {:message message :complete (boolean complete)}))))
+                  :else         (update (then ["input"] value) :inputs dissoc i))))))
+        {:keys [error message complete]} (reduce step {:message nil :inputs {} :complete false} events)]
+    (if error {:error error} {:message message :complete complete})))
 
 (defn- sse [events]
   (str/join (map #(str "event: " (get % "type") "\ndata: " (a/write-json %) "\n\n") events)))
