@@ -10,10 +10,16 @@
    helper never interprets a delay (anthropic sleeps in seconds, openai and
    gemini in milliseconds): it hands `:delay`'s value straight to `:sleep!`.
 
-   Pure clojure.core plus a try/catch, identical on both runtimes. It lives
+   INTERRUPTION ENDS THE CALL. When an attempt throws an InterruptedException,
+   or an exception with one in its cause chain, that InterruptedException
+   propagates at once: no retry, no `:rethrow?`, no `:finish`. The same holds
+   for one thrown by `:sleep!`.
+
+   Clojure plus a try/catch, identical on both runtimes. It lives
    here, not in tools.agents.http, because that namespace performs exactly
    one exchange, and because a retry loop that is not an HTTP request (a
-   token exchange inside a credential source) uses it too.")
+   token exchange inside a credential source) uses it too."
+  (:require [tools.agents.http :as http]))
 
 (defn- default-finish [outcome]
   (if (contains? outcome :error)
@@ -26,7 +32,8 @@
 
    An OUTCOME is a map describing one attempt:
      {:response r}  `attempt` returned r (any value, a non-2xx response too)
-     {:error e}     `attempt` threw e (and `rethrow?` said to keep it)
+     {:error e}     `attempt` threw e, no interruption (see the ns
+                    docstring), and `rethrow?` said to keep it
    plus :prepared (what `prepare` returned), :retries-taken (retries spent
    before this attempt) and :auth-retried? (the 401 retry already happened).
 
@@ -78,6 +85,7 @@
     (let [prepared (prepare retries-taken)
           outcome  (merge (try {:response (attempt prepared)}
                                (catch Exception e
+                                 (when-let [stop (http/interruption e)] (throw stop))
                                  (if (rethrow? e) (throw e) {:error e})))
                           {:prepared prepared :retries-taken retries-taken :auth-retried? auth-retried?})]
       (cond

@@ -28,11 +28,14 @@
    CANCELLATION. `(close! s)` is safe from any thread. It closes the
    InputStream, which unblocks a reduce parked in a blocking read; that
    reduce then returns the accumulated result normally instead of throwing,
-   and `(outcome s)` is `:cancelled`. `close!` before the reduce starts
-   makes the reduce return `init` untouched. There is no read-idle timeout:
-   a client's `:timeout-ms` bounds only the wait for the response headers
-   (inside `:open!`), never the body, so a stalled server blocks the read
-   until someone calls `close!` (e.g. from a watchdog thread).
+   and `(outcome s)` is `:cancelled`. No event reaches `:done?`, `:decode`
+   or the reducing fn after `close!`, also none that was already read, and
+   the outcome is `:cancelled` whatever would have come next. `close!`
+   before the reduce starts makes the reduce return `init` untouched. There
+   is no read-idle timeout: a client's `:timeout-ms` bounds only what happens
+   inside `:open!`, the wait for the response headers and the body of a
+   non-2xx answer, never the body of the stream, so a stalled server blocks
+   the read until someone calls `close!` (e.g. from a watchdog thread).
 
    TRUNCATION IS THE CALLER'S CONCERN. A stream that hits EOF without a
    terminal event reduces normally, exactly like a complete one; the SSE
@@ -45,7 +48,9 @@
    A transport failure mid-stream (connection reset, chunked body cut off)
    propagates from `reduce` as the underlying IOException, or as whatever
    `:on-read-error` returns, so a client can map it to its own
-   connection-error type."
+   connection-error type. An interruption of the reducing thread is no such
+   failure: the InterruptedException itself propagates, and the outcome is
+   `:failed`."
   (:require [tools.agents.http :as http]
             [tools.agents.sse :as sse]))
 
@@ -64,27 +69,21 @@
 
 (defn- two-xx? [status] (and status (<= 200 status 299)))
 
-(defn- slurp-and-close
-  "The body of a non-2xx streamed response as a UTF-8 String, closing it."
-  [^java.io.InputStream in]
-  (when in
-    (with-open [in in]
-      (String. (.readAllBytes in) "UTF-8"))))
-
 (defn- attempt-fn
   "One exchange: send with `:as :stream`. A 2xx response is returned with
-   its body still an unread InputStream. Any other status has its body
-   slurped to a String and closed, and is returned as
+   its body still an unread InputStream. Any other status has its body read
+   to a String and closed, within the request's :timeout-ms
+   (tools.agents.http/error-body), and is returned as
    {:status :headers :body String}. A transport exception propagates. A
    String or byte[] body from an injected send fn is read as a stream
    (tools.agents.http/stream-body)."
   [send! request]
   (fn []
     (let [resp (send! (assoc request :as :stream))
-          resp (update resp :body http/stream-body)]
+          {:keys [timeout-ms]} (http/timeout-opts request)]
       (if (two-xx? (:status resp))
-        resp
-        (assoc resp :body (slurp-and-close (:body resp)))))))
+        (update resp :body http/stream-body)
+        (assoc resp :body (http/error-body resp timeout-ms))))))
 
 (defn- done-xf
   "Stop at the first event matching done? (the event itself is not emitted)."
@@ -98,8 +97,21 @@
          (do (reset! outcome* :done) (reduced result))
          (rf result ev))))))
 
-(defn- event-xform [{:keys [decode done? xform]} outcome*]
-  (cond-> (comp (sse/lines) (sse/events))
+(defn- cancel-xf
+  "Stop before the first event after close!, whether it was read before or
+   not. It stands ahead of done? and decode, which must not see that event."
+  [cancelled? outcome*]
+  (fn [rf]
+    (fn
+      ([] (rf))
+      ([result] (rf result))
+      ([result ev]
+       (if @cancelled?
+         (do (compare-and-set! outcome* nil :cancelled) (reduced result))
+         (rf result ev))))))
+
+(defn- event-xform [{:keys [decode done? xform]} cancelled? outcome*]
+  (cond-> (comp (sse/lines) (sse/events) (cancel-xf cancelled? outcome*))
     done?  (comp (done-xf done? outcome*))
     decode (comp (map #(update % :data decode)))
     xform  (comp xform)))
@@ -115,8 +127,9 @@
     (do (.close in) (reset! outcome* :cancelled) init)
     (try
       (let [;; transduce-style wrap: the caller's f needs no completion arity
-            rf  ((event-xform opts outcome*)
+            rf  ((event-xform opts cancelled? outcome*)
                  (fn ([acc] acc) ([acc x] (f acc x))))
+            ended!     (fn [how] (compare-and-set! outcome* nil (if @cancelled? :cancelled how)))
             read-error (:on-read-error opts)
             rdr (java.io.InputStreamReader. in "UTF-8")
             buf (char-array buffer-size)]
@@ -125,6 +138,7 @@
                        (catch java.io.IOException e
                          (cond
                            @cancelled?  ::cancelled
+                           (http/interruption e) (throw (http/interruption e))
                            read-error   (throw (read-error e))
                            :else        (throw e))))]
             (cond
@@ -133,14 +147,14 @@
 
               (neg? (long n))
               (let [acc (rf acc)]
-                (compare-and-set! outcome* nil :eof)
+                (ended! :eof)
                 (unreduced acc))
 
               :else
               (let [acc (rf acc (String. buf 0 (int n)))]
                 (if (reduced? acc)
                   (let [acc (rf (unreduced acc))]
-                    (compare-and-set! outcome* nil :reduced)
+                    (ended! :reduced)
                     (unreduced acc))
                   (recur acc)))))))
       (catch Throwable t
@@ -155,7 +169,10 @@
    opts:
 
      :request       request map for tools.agents.http/request! — required.
-                    `:as` is forced to :stream.
+                    `:as` is forced to :stream. Its `:timeout-ms` also
+                    bounds the body of a non-2xx answer. A client that sets
+                    the timeout in `:send!` instead needs it here only for
+                    an injected request fn.
      :open!         (fn [attempt]) -> response. The caller's retry wrapper.
                     `attempt` is a zero-arg fn performing one exchange: it
                     returns a 2xx response with an unread InputStream body,
@@ -178,7 +195,7 @@
      :xform         optional transducer applied to the (decoded) events.
      :on-read-error optional (fn [IOException]) -> Throwable thrown instead
                     of an IOException from reading the body mid-stream. Not
-                    used on cancel, nor for exceptions thrown by the
+                    used on cancel or an interruption, nor for exceptions thrown by the
                     reducing fn, :decode, :done? or :xform, which propagate
                     unwrapped.
      :send!         request fn, default tools.agents.http/request!.
