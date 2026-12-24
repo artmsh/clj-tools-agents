@@ -6,6 +6,7 @@
             [tools.agents.http :as http]
             [tools.agents.openai :as oai]
             [tools.agents.openai.files :as files]
+            [tools.agents.temp-files :refer [temp-file]]
             [tools.agents.test-support :refer [start-server!]]))
 
 (defn- base-url [port] (str "http://127.0.0.1:" port "/v1"))
@@ -139,7 +140,7 @@
 
 (deftest files-create-streams-file-from-disk-byte-exact
   (let [captured (atom nil)
-        tmp      (java.io.File/createTempFile "tools-agents-files" ".bin")
+        tmp      (temp-file "tools-agents-files" ".bin")
         payload  (all-bytes)
         {:keys [port stop!]} (start-server! 0 "/v1/files"
                                 (fn [req] (reset! captured req) {:status 200 :body file-object}))]
@@ -156,7 +157,7 @@
                            (str "filename=\"" (.getName tmp) "\"")))
         (is (= "vision" (latin1 (:body (part-named parts "purpose")))))
         (is (= (vec payload) (vec (:body fpart)))))
-      (finally (stop!) (.delete tmp)))))
+      (finally (stop!)))))
 
 (deftest files-list-query-params
   (let [captured (atom [])
