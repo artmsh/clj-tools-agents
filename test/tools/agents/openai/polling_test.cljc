@@ -175,8 +175,8 @@
 (deftest poll-root-turn-does-not-run-in-circles
   (let [same {"data" (subagent-turns 0 2) "has_more" true "last_id" "s1"}
         {:keys [data requests]} (poll-pages {:timeout-ms 1000 :interval-ms 1000} same)]
-    (is (= :tools.agents.openai/poll-timeout (:type data)))
-    (is (= [nil "s1"] (map after-of requests)) "a page that points to itself ends the round"))
+    (is (= :tools.agents.openai/invalid-response (:type data)) "a page that points to itself, R73")
+    (is (= [nil "s1"] (map after-of requests))))
   (is (= 1 (count (:requests (poll-pages {:timeout-ms 1000 :interval-ms 1000} {"data" [] "has_more" true}))))
       "an empty page has no cursor"))
 

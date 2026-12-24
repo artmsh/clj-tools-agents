@@ -7,6 +7,7 @@
             [tools.agents.openai :as oai]
             [tools.agents.openai.agents :as agents]
             [tools.agents.openai.batches :as batches]
+            [tools.agents.openai.credentials :as creds]
             [tools.agents.openai.files :as files]
             [tools.agents.stream :as stream]
             [tools.agents.token :as token]
@@ -99,6 +100,11 @@
             (is (= 1 @accepted)))))
       (finally (stop!)))))
 
+(deftest an-interrupted-metadata-request-is-an-interruption
+  (doseq [provider [creds/azure-managed-identity-token-provider creds/gcp-id-token-provider]]
+    (is (= InterruptedException
+           (class (caught (:get-token (provider {:http (fn [_] (throw (java.io.IOException. (InterruptedException.))))}))))))))
+
 (deftest the-timeout-covers-the-error-body-of-a-stream
   (doseq [status [500 401 302]]
     (let [{:keys [port stop!]} (start-stall-server! {:mode :body :status status :headers {"content-type" "application/json"}})
@@ -135,6 +141,18 @@
             #(oai/responses-create (built-in :base-url "not a url MARKER") {})]
            ["a base URL without a host" :tools.agents.openai/invalid-options
             #(oai/responses-create (built-in :base-url "MARKER/v1") {})]
+           ["a path that is none" :tools.agents.openai/invalid-request
+            #(oai/request! (built-in) {:path "/a b?MARKER"})]
+           ["a method that is none" :tools.agents.openai/invalid-request
+            #(oai/request! (built-in) {:path "/x" :method "MARKER 1"})]
+           ["a timeout that is none" :tools.agents.openai/invalid-options
+            #(oai/request! (built-in) {:path "/x" :timeout-ms -1})]
+           ["an exchange URL that is none" :tools.agents.openai/invalid-credentials
+            #(let [asked (atom 0)
+                   src   (creds/workload-identity-source
+                          {:identity-provider-id "idp" :service-account-id "sa" :token-exchange-url "not a url MARKER"
+                           :provider {:token-type :jwt :get-token (fn [] (when (= 2 (swap! asked inc)) (throw (Error. "retried"))) "subject")}})]
+               (oai/responses-create (oai/client {:credential-source src}) {}))]
            ["an authorization header of the caller" :tools.agents.openai/invalid-credentials
             #(oai/request! (built-in) {:path "/x" :headers {"authorization" "Bearer MARKER\n"}})]]]
     (testing what
