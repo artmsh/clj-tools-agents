@@ -1007,19 +1007,38 @@
   (ex-info (str "tools.agents.anthropic/accumulate-event: " msg)
            {:type :tools.agents.anthropic.error/invalid-response :status nil :body nil}))
 
-(defn- assoc-grow
-  "assoc x at index i of vector v, nil-padding when i is past the end."
-  [v i x]
-  (let [v (vec v)]
-    (if (< i (count v))
-      (assoc v i x)
-      (conj (into v (repeat (- i (count v)) nil)) x))))
+(defn- check-shape!
+  "x, field `what` of an event of type etype, when it is absent or ok?."
+  [ok? etype what x]
+  (when-not (or (nil? x) (ok? x))
+    (throw (invalid-stream (str etype " has a malformed \"" what "\""))))
+  x)
 
 (defn- event-index [ev]
   (let [i (get ev "index")]
     (when-not (and (integer? i) (>= i 0))
       (throw (invalid-stream (str (get ev "type") " has no valid \"index\": " (pr-str i)))))
     i))
+
+(defn- start-message [ev]
+  (let [m (get ev "message")]
+    (when-not (map? m) (throw (invalid-stream "message_start has no \"message\" map")))
+    (check-shape! map? "message_start" "usage" (get m "usage"))
+    (assoc m "content" (vec (check-shape! sequential? "message_start" "content" (get m "content"))))))
+
+(defn- start-block
+  "Blocks start in order, each once: a gap or a repeated index means that
+   events were lost or belong to another message."
+  [acc ev]
+  (let [i     (event-index ev)
+        n     (count (get acc "content"))
+        block (get ev "content_block")]
+    (when-not (= i n)
+      (throw (invalid-stream (str "content_block_start for content index " i
+                                  (if (< i n) ", which has already started" (str ", expected " n))))))
+    (when-not (map? block)
+      (throw (invalid-stream "content_block_start has no \"content_block\" map")))
+    (update acc "content" conj block)))
 
 (defn- block-at [acc ev]
   (let [i     (event-index ev)
@@ -1045,7 +1064,8 @@
 
       "citations_delta"
       (if (= "text" btype)
-        (update-in acc ["content" i "citations"] (fnil conj []) (get delta "citation"))
+        (do (check-shape! vector? "content_block_start" "citations" (get block "citations"))
+            (update-in acc ["content" i "citations"] (fnil conj []) (get delta "citation")))
         acc)
 
       "thinking_delta"
@@ -1082,12 +1102,19 @@
   "What the event does not mention keeps its earlier value (the SDK sets
    stop_* and output_tokens to None then)."
   [acc ev]
-  (let [delta (get ev "delta")
-        usage (get ev "usage")
+  (let [delta (check-shape! map? "message_delta" "delta" (get ev "delta"))
+        usage (check-shape! map? "message_delta" "usage" (get ev "usage"))
         acc   (merge acc (select-keys delta ["stop_reason" "stop_sequence" "stop_details"]))
         acc   (if (some? (get delta "container")) (assoc acc "container" (get delta "container")) acc)]
     (reduce (fn [a k] (if (some? (get usage k)) (assoc-in a ["usage" k] (get usage k)) a))
             acc usage-keys)))
+
+(defn stream-complete?
+  "True iff the accumulated message saw message_stop. A stream cut off before
+   it (connection closed cleanly at an event boundary) accumulates normally
+   and reads false here; so does a hand-built or non-streamed message."
+  [message]
+  (true? (::complete (meta message))))
 
 (defn accumulate-event
   "Reducing fn rebuilding the final Message map from messages-stream events,
@@ -1098,8 +1125,12 @@
                             A content_block_*/message_* event before it throws
                             :invalid-response (the SDK's RuntimeError); ping
                             and unknown types before it are ignored.
-     - content_block_start  the block assoc'ed at \"index\" (the SDK appends).
-     - content_block_delta  text_delta appends \"text\"; citations_delta conjs
+     - content_block_start  the block appended; \"index\" must be the next one, a
+                            gap or an index already started throws
+                            :invalid-response (the SDK appends whatever the
+                            index says).
+     - content_block_delta  for a block not started throws :invalid-response;
+                            text_delta appends \"text\"; citations_delta conjs
                             \"citation\" onto \"citations\" (text blocks);
                             thinking_delta appends \"thinking\";
                             signature_delta sets \"signature\" (thinking
@@ -1121,7 +1152,8 @@
                             cache_creation_input_tokens, cache_read_input_tokens,
                             server_tool_use, output_tokens_details) when
                             non-nil; the rest keeps its earlier value.
-     - message_stop         marks the message complete (`stream-complete?`).
+     - message_stop         marks the message complete (`stream-complete?`);
+                            whatever comes after it is ignored.
      - error                throws the same typed ex-info as messages-stream.
      - ping, unknown types  ignored.
 
@@ -1133,15 +1165,16 @@
   ([acc ev]
    (let [etype (get ev "type")]
      (cond
+       (stream-complete? acc)
+       acc
+
        (error-event? ev)
        (throw (stream-error "tools.agents.anthropic/accumulate-event" ev nil nil))
 
        (nil? acc)
        (cond
          (= "message_start" etype)
-         (let [m (get ev "message")]
-           (when-not (map? m) (throw (invalid-stream "message_start has no \"message\" map")))
-           (assoc m "content" (vec (get m "content"))))
+         (start-message ev)
 
          (contains? message-event-types etype)
          (throw (invalid-stream (str "unexpected event order, got " (pr-str etype) " before \"message_start\"")))
@@ -1152,8 +1185,7 @@
 
        :else
        (case etype
-         "content_block_start" (assoc acc "content"
-                                      (assoc-grow (get acc "content") (event-index ev) (get ev "content_block")))
+         "content_block_start" (start-block acc ev)
          "content_block_delta" (apply-delta acc ev)
          "content_block_stop"  (stop-block acc ev)
          "message_delta"       (apply-message-delta acc ev)
@@ -1171,13 +1203,6 @@
     (if (and m (satisfies? stream/EventStream events))
       (vary-meta m assoc ::headers (:headers (stream/response events)))
       m)))
-
-(defn stream-complete?
-  "True iff the accumulated message saw message_stop. A stream cut off before
-   it (connection closed cleanly at an event boundary) accumulates normally
-   and reads false here; so does a hand-built or non-streamed message."
-  [message]
-  (true? (::complete (meta message))))
 
 (defn request-id
   "The `request-id` response header for a successful messages-create/
