@@ -384,3 +384,19 @@
       (is (= [:tools.agents.gemini/invalid-credentials 0 0]
              (refused (g/client {:credential-source source}) f))
           (str what " " (pr-str tok))))))
+
+(deftest a-request-that-cannot-be-built-is-not-retried
+  (doseq [[client type option] [[(g/client {:api-key "k" :base-url "http://SECRET host"}) :tools.agents.gemini/invalid-options :base-url]
+                                [(g/client {:api-key "k" :base-url "ftp://SECRET"}) :tools.agents.gemini/invalid-options :base-url]
+                                [(assoc (g/client {:api-key "k"}) :base-url "SECRET/x") :tools.agents.gemini/invalid-options :base-url]
+                                [(assoc (g/client {:api-key "k"}) :timeout-ms ##Inf) :tools.agents.gemini/invalid-options :timeout-ms]
+                                [(assoc (g/client {:api-key "k"}) :connect-timeout-ms 0) :tools.agents.gemini/invalid-options :connect-timeout-ms]]
+          [what f] entry-points]
+    (let [sleeps (atom 0)
+          e      (binding [g/*sleep-fn* (fn [_] (swap! sleeps inc))] (thrown #(f client)))]
+      (is (= [type option 0] [(:type (ex-data e)) (:option (ex-data e)) @sleeps]) what)
+      (is (not (str/includes? (texts e) "SECRET")))))
+  (testing "what an injected :http throws is still a connection failure"
+    (let [{:keys [http calls]} (recording-http (fn [_] (throw (IllegalArgumentException. "mine"))))
+          e (binding [g/*sleep-fn* (fn [_])] (thrown #(g/generate-content (fake-client http :max-retries 1) "m" {})))]
+      (is (= [:tools.agents.gemini/api-connection-error 2] [(:type (ex-data e)) (count @calls)])))))

@@ -291,3 +291,18 @@
     (testing "after assoc"
       (is (= [:tools.agents.typesafe/invalid-credentials 0 0]
              (refused (assoc (ts/client {:api-key "k"}) :api-key k)))))))
+
+(deftest a-request-that-cannot-be-built-is-not-retried
+  (let [client (ts/client {:api-key "k"})]
+    (doseq [[client opts type data]
+            [[(ts/client {:api-key "k" :base-url "http://SECRET host"}) nil :tools.agents.typesafe/invalid-options {:option :base-url}]
+             [(assoc client :base-url "SECRET/x") nil :tools.agents.typesafe/invalid-options {:option :base-url}]
+             [(assoc client :timeout-ms ##Inf) nil :tools.agents.typesafe/invalid-options {:option :timeout-ms}]
+             [client {:headers {"x-a" "SECRET\n"}} :tools.agents.typesafe/invalid-request {:header "x-a"}]
+             [client {:headers {"Host" "SECRET"}} :tools.agents.typesafe/invalid-request {:header "host"}]
+             [client {:headers {"Authorization" "SECRET\n"}} :tools.agents.typesafe/invalid-credentials {:header "authorization"}]]]
+      (let [sleeps (atom 0)
+            e      (binding [ts/*sleep-fn* (fn [_] (swap! sleeps inc))]
+                     (thrown #(ts/decide client {"model" "m"} opts)))]
+        (is (= [type data 0] [(:type (ex-data e)) (select-keys (ex-data e) [:option :header]) @sleeps]))
+        (is (not (str/includes? (texts e) "SECRET")))))))
