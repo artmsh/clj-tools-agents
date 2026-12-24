@@ -634,7 +634,8 @@
    A timeout adds :timeout? true; the transport exception is the cause.
    An already-typed tools.agents.anthropic.error/* ex-info surfaces verbatim
    instead — those are permanent, not connection failures — and so is a
-   request that cannot be built, see cannot-send!.
+   request that cannot be built, see cannot-send!. An interruption is passed on
+   as it is.
 
    With :as :stream the body of a non-2xx answer is read here, to a String and
    within the timeout, since it is part of the exchange.
@@ -656,6 +657,9 @@
 
           (= :tools.agents.http/invalid-request type)
           (cannot-send! caller-name (ex-message e) data)
+
+          (http/interruption e)
+          (throw (http/interruption e))
 
           :else
           (let [timeout? (http/timeout-exception? e)]
