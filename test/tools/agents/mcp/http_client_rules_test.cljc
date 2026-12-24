@@ -251,3 +251,122 @@
     (client/list-tools! c)
     (client/call-tool! c "good" {"a" "v"})
     (is (= "v" (header)))))
+
+;; ---------------------------------------------------------------------------
+;; A caller's headers (R98)
+;; ---------------------------------------------------------------------------
+
+(deftest headers-the-protocol-computes-cannot-be-replaced
+  (doseq [n ["Mcp-Method" "mcp-name" "MCP-Protocol-Version" "content-type" "ACCEPT" "Mcp-Param-Region" "mcp-param-x" :accept]]
+    (let [e (try (http/connect! url {:headers {n mark}}) (catch Exception e e))]
+      (is (= [:tools.agents.mcp.error/invalid-options :headers] ((juxt :type :option) (ex-data e))) (pr-str n))
+      (is (str/includes? (str/lower-case (str (ex-message e))) (str/lower-case (name n))))
+      (is (not (str/includes? (str (ex-message e) (ex-data e)) mark))))))
+
+(deftest a-header-of-the-caller-is-sent-once
+  (let [sent (atom nil)
+        t (http/connect! url {:headers {:authorization "Bearer x" "X-Two" ["a" "b"] "x-Nil" nil}
+                              :http (fn [req] (reset! sent (:headers req)) {:status 202 :headers {} :body ""})})]
+    ((:send! t) (mcp/notification "notifications/x"))
+    (is (= {"authorization" "Bearer x" "x-two" ["a" "b"]} (into {} (filter val) (select-keys @sent ["authorization" "x-two" "x-nil"]))))
+    (is (= (count @sent) (count (set (map str/lower-case (keys @sent))))))))
+
+;; ---------------------------------------------------------------------------
+;; Interruptions, :close! before a request, a cancellation that is lost
+;; (R101, R103, R104)
+;; ---------------------------------------------------------------------------
+
+(defn- interruptible-send
+  "[thread promise]: a thread that sends request 1, and what comes of it with
+   the interrupt flag it is left with."
+  [t]
+  (let [p (promise)
+        thread (Thread. (fn [] (let [r (try ((:send! t) (mcp/request 1 "x/y")) (catch InterruptedException _ :interrupted) (catch Throwable e e))]
+                                 (deliver p [r (.isInterrupted (Thread/currentThread))]))))]
+    (.setDaemon thread true)
+    (.start thread)
+    [thread p]))
+
+(deftest an-interrupted-request-throws-with-the-flag-cleared
+  (doseq [[moment text] half-answers]
+    (testing moment
+      (with-half-server (str/replace text "data: {\"json" "data: {\"jsonrpc\":\"2.0\",\"method\":\"n\"}\n\n")
+        (fn [url said]
+          (let [noted (promise)
+                t (http/connect! url {:timeout-ms 30000 :on-notification (fn [_] (deliver noted true))})
+                [^Thread thread result] (interruptible-send t)]
+            (is (true? (deref said 10000 false)))
+            (when (str/includes? text "event-stream")
+              (is (true? (deref noted 10000 false)))
+              ;; the notification is handled, and the thread reads on
+              (Thread/sleep 100))
+            (.interrupt thread)
+            (is (= [:interrupted false] (deref result 5000 :still-waiting)))
+            ((:close! t))))))))
+
+(deftest a-cancellation-does-not-hide-an-interruption
+  ;; The request is under way in an :http that notices nothing until it is let
+  ;; go. By then its caller was interrupted and its request cancelled, in
+  ;; either order.
+  (doseq [end [:cancel :close] first-one [:interrupt :end]]
+    (let [under-way (promise)
+          released (atom false)
+          t (http/connect! url {:http (fn [req]
+                                        (if (str/includes? (:body req) "notifications/cancelled")
+                                          {:status 202 :headers {} :body ""}
+                                          (do (deliver under-way true)
+                                              (while (not @released) (Thread/yield))
+                                              {:status 202 :headers {} :body ""})))})
+          [^Thread thread result] (interruptible-send t)
+          end! #(if (= :cancel end) ((:send! t) (mcp/cancelled-notification 1)) ((:close! t)))]
+      (is (true? (deref under-way 10000 false)))
+      (if (= :end first-one) (do (end!) (.interrupt thread)) (do (.interrupt thread) (end!)))
+      (reset! released true)
+      ;; nil with the flag still set tells of the interruption as well; the
+      ;; flag of a thread that has ended is always clear, hence interruptible-send
+      (is (contains? (if (= :end first-one) #{[:interrupted false] [nil true] [nil false]} #{[:interrupted false] [nil true]})
+                     (deref result 5000 :still-waiting))
+          (pr-str end first-one)))))
+
+(deftest a-request-after-close!-is-not-sent
+  (let [posts (atom 0)
+        t (http/connect! url {:http (fn [_] (swap! posts inc) {:status 202 :headers {} :body ""})})]
+    (is (nil? ((:send! t) (mcp/notification "notifications/x"))))
+    ((:close! t))
+    ((:close! t))
+    (doseq [m [(mcp/request 1 "subscriptions/listen" {"notifications" {}}) (mcp/notification "notifications/x")]]
+      (is (= [transport-error nil false] (failure #((:send! t) m)))))
+    (is (= 1 @posts))))
+
+(deftest close!-while-a-request-starts-ends-it
+  ;; The message is being encoded: the request has begun, nothing is sent yet.
+  (let [encoding (promise) closed (promise) posts (atom 0)
+        t (http/connect! url {:json {:read mcp/read-json :write (fn [m] (deliver encoding true) (deref closed 10000 nil) (mcp/write-json m))}
+                              :http (fn [_] (swap! posts inc) @(promise))})
+        [_ result] (interruptible-send t)]
+    (is (true? (deref encoding 10000 false)))
+    ((:close! t))
+    (deliver closed true)
+    (is (= [nil false] (deref result 5000 :still-waiting)))
+    (is (= 0 @posts))))
+
+(deftest a-cancellation-lost-with-its-connection-is-posted-once-more
+  (let [lost (java.io.IOException. "HTTP/1.1 header parser received no bytes")
+        posting (fn [message & answers]
+                  (let [left (atom answers) posts (atom 0)
+                        t (http/connect! url {:http (fn [_]
+                                                      (swap! posts inc)
+                                                      (let [[a] @left]
+                                                        (swap! left rest)
+                                                        (if (instance? Throwable a) (throw a) {:status a :headers {} :body ""})))})]
+                    [(first (failure #((:send! t) message))) @posts]))
+        cancel (mcp/cancelled-notification 1)]
+    (is (= [:returned 1] (posting cancel 202)))
+    (is (= [:returned 2] (posting cancel lost 202)))
+    (is (= [transport-error 2] (posting cancel lost lost 202)))
+    (testing "but not after an answer, a timeout or an interruption, and no other message is"
+      (is (= [transport-error 1] (posting cancel 503 202)))
+      (is (= [transport-error 1] (posting cancel (java.net.http.HttpTimeoutException. "late") 202)))
+      (is (= [InterruptedException 1] (posting cancel (java.io.IOException. "x" (InterruptedException. "y")) 202)))
+      (is (= [transport-error 1] (posting (mcp/request 1 "x/y") lost 202)))
+      (is (= [transport-error 1] (posting (mcp/notification "notifications/x") lost 202))))))

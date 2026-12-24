@@ -82,9 +82,10 @@
         (is (= expected (code (post-text (:port s) body)))))
       (testing "and the server serves on"
         (is (= "ran" (text-of (post (:port s) (call-message "t")))))))
-    (testing "the limit is 64 MiB unless it is given"
+    (testing "the limit is 4 MiB unless it is given"
       (with-server [s (http/serve! srv nil)]
-        (is (= [400 -32700 false] (code (post-text (:port s) (text 9000000)))))))))
+        (is (= [400 -32700 false] (code (post-text (:port s) (text 4194304)))))
+        (is (= [413 -32600 false] (code (post-text (:port s) (text 4194305)))))))))
 
 (deftest a-limit-that-is-none-is-refused
   (doseq [bad [0 -1 1.5 "10" nil :none]]
@@ -104,6 +105,28 @@
       (.setDaemon true) (.start))
     (is (true? (deref started 10000 false)))
     (stop!)
+    (is (= :interrupted (deref ended 10000 :still-running)))
+    (is (nil? (stop!)))
+    (is (thrown? java.io.IOException (post port (call-message "t"))))))
+
+(deftest stop!-does-its-work-on-an-interrupted-thread
+  (let [started (promise)
+        ended (promise)
+        srv (server/server {:name "s" :tools [{:name "t" :handler (fn [_ _]
+                                                                    (deliver started true)
+                                                                    (try (Thread/sleep 60000) (deliver ended :slept)
+                                                                         (catch InterruptedException _ (deliver ended :interrupted)))
+                                                                    "x")}]})
+        {:keys [port stop!]} (http/serve! srv)
+        done (promise)]
+    (doto (Thread. (fn [] (try (post port (call-message "t")) (catch Exception _ nil))))
+      (.setDaemon true) (.start))
+    (is (true? (deref started 10000 false)))
+    (doto (Thread. (fn []
+                     (.interrupt (Thread/currentThread))
+                     (deliver done [(try (stop!) (catch Throwable e (class e))) (.isInterrupted (Thread/currentThread))])))
+      (.setDaemon true) (.start))
+    (is (= [nil true] (deref done 10000 :blocked)) "the flag is set again")
     (is (= :interrupted (deref ended 10000 :still-running)))
     (is (nil? (stop!)))
     (is (thrown? java.io.IOException (post port (call-message "t"))))))
