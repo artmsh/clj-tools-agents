@@ -65,8 +65,8 @@ Details: [anthropic](anthropic.md), [anthropic-agents](anthropic-agents.md), [an
 - **A5** stream a message and rebuild it as the map `messages-create` would return, in order to reuse the same accessors. The stream is complete once `message_stop` arrives, and an event sequence that breaks the protocol throws. An overload reported inside the stream is typed `overloaded`; a 529 before it is `internal-server`. (`5b32bb2`, #22)
 - **A6** submit message batches, follow them and read the results lazily, in order to process many requests offline. Results are read line by line and keyed by `custom_id`; the library makes that one request and does not first check that the batch has ended. (`d12b144`, #13)
 - **A7** list and retrieve models, in order to choose one at run time or check that a gateway serves it. `models-list-all` follows the paging. (`de86e82`, #58)
-- **A8** print a conversation as text and check requests with `clojure.spec`, in order to debug one. Printing shortens long blocks; the specs are not applied unless I instrument them. (`f8b71eb`)
-- **A9** have a retry respect the server's `retry-after`, in order not to be limited again. Statuses 408, 409, 429 and 5xx and failed connections are retried twice by default. Only a value in seconds is honoured, and it is capped at 60 s. A failed token exchange or refresh is not repeated. (`f8b71eb`, `471e72a`)
+- **A8** print a conversation as text and check requests with `clojure.spec`, in order to debug one. Printing shortens long blocks and shows control characters as escapes, so a reply cannot act on my terminal; the specs are not applied unless I instrument them. (`f8b71eb`)
+- **A9** have a retry respect the server's `retry-after`, in order not to be limited again. Statuses 408, 409, 429 and 5xx and failed connections are retried twice by default. Only a decimal number of seconds is honoured, and it is capped at 60 s. A failed token exchange or refresh is not repeated. (`f8b71eb`, `471e72a`)
 
 ### Credentials
 

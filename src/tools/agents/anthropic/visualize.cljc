@@ -105,11 +105,23 @@
   [n s]
   (str/join (repeat n s)))
 
+(def ^:private short-escapes {8 "b" 9 "t" 10 "n" 12 "f" 13 "r"})
+
+(defn- visible
+  "s with each control character (U+0000 to U+001F, U+007F to U+009F) as an
+   escape, so that nothing a server sent moves the cursor, colours the terminal
+   or breaks the box."
+  [s]
+  (str/replace s #"\p{Cntrl}|[\x80-\x9f]"
+               (fn [c]
+                 (let [n (int (first c))]
+                   (str "\\" (or (short-escapes n) (str "u" (subs (Integer/toHexString (+ 0x10000 n)) 1))))))))
+
 (defn- one-line
   "v as text for one line: a response may hold any JSON value where a String is
    expected, and showing it must not throw."
   [v]
-  (nested/text v))
+  (visible (nested/text v)))
 
 (defn- group-digits
   "1234567 -> \"1,234,567\". Hand-rolled — see ns docstring's constraint 2."
@@ -127,7 +139,7 @@
     (str (when neg? "-") (str/join "," (cons head rest-groups)))))
 
 (defn- split-lines
-  "s split on \\n. Manual char-scan, not clojure.string/split with a regex —
+  "s split on \\n or \\r\\n. Manual char-scan, not clojure.string/split with a regex —
    see ns docstring. A trailing \\n is treated as a line TERMINATOR, not a
    separator introducing one more (empty) line — matching clojure.string/
    split-lines and ordinary shell-output convention (\"42\\n\" is one line,
@@ -138,7 +150,8 @@
    end right after consuming the last \\n, since `start` was just reset to
    that same position)."
   [s]
-  (let [n (count s)
+  (let [s (str/replace s "\r\n" "\n")
+        n (count s)
         lines (loop [i 0 start 0 lines []]
                 (cond
                   (>= i n) (conj lines (subs s start i))
@@ -173,7 +186,8 @@
 
 (defn- text-nodes
   "text (possibly containing \\n — a multi-paragraph response, a
-   pretty-printed JSON blob, numbered code) split into one LEAF NODE PER LINE, never a single node
+   pretty-printed JSON blob, numbered code) split at \\n or \\r\\n into one LEAF
+   NODE PER LINE, other control characters made visible, never a single node
    whose :label embeds a raw newline: tree-lines/panel treat every :label as exactly one output line, so an embedded \\n
    would silently break the box-border alignment (extra characters after
    it, uncounted by visible-length, push everything past that point out of
@@ -181,7 +195,7 @@
    or a multi-line assistant response actually readable inside the box."
   ([text] (text-nodes false nil text))
   ([color? style text]
-   (map (fn [line] (node (colorize color? style line)))
+   (map (fn [line] (node (colorize color? style (visible line))))
         (split-lines text))))
 
 (defn- render-children [children prefix]

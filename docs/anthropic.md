@@ -382,13 +382,13 @@ claim; fixed to match both the doc and the reference SDK's direction.)
 A `Retry-After` response header, when present, wins outright — but is
 treated as attacker-reachable data (this library talks to arbitrary
 `:base-url`s, not just `api.anthropic.com`, so a compromised/malicious
-gateway or a MITM'd plaintext hop controls this value): it's parsed with
-`Double/parseDouble`, never `read-string` (whose default `*read-eval*`
-would execute a hostile `#=(...)` reader-eval form at parse time), and
-clamped to `[0, 60]` seconds — a negative value no longer crashes the whole
-retry loop with an unrelated `IllegalArgumentException`/`Thread.sleep`
-error (masking the real rate-limit/5xx error), and an absurdly large value
-can no longer be honored verbatim. A header value may also arrive as a
+gateway or a MITM'd plaintext hop controls this value): only decimal digits
+with an optional fraction and exponent (`7`, `0.5`, `1e1`) count, never
+`read-string` (whose default `*read-eval*` would execute a hostile
+`#=(...)` reader-eval form at parse time), and the value is capped at 60
+seconds. Anything else, such as a negative value, a date or a spelling only
+Java reads (`5d`, `Infinity`), is ignored and the computed backoff applies;
+it never masks the real rate-limit/5xx error. A header value may also arrive as a
 VECTOR of strings rather than a bare string — `tools.agents.http/request!`
 returns it that way on both runtimes whenever the header name appears more than once in the
 response (a real occurrence behind a proxy/gateway that duplicates or folds
@@ -774,6 +774,13 @@ classic `tree`-CLI style rather than Rich's rounded Unicode boxes. Every
 structural character is then one column wide, which is what keeps the
 count-based width math correct without a display-width table. Truncation
 lengths (1000/2000/500 chars) match the Python original.
+
+**Control characters are shown, not sent to the terminal.** In every text of
+the response a character below U+0020 or from U+007F to U+009F appears as an
+escape (`\t` for a tab), so a reply cannot colour the terminal or break the
+box. Only a line end (`\n` or `\r\n`) in text, code, tool output, stdout or
+stderr starts a new line inside the box; in a name, id, role, model, type or
+stop reason it is an escape too.
 
 See `test/tools/agents/anthropic/visualize_test.cljc` for the full behavioral
 coverage (every content-type renderer, truncation, color on/off, panel-border
