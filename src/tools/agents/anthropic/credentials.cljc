@@ -780,6 +780,16 @@
           (try (Files/deleteIfExists tmp) (catch Exception _ nil))
           (throw e))))))
 
+(defn- stored-access-token!
+  "The file's access_token, or a profile error saying what is wrong with it."
+  [creds f]
+  (let [access (get creds "access_token")]
+    (when-not (truthy? access)
+      (profile-error! (str "Credentials file at " f " is missing 'access_token'.") f))
+    (when-let [problem (validate/credential-problem access)]
+      (profile-error! (str "Credentials file at " f " has an 'access_token' that " problem ".") f))
+    access))
+
 (defn- coerce-expires-at
   "_providers.py:59-71: nil stays nil (no expiry); otherwise Python int()
    semantics (integer, number, numeric string). ISO8601 is rejected."
@@ -869,21 +879,19 @@
   (let [f         credentials-file
         auth      (get config "authentication")
         creds     (read-credentials! f profile auth-type-user-oauth)
-        access    (get creds "access_token")
+        access    (stored-access-token! creds f)
         client-id (get auth "client_id")]
-    (when-not (truthy? access)
-      (profile-error! (str "Credentials file at " f " is missing 'access_token'.") f))
     (if-not (truthy? client-id)
       {:token access :expires-at (some-> (coerce-expires-at (get creds "expires_at") f) (* 1000))}
       (let [refresh (get creds "refresh_token")]
-        (when-not (truthy? refresh)
+        (when-not (non-blank-string? refresh)
           (exchange-error! (str "credentials file for profile " (pr-str profile) " (authentication.type "
                                 (pr-str auth-type-user-oauth) " with client_id) must include 'refresh_token': " f)))
         (let [exp (coerce-expires-at (get creds "expires_at") f)]
           (if (and (not force?) exp (< (now-ms) (* 1000 exp)))
             {:token access :expires-at (* 1000 exp)}
             (let [{:keys [token expires-at-s refresh-token]}
-                  (refresh-access-token! {:base-url base-url :refresh-token (str refresh)
+                  (refresh-access-token! {:base-url base-url :refresh-token refresh
                                           :old-access-token access :client-id client-id :http-fn http-fn
                                           :timeout-ms timeout-ms :now-ms now-ms})]
               (try
@@ -942,13 +950,14 @@
   [{:keys [credentials-file profile delegate base-url http-fn timeout-ms now-ms] :as ctx} force?]
   (let [f      credentials-file
         d      (or @delegate (reset! delegate (federation-delegate ctx)))
-        cached (when (.exists ^java.io.File f)
+        ;; Not .exists, which follows a symlink: a dangling one is refused too.
+        cached (when (Files/exists (.toPath ^java.io.File f) no-follow)
                  (read-credentials! f profile auth-type-oidc-federation))
-        hit    (when (and cached (not force?))
-                 (let [access (get cached "access_token")
+        hit    (when (and cached (not force?) (truthy? (get cached "access_token")))
+                 (let [access (stored-access-token! cached f)
                        exp    (let [v (get cached "expires_at")] (when-not (boolean? v) (parse-expires-in v)))]
-                   (when (and (truthy? access) exp (< (now-ms) (- (* 1000 exp) federation-disk-margin-ms)))
-                     {:token (str access) :expires-at (* 1000 exp)})))]
+                   (when (and exp (< (now-ms) (- (* 1000 exp) federation-disk-margin-ms)))
+                     {:token access :expires-at (* 1000 exp)})))]
     (or hit
         (let [{:keys [token expires-at] :as result}
               (exchange-token! {:assertion          ((:provider d))
