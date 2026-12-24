@@ -227,6 +227,23 @@
     (is (= "-0.0" (str (json/read-json "-0.0"))))
     (is (= [Long Long] (map (comp class json/read-json) ["9223372036854775807" "-9223372036854775808"])))))
 
+(deftest write-json-refuses-what-json-cannot-say
+  (testing "numbers that are not finite"
+    (doseq [v [##NaN ##Inf ##-Inf Float/NaN Float/POSITIVE_INFINITY]
+            form [v [v] {"a" v}]]
+      (is (= ::json/encode-error (:type (ex-data (thrown #(json/write-json form))))) (pr-str form))))
+  (testing "two keys with the same text"
+    (doseq [m [{:a 1 "a" 2} {:x/id 1 :y/id 2} {'a 1 :a 2} {"m" [{:a 1 "a" 1}]}]]
+      (is (= ::json/encode-error (:type (ex-data (thrown #(json/write-json m))))) (pr-str m)))
+    (is (= "{\"id\":1}" (json/write-json {:x/id 1})) "a namespace alone is dropped, as documented")))
+
+(deftest a-surrogate-without-its-other-half-survives-utf-8
+  (let [high (str (char 0xd83c)) low (str (char 0xdf89))
+        utf8 (fn [^String s] (String. (.getBytes s "UTF-8") "UTF-8"))]
+    (doseq [v [(str "a" high "b") low (str low high) (str high high low) (str high low low) {high 1} (str high "\n")]]
+      (is (= v (json/read-json (utf8 (json/write-json v)))) (pr-str (map int (if (map? v) high v)))))
+    (is (= (str "\"" high low "\"") (json/write-json (str high low))) "a pair is written as it is")))
+
 ;; ---------------------------------------------------------------------------
 ;; JSON Lines
 ;; ---------------------------------------------------------------------------
