@@ -38,7 +38,8 @@
             [tools.agents.stream :as stream]
             [tools.agents.token :as token]
             [tools.agents.validate :as validate]
-            [tools.agents.anthropic.credentials :as credentials]))
+            [tools.agents.anthropic.credentials :as credentials]
+            [tools.agents.anthropic.nested :as nested]))
 
 (def default-base-url "https://api.anthropic.com")
 (def ^:private anthropic-version "2023-06-01")
@@ -869,7 +870,7 @@
                          (if (contains? seen (:cursor next))
                            (lazy-seq
                             (throw (ex-info (str caller-name ": the server repeated the page cursor "
-                                                 (pr-str (:cursor next)))
+                                                 (nested/quoted (:cursor next)))
                                             {:type :tools.agents.anthropic.error/invalid-response
                                              :status nil :body nil})))
                            (from next (conj seen (:cursor next)))))))))]
@@ -903,7 +904,7 @@
    namespaces."
   [caller-name what id]
   (when-let [problem (validate/path-id-problem id)]
-    (throw (ex-info (str caller-name ": the " what " id " problem ", got: " (pr-str id))
+    (throw (ex-info (str caller-name ": the " what " id " problem ", got: " (nested/quoted id))
                     {:type :tools.agents.anthropic.error/invalid-argument :status nil :body nil})))
   ;; URLEncoder is form encoding (space -> +); a path segment needs %20.
   (str/replace (http/url-encode id) "+" "%20"))
@@ -1107,7 +1108,7 @@
 (defn- event-index [ev]
   (let [i (get ev "index")]
     (when-not (and (integer? i) (>= i 0))
-      (throw (invalid-stream (str (get ev "type") " has no valid \"index\": " (pr-str i)))))
+      (throw (invalid-stream (str (get ev "type") " has no valid \"index\": " (nested/quoted i)))))
     i))
 
 (defn- start-message [ev]
@@ -1144,12 +1145,12 @@
     (case (get delta "type")
       "text_delta"
       (if (= "text" btype)
-        (update-in acc ["content" i "text"] str (get delta "text"))
+        (update-in acc ["content" i "text"] str (nested/text (get delta "text")))
         acc)
 
       "input_json_delta"
       (if (contains? tracks-tool-input btype)
-        (vary-meta acc update-in [::json-bufs i] str (get delta "partial_json"))
+        (vary-meta acc update-in [::json-bufs i] str (nested/text (get delta "partial_json")))
         acc)
 
       "citations_delta"
@@ -1160,7 +1161,7 @@
 
       "thinking_delta"
       (if (= "thinking" btype)
-        (update-in acc ["content" i "thinking"] str (get delta "thinking"))
+        (update-in acc ["content" i "thinking"] str (nested/text (get delta "thinking")))
         acc)
 
       "signature_delta"
@@ -1267,7 +1268,7 @@
          (start-message ev)
 
          (contains? message-event-types etype)
-         (throw (invalid-stream (str "unexpected event order, got " (pr-str etype) " before \"message_start\"")))
+         (throw (invalid-stream (str "unexpected event order, got " (nested/quoted etype) " before \"message_start\"")))
 
          ;; ping/unknown never reach the SDK's accumulate_event (Stream.__stream__
          ;; skips them), so they cannot violate its ordering check either.
@@ -1332,7 +1333,7 @@
                            (let [text (get block "text")]
                              (when-not (string? text)
                                (throw (ex-info (str "tools.agents.anthropic/output-text: \"text\" content "
-                                                     "block has a non-string \"text\" value: " (pr-str text))
+                                                     "block has a non-string \"text\" value: " (nested/quoted text))
                                                 {:type :tools.agents.anthropic.error/invalid-content-shape
                                                  :status nil :body nil})))
                              text)))
@@ -1391,13 +1392,13 @@
                    (string? item) {"type" "text" "text" item}
                    (map? item) item
                    :else (throw (ex-info (str "tools.agents.anthropic/content-blocks: content item must be a "
-                                               "string or a content-block map, got: " (pr-str item))
+                                               "string or a content-block map, got: " (nested/quoted item))
                                           {:type :tools.agents.anthropic.error/invalid-content-block
                                            :status nil :body nil}))))
                items))
     :else
     (throw (ex-info (str "tools.agents.anthropic/content-blocks: items must be a string, a content-block "
-                          "map, a seq of strings/maps, or nil, got: " (pr-str items))
+                          "map, a seq of strings/maps, or nil, got: " (nested/quoted items))
                      {:type :tools.agents.anthropic.error/invalid-content-block
                       :status nil :body nil}))))
 

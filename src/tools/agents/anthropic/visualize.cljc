@@ -42,7 +42,8 @@
    bridge here, so the whole hasattr/model_dump dance simply doesn't exist
    on this side."
   (:require [clojure.string :as str]
-            [tools.agents.anthropic :as a]))
+            [tools.agents.anthropic :as a]
+            [tools.agents.anthropic.nested :as nested]))
 
 ;; ---------------------------------------------------------------------------
 ;; ANSI color — a tiny SGR-code table, applied per already-positioned text
@@ -104,11 +105,11 @@
   [n s]
   (str/join (repeat n s)))
 
-(defn- text
-  "v as text to show: a response may hold any JSON value where a String is
+(defn- one-line
+  "v as text for one line: a response may hold any JSON value where a String is
    expected, and showing it must not throw."
   [v]
-  (if (string? v) v (str v)))
+  (nested/text v))
 
 (defn- group-digits
   "1234567 -> \"1,234,567\". Hand-rolled — see ns docstring's constraint 2."
@@ -172,15 +173,16 @@
 
 (defn- text-nodes
   "text (possibly containing \\n — a multi-paragraph response, a
-   pretty-printed JSON blob, numbered code) split into one LEAF NODE PER
-   LINE, never a single node whose :label embeds a raw newline: tree-lines/
-   panel treat every :label as exactly one output line, so an embedded \\n
+   pretty-printed JSON blob, numbered code) split into one LEAF NODE PER LINE, never a single node
+   whose :label embeds a raw newline: tree-lines/panel treat every :label as exactly one output line, so an embedded \\n
    would silently break the box-border alignment (extra characters after
    it, uncounted by visible-length, push everything past that point out of
    alignment) — this is what makes a multi-line tool_use \"Input:\" JSON dump
    or a multi-line assistant response actually readable inside the box."
-  ([text] (map node (split-lines text)))
-  ([color? style text] (map (fn [line] (node (colorize color? style line))) (split-lines text))))
+  ([text] (text-nodes false nil text))
+  ([color? style text]
+   (map (fn [line] (node (colorize color? style line)))
+        (split-lines text))))
 
 (defn- render-children [children prefix]
   (let [n (count children)]
@@ -224,44 +226,32 @@
 ;; duplicating it.
 ;; ---------------------------------------------------------------------------
 
-(defn- pretty-json
-  ([v] (pretty-json v 0))
-  ([v depth]
-   (let [pad (repeat-str depth "  ")
-         pad+ (repeat-str (inc depth) "  ")]
-     (cond
-       (map? v)
-       (if (empty? v)
-         "{}"
-         (str "{\n"
-              (str/join ",\n"
-                (map (fn [[k val]]
-                       ;; a/json-key->str, NOT a hand-rolled (if (string? k)
-                       ;; k (name k)): that fragment silently mishandled
-                       ;; symbol keys and threw a raw, untyped
-                       ;; ClassCastException on anything else instead of
-                       ;; write-json's own contracted typed :json-encode
-                       ;; ex-info -- delegating reuses the real contract
-                       ;; instead of re-deriving a narrower one.
-                       (str pad+ (a/write-json (a/json-key->str k)) ": " (pretty-json val (inc depth))))
-                     v))
-              "\n" pad "}"))
+(defn- pretty-pieces
+  "The pieces of [value indentation], see nested/print-to."
+  [[v pad]]
+  (let [inner   (str pad "  ")
+        ;; Every item on a line of its own.
+        listing (fn [open items close]
+                  (concat [open "\n"] (rest (mapcat #(list* ",\n" inner %) items)) ["\n" pad close]))]
+    (cond
+      (map? v)
+      (if (empty? v)
+        ["{}"]
+        ;; a/json-key->str throws write-json's own typed :json-encode for a
+        ;; key that is no string, keyword or symbol.
+        (listing "{" (map (fn [[k v]] [(a/write-json (a/json-key->str k)) ": " [v inner]]) v) "}"))
 
-       (or (vector? v) (seq? v))
-       (if (empty? v)
-         "[]"
-         (str "[\n"
-              (str/join ",\n" (map #(str pad+ (pretty-json % (inc depth))) v))
-              "\n" pad "]"))
+      (or (vector? v) (seq? v))
+      (if (empty? v) ["[]"] (listing "[" (map (fn [v] [[v inner]]) v) "]"))
 
-       :else (a/write-json v)))))
+      :else [(a/write-json v)])))
 
 (defn format-json
   "data pretty-printed as JSON (2-space indent), truncated to max-length
    chars (default 500, matching the Python original) with a truncation
    marker appended — port of format_json."
   ([data] (format-json data 500))
-  ([data max-length] (truncate (pretty-json data) max-length "\n  ... (truncated)")))
+  ([data max-length] (truncate (nested/print-to pretty-pieces max-length [data ""]) max-length "\n  ... (truncated)")))
 
 ;; ---------------------------------------------------------------------------
 ;; Parsing — response map (from messages-create) -> display descriptor.
@@ -275,7 +265,7 @@
   (cond
     (map? block) {:type (get block "type" "unknown") :data block}
     (string? block) {:type "text" :data {"text" block}}
-    :else {:type "unknown" :data {"raw" (str block)}}))
+    :else {:type "unknown" :data {"raw" (nested/text block)}}))
 
 (defn parse-response
   "Parse a decoded messages-create response map into a display descriptor:
@@ -307,14 +297,14 @@
   ;; ((str v) for a non-string value) rather than throwing: coerce instead
   ;; of crashing. Without this, (seq 42) threw an untyped
   ;; IllegalArgumentException straight through render-message/show-response.
-  (let [shown (text (get data "text"))]
+  (let [shown (nested/text (get data "text"))]
     (when (seq shown)
       (node (colorize color? :cyan "Text")
             (text-nodes color? :white (truncate shown 1000))))))
 
 (defn- render-tool-use [{:keys [data]} color?]
-  (let [tool-name (text (or (get data "name") "unknown"))
-        tool-id (text (get data "id"))
+  (let [tool-name (one-line (or (get data "name") "unknown"))
+        tool-id (one-line (get data "id"))
         tool-input (get data "input")
         caller (get data "caller")]
     (node (str (colorize color? :yellow "Tool Use:") " " (colorize color? :bold-yellow tool-name))
@@ -325,22 +315,22 @@
                    caller-label (cond
                                   (= caller-type "code_execution_20250825") "code execution environment"
                                   (= caller-type "direct") "model (direct)"
-                                  :else caller-type)]
+                                  :else (one-line caller-type))]
                (node (str (colorize color? :dim-white "Caller:") " " caller-label))))
            (when (and (map? tool-input) (seq tool-input))
              (node (colorize color? :green "Input:")
                    (text-nodes (format-json tool-input))))])))
 
 (defn- render-server-tool-use [{:keys [data]} color?]
-  (let [tool-id (text (get data "id"))
+  (let [tool-id (one-line (get data "id"))
         tool-input (get data "input")
         caller (get data "caller")
-        code (when (map? tool-input) (text (get tool-input "code")))]
+        code (when (map? tool-input) (nested/text (get tool-input "code")))]
     (node (colorize color? :yellow "Server Tool Use")
           [(when (seq tool-id)
              (node (str (colorize color? :dim-white "ID:") " " tool-id)))
            (when (map? caller)
-             (node (str (colorize color? :dim-white "Caller:") " " (get caller "type" "unknown"))))
+             (node (str (colorize color? :dim-white "Caller:") " " (one-line (get caller "type" "unknown")))))
            (cond
              (seq code)
              (node (colorize color? :green "Code:")
@@ -353,19 +343,19 @@
              :else nil)])))
 
 (defn- render-tool-result [{:keys [data]} color?]
-  (let [tool-id (text (get data "tool_use_id"))
+  (let [tool-id (one-line (get data "tool_use_id"))
         is-error (get data "is_error" false)
         result-content (get data "content")
         status (if is-error (colorize color? :red "Error") (colorize color? :green "Success"))
         output-node (fn [v]
                       (node (colorize color? :cyan "Output:")
-                            (text-nodes color? :white (truncate (str v) 1000))))
+                            (text-nodes color? :white (truncate (nested/text v) 1000))))
         output-nodes
         (cond
           (vector? result-content)
           (keep (fn [item]
                   (if (and (map? item) (= (get item "type") "text"))
-                    (when (seq (text (get item "text"))) (output-node (get item "text")))
+                    (when (seq (nested/text (get item "text"))) (output-node (get item "text")))
                     (output-node item)))
                 result-content)
 
@@ -388,11 +378,11 @@
       ;; `or` correctly falls through nil to the default (0 is truthy in
       ;; Clojure, so a genuine 0 exit code still passes through unchanged).
       (let [return-code (or (get nested "return_code") 0)
-            stdout (text (get nested "stdout"))
-            stderr (text (get nested "stderr"))
+            stdout (nested/text (get nested "stdout"))
+            stderr (nested/text (get nested "stderr"))
             status (if (and (number? return-code) (zero? return-code))
                      (colorize color? :green (str "Success (exit " return-code ")"))
-                     (colorize color? :red (str "Error (exit " return-code ")")))]
+                     (colorize color? :red (str "Error (exit " (one-line return-code) ")")))]
         (node (str (colorize color? :yellow "Code Execution Result:") " " status)
               [(when (seq stdout)
                  (node (colorize color? :green "stdout:")
@@ -412,7 +402,7 @@
     (= type "tool_result") (render-tool-result content color?)
     (= type "server_tool_use") (render-server-tool-use content color?)
     (= type "code_execution_tool_result") (render-code-execution-result content color?)
-    :else (node (str (colorize color? :magenta "Unknown Type:") " " type)
+    :else (node (str (colorize color? :magenta "Unknown Type:") " " (one-line type))
                 (text-nodes (format-json (:data content))))))
 
 ;; ---------------------------------------------------------------------------
@@ -439,11 +429,11 @@
   ([message] (render-message message {}))
   ([{:keys [role content model stop-reason usage]} {:keys [color?] :or {color? true}}]
    (let [title (str (colorize color? :bold-cyan "Claude Message")
-                     " (" (colorize color? :green (or role "unknown")) ")"
+                     " (" (colorize color? :green (one-line (or role "unknown"))) ")"
                      (or (usage-suffix usage color?) ""))
          meta-nodes (cond-> []
-                      model (conj (node (str (colorize color? :dim-white "Model:") " " model)))
-                      stop-reason (conj (node (str (colorize color? :dim-white "Stop Reason:") " " stop-reason))))
+                      model (conj (node (str (colorize color? :dim-white "Model:") " " (one-line model))))
+                      stop-reason (conj (node (str (colorize color? :dim-white "Stop Reason:") " " (one-line stop-reason)))))
          content-node (when (seq content)
                         (node (str (colorize color? :bold "Content") " (" (count content) " blocks)")
                               (map-indexed

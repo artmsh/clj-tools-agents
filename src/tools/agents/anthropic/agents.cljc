@@ -68,6 +68,7 @@
    Runs unmodified on JVM Clojure and Babashka."
   (:require [clojure.string :as str]
             [tools.agents.anthropic :as a]
+            [tools.agents.anthropic.nested :as nested]
             [tools.agents.http :as http]
             [tools.agents.stream :as stream]))
 
@@ -161,15 +162,25 @@
                 (assoc acc wire-key v)))
             {} m)))
 
-(defn- resource-body [value]
-  (cond
-    (map? value)
-    (into {} (for [[k v] (wire-keyed value)]
-               ;; User metadata and JSON Schema are opaque payloads, including
-               ;; their property names and keyword keys.
-               [k (if (#{"metadata" "input_schema" "output_schema"} k) v (resource-body v))]))
-    (sequential? value) (mapv resource-body value)
-    :else value))
+(def ^:private opaque-fields
+  "User metadata and JSON Schema are opaque payloads, including their property
+   names and keyword keys."
+  #{"metadata" "input_schema" "output_schema" :metadata :input-schema :output-schema})
+
+(defn- convert-fields
+  "value with (convert m) in place of every map m in it, at any depth, but not
+   below an opaque field."
+  [convert value]
+  (nested/walk (fn [[field v]]
+                 (cond
+                   (contains? opaque-fields field) [nil (constantly v)]
+                   (map? v)        (let [m (convert v)]
+                                     [(seq m) #(with-meta (zipmap (keys m) %) (meta m))])
+                   (sequential? v) [(map #(vector nil %) v) identity]
+                   :else           [nil (constantly v)]))
+               [nil value]))
+
+(defn- resource-body [value] (convert-fields wire-keyed value))
 
 (defn- response-field
   "The keyword for wire key k; k itself when the keyword would not turn back
@@ -180,15 +191,7 @@
     k))
 
 (defn- resource-response [value]
-  (cond
-    (map? value)
-    (with-meta
-      (into {} (for [[k v] value
-                    :let [field (response-field k)]]
-                 [field (if (#{:metadata :input-schema :output-schema} field) v (resource-response v))]))
-      (meta value))
-    (sequential? value) (mapv resource-response value)
-    :else value))
+  (convert-fields #(with-meta (into {} (map (fn [[k v]] [(response-field k) v])) %) (meta %)) value))
 
 (defn- merge-query [& maps]
   ;; Keyword and string spellings address the same wire parameter. Normalize
@@ -796,19 +799,19 @@
 
       (and (= "session.error" t) (= "terminal" (get-in err ["retry_status" "type"])))
       (fail :tools.agents.anthropic/session-error
-            (str t (some->> (get err "type") (str " ")) (some->> (get err "message") (str ": ")))
+            (str t (some->> (get err "type") nested/text (str " ")) (some->> (get err "message") nested/text (str ": ")))
             {:error err})
 
       (contains? #{"session.status_terminated" "session.deleted"} t)
       (fail :tools.agents.anthropic/session-terminated
-            (str t (some->> (get last-error "message") (str " after: ")))
+            (str t (some->> (get last-error "message") nested/text (str " after: ")))
             {:error last-error})
 
       (= "session.status_idle" t)
       (case (stop-reason event)
         "retries_exhausted"
         (fail :tools.agents.anthropic/turn-failed
-              (str "the turn ended retries_exhausted" (some->> (get last-error "message") (str ": ")))
+              (str "the turn ended retries_exhausted" (some->> (get last-error "message") nested/text (str ": ")))
               {:stop-reason "retries_exhausted" :error last-error})
 
         "budget_reached"
@@ -819,7 +822,7 @@
         "refusal"
         (fail :tools.agents.anthropic/turn-refused
               (str "the turn ended with a refusal"
-                   (some->> (get-in event ["stop_details" "category"]) (str " ")))
+                   (some->> (get-in event ["stop_details" "category"]) nested/text (str " ")))
               {:stop-reason "refusal" :stop-details (get event "stop_details")})
 
         nil))))
@@ -988,10 +991,10 @@
                     "agent.message"
                     (do (doseq [block (get event "content")
                                 :when (= "text" (get block "type"))]
-                          (print (get block "text")))
+                          (print (nested/text (get block "text"))))
                         (flush))
                     "agent.tool_use"
-                    (do (println (str "\n[" (get event "name") "]")) (flush))
+                    (do (println (str "\n[" (nested/text (get event "name")) "]")) (flush))
                     "session.status_idle"
                     (when (= "end_turn" (stop-reason event)) (reduced :end-turn))
                     "session.status_terminated" (reduced :terminated)
@@ -1009,7 +1012,7 @@
    (thread-level `session.thread_status_*` excluded)."
   [ev]
   (and (map? ev)
-       (let [t (str (get ev "type"))]
+       (let [t (nested/text (get ev "type"))]
          (or (str/starts-with? t "session.status_") (= t "session.deleted")))))
 
 (defn current-idle
