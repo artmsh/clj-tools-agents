@@ -66,21 +66,31 @@
 
 (def ^:private json-codec (json/codec json-opts))
 
+(defn- check-codec! [caller-name j]
+  (when-not (json/codec-map? j)
+    (throw (ex-info (str caller-name ": :json must be a map {:read (fn [s]) :write (fn [v])}")
+                    {:type :tools.agents.anthropic.error/invalid-options :option :json})))
+  j)
+
+(defn- check-request-fn! [caller-name f]
+  (when-not (http/request-fn? f)
+    (throw (ex-info (str caller-name ": :http must be a request fn with tools.agents.http/request!'s "
+                         "contract, got: " (pr-str (type f)))
+                    {:type :tools.agents.anthropic.error/invalid-options :option :http})))
+  f)
+
 (defn client-codec
   "The JSON codec `client` uses for its wire traffic: the built-in one, or
    the client's injected :json bound to this namespace's error contract
    (tools.agents.json/wrap-codec). A map {:read :write :read-jsonl
    :key->str}; tools.agents.anthropic.batches decodes results with it. A :json
    that is no codec throws :tools.agents.anthropic.error/invalid-options, as
-   client does, because a client may be changed with assoc."
+   client does, because a client may be changed with assoc. nil there is the
+   built-in one."
   ([client] (client-codec client "tools.agents.anthropic"))
   ([client caller-name]
-   (if (contains? client :json)
-     (let [j (:json client)]
-       (when-not (json/codec-map? j)
-         (throw (ex-info (str caller-name ": :json must be a map {:read (fn [s]) :write (fn [v])}")
-                         {:type :tools.agents.anthropic.error/invalid-options :option :json})))
-       (json/wrap-codec j json-opts))
+   (if-some [j (:json client)]
+     (json/wrap-codec (check-codec! caller-name j) json-opts)
      json-codec)))
 
 (defn client-http
@@ -89,14 +99,7 @@
    :tools.agents.anthropic.error/invalid-options, see client-codec. Public for
    sibling namespaces."
   [client caller-name]
-  (if (contains? client :http)
-    (let [f (:http client)]
-      (when-not (http/request-fn? f)
-        (throw (ex-info (str caller-name ": :http must be a request fn with tools.agents.http/request!'s "
-                             "contract, got: " (pr-str (type f)))
-                        {:type :tools.agents.anthropic.error/invalid-options :option :http})))
-      f)
-    http/request!))
+  (if-some [f (:http client)] (check-request-fn! caller-name f) http/request!))
 
 (defn json-key->str
   "Coerce a map key (string/keyword/symbol) to its wire string form, verbatim
@@ -379,8 +382,10 @@
                        (:base-url opts)
                        (when-not (str/blank? env-url) env-url))
          _           (when (some? explicit) (check-base-url! "tools.agents.anthropic/client" explicit))
-         http-fn     (client-http opts "tools.agents.anthropic/client")
-         _           (client-codec opts "tools.agents.anthropic/client")
+         ;; nil is refused here, though not on a client.
+         _           (when (contains? opts :http) (check-request-fn! "tools.agents.anthropic/client" (:http opts)))
+         _           (when (contains? opts :json) (check-codec! "tools.agents.anthropic/client" (:json opts)))
+         http-fn     (or (:http opts) http/request!)
          _           (doseq [k [:timeout-ms :connect-timeout-ms]
                              :when (and (contains? opts k) (not (http/timeout-option? (get opts k))))]
                        (throw (ex-info (str "tools.agents.anthropic/client: " k " must be nil or a positive "
