@@ -348,3 +348,16 @@
                (ex-data e)))
         (is (nil? (some-> e ex-cause)) "the JDK's exception quotes the value")
         (is (not (re-find #"SECRET|SEC RET" (str (some-> e ex-message)))))))))
+
+(deftest a-part-header-takes-no-second-line
+  (doseq [bad ["text/plain\r\nX-Injected: SECRET" "text/plain\n" "text/plain\r" (str "text/plain" (char 0)) (str "a" (char 127))]
+          part [{:name "f" :content "x" :content-type bad}
+                {:name "f" :content (byte-array 1) :filename "f.txt" :content-type bad}]]
+    (let [e (thrown #(http/multipart-chunks [part] "B"))]
+      (is (= :tools.agents.http/invalid-request (:type (ex-data e))) (pr-str bad))
+      (is (not (str/includes? (str (some-> e ex-message)) "SECRET")))))
+  (testing "a line break in the name or the filename is encoded, as before"
+    (is (= (str "--B\r\nContent-Disposition: form-data; name=\"a%0D%0Ab\"; filename=\"c%0Ad\"\r\n"
+                "Content-Type: text/plain; charset=utf-8\r\n\r\nx\r\n--B--\r\n")
+           (utf8-str (concat-bytes (http/multipart-chunks [{:name "a\r\nb" :filename "c\nd" :content "x"
+                                                            :content-type "text/plain; charset=utf-8"}] "B")))))))
