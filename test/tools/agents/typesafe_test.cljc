@@ -350,3 +350,9 @@
     (let [{:keys [http calls]} (recording-http (fn [_] {:status status :headers {} :body body}))
           e (no-sleep (fn [] (thrown #(ts/decide (ts/client {:api-key "k" :http http :max-retries 1}) {}))))]
       (is (= [:tools.agents.typesafe/api-connection-error 2] [(:type (ex-data e)) (count @calls)]) (pr-str status body)))))
+
+(deftest probabilities-only-for-choice-and-score
+  (let [response {"answers" (into {} (for [t ["noul" "box" "choice" "score" "other"]]
+                                       [t {"type" t "probabilities" {"a" 0.5}}]))}]
+    (is (= {"noul" nil "box" nil "choice" {"a" 0.5} "score" {"a" 0.5} "other" nil}
+           (into {} (map #(vector % (ts/probabilities response %))) (keys (get response "answers")))))))
