@@ -202,6 +202,31 @@
       (is (not (str/includes? (str (ex-message e) (ex-data e)) "SECRET"))))
     (is (str/starts-with? (str (ex-message (thrown #(json/write-json #{1})))) "tools.agents.json/write-json: unsupported value: clojure.lang."))))
 
+(deftest read-json-accepts-one-rfc-8259-value-and-nothing-else
+  (doseq [bad (concat
+               ;; text after the value
+               ["{\"a\":1} x" "{\"a\":1}{\"b\":2}" "1 2" "[1]]" "nullx" "truefalse" "0x10" "2r1" "\"a\"\"b\"" "{}," "1 //"]
+               ;; numbers outside of the grammar, or out of range
+               (for [n ["-" "--1" "-.5" "-e" "1." "1.e5" "01.5" "-01.5" "00.1" "1e" "1e+" "1-2" "+1" ".5" "1.5.5" "1e5e5"
+                        "00" "NaN" "Infinity" "-Infinity" "1e400" "-1e400" "1N" "1/2"]
+                     form [n (str "[" n "]") (str "{\"a\":" n "}")]]
+                 form)
+               ;; strings
+               ["\"\\u+123\"" "\"\\u-123\"" "\"\\u00 1\"" "\"\\u12G4\"" "\"\\u\"" "\"a\nb\"" "\"a\tb\"" "\"\\n\n\"" "{\"a\nb\":1}"
+                (str "\"" (char 0) "\"") (str "\"\\u" (apply str (repeat 4 (char 0x661))) "\"")]
+               ;; punctuation, and what JSON does not have
+               ["[,]" "[1,]" "{,}" "{\"a\":1,}" "{\"a\"}" "{1:2}" "[1 2]" "[1:2]" "[}" "{]" "]" ":" "'a'" "[1}" "{\"a\":1]"
+                "True" (str (char 0xfeff) "{}") (str (char 0xa0) "1") "\f1"])]
+    (is (= ::json/parse-error (:type (ex-data (thrown #(json/read-json bad))))) (pr-str bad)))
+  (testing "what is left is accepted"
+    (doseq [[text v] {" \t\r\n1 \t\r\n" 1 "-0" 0 "0" 0 "-0.0" -0.0 "1E+2" 100.0 "1e-2" 0.01 "0e999" 0.0 "1e308" 1e308 "1e-400" 0.0
+                      "9223372036854775807" Long/MAX_VALUE "-9223372036854775808" Long/MIN_VALUE
+                      "9223372036854775808" 9223372036854775808N "-123456789012345678901" -123456789012345678901N
+                      (str "\"" (char 127) (char 0x2028) "\"") (str (char 127) (char 0x2028))}]
+      (is (= v (json/read-json text)) (pr-str text)))
+    (is (= "-0.0" (str (json/read-json "-0.0"))))
+    (is (= [Long Long] (map (comp class json/read-json) ["9223372036854775807" "-9223372036854775808"])))))
+
 ;; ---------------------------------------------------------------------------
 ;; JSON Lines
 ;; ---------------------------------------------------------------------------
