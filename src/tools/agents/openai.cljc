@@ -145,6 +145,12 @@
 
 (defn- now-ms [] (System/currentTimeMillis))
 
+(defn- monotonic-ms
+  "Milliseconds that a step of the wall clock does not move. Only differences
+   mean anything."
+  []
+  (quot (System/nanoTime) 1000000))
+
 ;; ---------------------------------------------------------------------------
 ;; Credentials / client construction
 ;; ---------------------------------------------------------------------------
@@ -755,6 +761,24 @@
     :string body
     :bytes  body))
 
+(defn- out-of-time!
+  "The deadline `poll-until` put on the client has passed. Never leaves
+   `poll-until`."
+  [label]
+  (throw (ex-info (str label ": out of time") {:type ::out-of-time})))
+
+(defn- send-in-time!
+  "(http req), its :timeout-ms cut to what `poll-until` left of the deadline.
+   A timeout at the cut is the end of the deadline, not a slow server."
+  [label client http req]
+  (let [left (when-let [time-left (::time-left client)] (max 1 (long (min (time-left) 1e15))))
+        own  (:timeout-ms req)]
+    (if (and left (or (nil? own) (< left own)))
+      (try (http (assoc req :timeout-ms left))
+           (catch Exception e
+             (if (http/timeout-exception? e) (out-of-time! label) (throw e))))
+      (http req))))
+
 (defn request!
   "The one OpenAI transport every resource method uses: tools.agents.openai,
    tools.agents.openai.agents, .embeddings, .realtime and later resource
@@ -825,9 +849,13 @@
        (retry/with-retries
         {:max-retries           max-retries
          ;; Outside the try: a token fetch failure is not a connection failure.
-         :prepare               (fn [_] (attempt-credential label client))
+         :prepare               (fn [_]
+                                  (when-let [time-left (::time-left client)]
+                                    (when-not (pos? (time-left)) (out-of-time! label)))
+                                  (attempt-credential label client))
          :attempt               (fn [credential]
-                                  (slurp-error-stream as ((or (:http client) http/request!)
+                                  (slurp-error-stream as (send-in-time!
+                                                          label client (or (:http client) http/request!)
                                                           (cond-> (http/with-timeouts
                                                                    {:method  method
                                                                     :url     url
@@ -850,7 +878,9 @@
                                         (and (not (and status (>= status 200) (< status 300)))
                                              (should-retry? status (:headers response) (now-ms))))))
          :delay                 (fn [{:keys [retries-taken error response]}]
-                                  (retry-delay-ms retries-taken (when-not error (:headers response)) (now-ms)))
+                                  (let [delay-ms  (retry-delay-ms retries-taken (when-not error (:headers response)) (now-ms))
+                                        time-left (::time-left client)]
+                                    (if time-left (min delay-ms (max 0 (time-left))) delay-ms)))
          :sleep!                #(sleep! %)
          :finish                (fn [{:keys [retries-taken error response]}]
                                   (if error
@@ -865,6 +895,41 @@
                                         (if (= as :stream) response (decode-success codec as resp-body))
                                         (throw (status-error codec label (assoc response :body (body->string resp-body))
                                                              {:retries-taken retries-taken}))))))})))))
+
+(defn poll-until
+  "Ask until an answer is settled or the time is up: the loop of
+   `tools.agents.openai.agents/poll-root-turn` and
+   `tools.agents.openai.files/files-wait-for-processing`. Public (not
+   ^:private) for those namespaces only.
+
+     (ask client)        one poll, through the client it is given
+     (settled? answer)   truthy: return this answer, even when the deadline
+                         passed while it was fetched
+     (timed-out answer)  the exception to throw when the time is up; answer
+                         is the last one, nil when there is none
+
+   :timeout-ms (nil: no deadline) bounds the whole call: the sleeps, every
+   request's own timeout, and the client's retries with their backoff. Not
+   bounded is a :credential-source fetching a token. A timeout-ms that is not
+   positive asks once, without a deadline. :now-fn defaults to a monotonic
+   clock, :sleep-fn to Thread/sleep; nil means the default."
+  [{:keys [client timeout-ms interval-ms sleep-fn now-fn]} ask settled? timed-out]
+  (let [now-fn   (or now-fn #(monotonic-ms))
+        sleep-fn (or sleep-fn #(sleep! %))
+        start    (now-fn)
+        left     (when (some? timeout-ms) #(- timeout-ms (- (now-fn) start)))
+        time-up? #(boolean (and left (not (pos? (left)))))
+        client   (if (and left (pos? timeout-ms)) (assoc client ::time-left left) client)]
+    (loop [seen nil]
+      (let [[answer :as answered] (try [(ask client)]
+                                       (catch clojure.lang.ExceptionInfo e
+                                         (when-not (= ::out-of-time (:type (ex-data e))) (throw e))))]
+        (cond
+          (nil? answered)   (throw (timed-out seen))
+          (settled? answer) answer
+          (time-up?)        (throw (timed-out answer))
+          :else             (do (sleep-fn (if left (max 0 (min interval-ms (left))) interval-ms))
+                                (if (time-up?) (throw (timed-out answer)) (recur answer))))))))
 
 (defn post-json!
   "POST a JSON request map to path and decode the JSON response: a thin

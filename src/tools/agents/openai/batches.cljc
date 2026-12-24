@@ -214,8 +214,8 @@
    (with :errors?) — e.g. the batch is not finished or every request
    failed. A malformed line throws :tools.agents.openai/json-parse-error
    (`:line` in ex-data, message prefix `tools.agents.openai/read-jsonl`); a
-   line without a string \"custom_id\" or a repeated custom_id throws
-   :tools.agents.openai/invalid-response. Download errors are typed as for
+   line without a string \"custom_id\", a repeated custom_id, or a retrieved
+   batch that is no object throws :tools.agents.openai/invalid-response. Download errors are typed as for
    `tools.agents.openai.files/files-content`."
   ([client batch] (batches-results client batch nil))
   ([client batch {:keys [errors?]}]
@@ -223,7 +223,11 @@
          batch   (if (map? batch)
                    batch
                    (do (batch-path fn-name batch "")
-                       (batches-retrieve client batch)))
+                       (let [answer (batches-retrieve client batch)]
+                         (when-not (map? answer)
+                           (throw (ex-info (str ns-prefix fn-name ": the answer is not a batch object")
+                                           {:type :tools.agents.openai/invalid-response :status nil :body nil})))
+                         answer)))
          out-id  (get batch "output_file_id")
          err-id  (get batch "error_file_id")
          ids     (if errors? (filterv seq [out-id err-id]) (filterv seq [out-id]))]

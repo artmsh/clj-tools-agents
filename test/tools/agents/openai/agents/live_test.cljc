@@ -495,8 +495,8 @@
         (is (= :tools.agents.openai/poll-timeout (:type data)))
         (is (= "in_progress" (get-in data [:turn "status"])))
         (is (= 250 (:timeout-ms data)))
-        (is (= [100 100 100] @sleeps))
-        (is (= 4 @hits))))))
+        (is (= [100 100 50] @sleeps) "the last sleep is cut to what is left")
+        (is (= 3 @hits))))))
 
 (deftest poll-root-turn-timeout-defaults-to-the-client-and-nil-is-none
   (with-turns-server [[(canned-turn "turn_1" "in_progress" nil)]]

@@ -115,6 +115,18 @@
         (is (= timeout (:type data)))
         (is (= [1 []] [(count requests) sleeps]))))))
 
+(deftest a-deadline-does-not-follow-the-wall-clock
+  (each-poll [{:keys [call pending final result]}]
+    (let [clock (atom 0)
+          http  (let [n (atom 0)]
+                  (fn [_] {:status 200 :headers {} :body (oai/write-json (if (< (swap! n inc) 3) pending final))}))
+          c     (oai/client {:api-key "k" :base-url "https://fake.example/v1" :http http})]
+      (with-redefs-fn {#'oai/sleep!       #(swap! clock + %)
+                       #'oai/monotonic-ms (fn [] @clock)
+                       #'oai/now-ms       (fn [] (rand-int Integer/MAX_VALUE))}
+        #(is (= result ((call 5000 1000) c {}))))
+      (is (= 2000 @clock)))))
+
 (deftest an-http-error-of-a-poll-is-not-a-timeout
   (each-poll [{:keys [call pending]}]
     (is (= [:tools.agents.openai/not-found-error 404]

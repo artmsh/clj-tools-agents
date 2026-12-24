@@ -219,29 +219,34 @@
 
    opts:
      :poll-interval-ms  sleep between polls, default 5000
-     :max-wait-ms       give-up threshold, default 1800000 (30 min)
+     :max-wait-ms       deadline of the whole call, default 1800000 (30 min);
+                        nil waits forever
      :sleep-fn          (fn [ms]), default Thread/sleep
-     :now-fn            (fn [] epoch-ms), default System/currentTimeMillis
+     :now-fn            (fn [] ms), default a monotonic clock
 
-   As in the SDK the elapsed time is checked after each re-retrieve, so a
-   non-terminal file is retrieved at least twice before giving up with
-   :tools.agents.openai/wait-timeout (the SDK's RuntimeError;
-   not an HTTP timeout, which is api-connection-error). Note the
-   \"status\" field is deprecated in the API."
+   The deadline covers the sleeps, each request (its timeout is cut to what
+   is left) and the client's retries with their backoff. The file is
+   retrieved at least once, and a terminal answer is returned even when the
+   deadline passed while it was fetched; otherwise
+   :tools.agents.openai/wait-timeout is thrown, with the last answer as :file
+   (nil when there was none). DIVERGENCE: the SDK checks the time only after
+   a retrieve, so its wait can end later. An HTTP error propagates, and an
+   answer that is no object throws :tools.agents.openai/invalid-response.
+   Note the \"status\" field is deprecated in the API."
   ([client file-id] (files-wait-for-processing client file-id nil))
   ([client file-id {:keys [poll-interval-ms max-wait-ms sleep-fn now-fn]
                     :or   {poll-interval-ms 5000
-                           max-wait-ms      (* 30 60 1000)
-                           sleep-fn         (fn [ms] (Thread/sleep (long ms)))
-                           now-fn           (fn [] (System/currentTimeMillis))}}]
-   (let [start (now-fn)]
-     (loop [file (files-retrieve client file-id)]
-       (if (contains? terminal-statuses (get file "status"))
-         file
-         (do (sleep-fn poll-interval-ms)
-             (let [file (files-retrieve client file-id)]
-               (if (> (- (now-fn) start) max-wait-ms)
-                 (throw (ex-info (str ns-prefix "files-wait-for-processing: giving up on waiting for file "
-                                      file-id " to finish processing after " max-wait-ms " ms")
-                                 {:type :tools.agents.openai/wait-timeout :file file}))
-                 (recur file)))))))))
+                           max-wait-ms      (* 30 60 1000)}}]
+   (oai/poll-until
+    {:client client :timeout-ms max-wait-ms :interval-ms poll-interval-ms :sleep-fn sleep-fn :now-fn now-fn}
+    (fn [client]
+      (let [file (files-retrieve client file-id)]
+        (when-not (map? file)
+          (throw (ex-info (str ns-prefix "files-wait-for-processing: the answer is not a file object")
+                          {:type :tools.agents.openai/invalid-response :status nil :body nil})))
+        file))
+    (fn [file] (contains? terminal-statuses (get file "status")))
+    (fn [file]
+      (ex-info (str ns-prefix "files-wait-for-processing: giving up on waiting for file "
+                    file-id " to finish processing after " max-wait-ms " ms")
+               {:type :tools.agents.openai/wait-timeout :file file})))))

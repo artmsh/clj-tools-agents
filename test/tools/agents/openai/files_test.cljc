@@ -243,14 +243,16 @@
                                 "status")))
         (is (= 3 @hits))
         (is (= [7 7] @sleeps))
-        (testing "gives up after max-wait with wait-timeout, retrieving at least twice"
+        (testing "gives up after max-wait with wait-timeout, the sleep cut to what is left"
           (reset! hits 0)
           (reset! statuses ["uploaded"])
           (let [clock (atom 0)
                 e     (thrown #(files/files-wait-for-processing
-                                c "file-abc" {:max-wait-ms 10 :sleep-fn (fn [_] (swap! clock + 11))
+                                c "file-abc" {:max-wait-ms 10 :poll-interval-ms 7
+                                              :sleep-fn (fn [ms] (swap! clock + ms))
                                               :now-fn (fn [] @clock)}))]
             (is (= :tools.agents.openai/wait-timeout (:type (ex-data e))))
+            (is (= 10 @clock))
             (is (= 2 @hits))))
         (testing "error and deleted are terminal"
           (doseq [s ["error" "deleted"]]

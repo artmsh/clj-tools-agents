@@ -533,6 +533,27 @@
 ;; this library does not know yet) is treated as still running.
 (def ^:private poll-return-statuses #{"completed" "waiting"})
 
+(defn- newest-root-turn
+  "One poll of `poll-root-turn`: {:latest, the newest root turn; :turn, the
+   same unless it is `after`}, nil when there is none. The turns come newest
+   first, so the pages are followed until one holds a root turn or `after`.
+   The cursor is \"last_id\", or the last turn's \"id\" as in the SDK; one
+   seen before ends the walk."
+  [client session-id after]
+  (loop [cursor nil seen #{}]
+    (let [page   (sessions-turns-list client session-id (when cursor {"after" cursor}))
+          latest (latest-root-turn page)
+          turns  (get page "data")
+          next-cursor (when (true? (get page "has_more"))
+                        (first (filter #(and (string? %) (seq %)) [(get page "last_id") (get (peek turns) "id")])))]
+      (if (or latest
+              (and (some? after) (some #(= after (get % "id")) turns))
+              (nil? next-cursor)
+              (contains? seen next-cursor))
+        {:latest latest
+         :turn   (when-not (and (some? after) (= after (get latest "id"))) latest)}
+        (recur next-cursor (conj seen next-cursor))))))
+
 (defn poll-root-turn
   "Poll `sessions-turns-list` until the session's root turn settles — the
    polling counterpart of `await-root-turn`. Reads the turn, never the
@@ -543,8 +564,10 @@
    blocked on `required_actions` (read them with `sessions-retrieve`), so
    answer with `send-tool-result` and call this again with the same
    `:after`. The turn can still read \"waiting\" just after the answer, so
-   skip `call_id`s already answered. Reads one default page of turns
-   (subagent turns included). Throws the ex-info `await-root-turn` throws for the same turn,
+   skip `call_id`s already answered. Each poll reads the turns newest first
+   and follows the pages until one holds a root turn or `:after`, so any
+   number of subagent turns may lie in front. Throws the ex-info
+   `await-root-turn` throws for the same turn,
    without its :event key (polling has none):
 
      \"failed\"      :tools.agents.openai/turn-failed    (:turn, :error = turn.error)
@@ -566,43 +589,41 @@
                    any root turn counts — right for a session just created
                    with \"input\".
      :interval-ms  sleep between polls, default 500.
-     :timeout-ms   give up after this many ms; default the client's
-                   :timeout-ms; nil waits forever. Checked after each poll,
-                   so the turn is read at least once.
+     :timeout-ms   deadline of the whole call in ms; default the client's
+                   :timeout-ms; nil waits forever. Covers the sleeps, each
+                   request (its timeout is cut to what is left) and the
+                   client's retries with their backoff. The turns are read at
+                   least once, and a settled turn is returned or thrown even
+                   when the deadline passed while it was fetched.
      :sleep-fn     (fn [ms]), default Thread/sleep.
-     :now-fn       (fn [] epoch-ms), default System/currentTimeMillis.
+     :now-fn       (fn [] ms), default a monotonic clock.
 
      (let [after (get (latest-root-turn (sessions-turns-list client sid)) \"id\")]
        (send-message client sid \"Now add a --depth flag.\")
        (poll-root-turn client sid {:after after}))"
   ([client session-id] (poll-root-turn client session-id nil))
   ([client session-id {:keys [after interval-ms sleep-fn now-fn]
-                       :or   {interval-ms 500
-                              sleep-fn    (fn [ms] (Thread/sleep (long ms)))
-                              now-fn      (fn [] (System/currentTimeMillis))}
+                       :or   {interval-ms 500}
                        :as   opts}]
    (let [label      "tools.agents.openai.agents/poll-root-turn"
          ;; Same resolution as the transport (tools.agents.http/with-timeouts).
          timeout-ms (cond (contains? opts :timeout-ms)   (:timeout-ms opts)
                           (contains? client :timeout-ms) (:timeout-ms client)
                           :else                          http/default-timeout-ms)
-         start      (now-fn)]
-     (loop []
-       (let [latest (latest-root-turn (sessions-turns-list client session-id))
-             turn   (when-not (and (some? after) (= after (get latest "id"))) latest)
-             status (get turn "status")]
-         (cond
-           (contains? poll-return-statuses status) turn
-           (= "failed" status)    (throw (turn-failure label :failed (str "root turn " (get turn "id") " failed") turn nil))
-           (= "cancelled" status) (throw (turn-failure label :cancelled nil turn nil))
-
-           (and (some? timeout-ms) (>= (- (now-fn) start) timeout-ms))
-           (throw (ex-info (str label ": session " session-id " has no settled root turn after " timeout-ms
-                                " ms (last seen " (pr-str (get latest "id")) " " (pr-str (get latest "status")) ")")
-                           {:type :tools.agents.openai/poll-timeout :status nil :body nil
-                            :turn turn :timeout-ms timeout-ms}))
-
-           :else (do (sleep-fn interval-ms) (recur))))))))
+         {:keys [turn]}
+         (oai/poll-until
+          {:client client :timeout-ms timeout-ms :interval-ms interval-ms :sleep-fn sleep-fn :now-fn now-fn}
+          (fn [client] (newest-root-turn client session-id after))
+          (fn [{:keys [turn]}] (or (turn-finished? turn) (contains? poll-return-statuses (get turn "status"))))
+          (fn [{:keys [latest turn]}]
+            (ex-info (str label ": session " session-id " has no settled root turn after " timeout-ms
+                          " ms (last seen " (pr-str (get latest "id")) " " (pr-str (get latest "status")) ")")
+                     {:type :tools.agents.openai/poll-timeout :status nil :body nil
+                      :turn turn :timeout-ms timeout-ms})))]
+     (case (get turn "status")
+       "failed"    (throw (turn-failure label :failed (str "root turn " (get turn "id") " failed") turn nil))
+       "cancelled" (throw (turn-failure label :cancelled nil turn nil))
+       turn))))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — subagents
