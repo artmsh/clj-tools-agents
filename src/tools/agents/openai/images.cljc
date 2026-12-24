@@ -209,7 +209,10 @@
    (standard Base64). Returns nil for an item without \"b64_json\", i.e. a
    \"url\" item (dall-e models' default `response_format`), which the caller
    fetches itself before the URL expires. All images of a response:
-   `(keep image-bytes (get response \"data\"))`."
+   `(keep image-bytes (get response \"data\"))`. A \"b64_json\" that is not
+   strict base64 throws :tools.agents.openai/invalid-response."
   ^bytes [item]
-  (when-let [s (get item "b64_json")]
-    (.decode (java.util.Base64/getDecoder) ^String s)))
+  (when-some [s (get item "b64_json")]
+    (or (oai/decode-base64 s)
+        (throw (ex-info (str ns-prefix "image-bytes: \"b64_json\" is not base64")
+                        {:type :tools.agents.openai/invalid-response :status nil :body nil})))))
