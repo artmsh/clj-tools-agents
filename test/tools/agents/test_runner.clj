@@ -1,0 +1,70 @@
+(ns tools.agents.test-runner
+  "Runs the test suites on either runtime: `clojure -M:test-core`, `bb test-core`, and the same for
+   the other names in `suites`.
+
+   Test files are found by their names, never listed: every test/**/*_test.clj or .cljc belongs to
+   exactly one suite, so a new file is run without being registered anywhere. A suite owns
+   test/tools/agents/<suite>_test.cljc and everything under test/tools/agents/<suite>/; whatever no
+   other suite owns is core. Fails on a failure or an error, and also when a file has no tests, or
+   when a deftest sits in a file whose name would hide it."
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
+            [clojure.test :as t]))
+
+(def suites ["core" "anthropic" "openai" "gemini" "mcp" "fusion" "typesafe"])
+
+(def ^:private root "test/")
+
+(defn- source-files
+  "Paths of the Clojure files below the test root, relative to it."
+  []
+  (->> (file-seq (io/file root))
+       (map #(str/replace (str %) "\\" "/"))
+       (filter #(re-find #"\.clj[a-z]*$" %))
+       (map #(subs % (count root)))
+       sort))
+
+(defn- test-file? [path] (boolean (re-find #"_test\.cljc?$" path)))
+
+(defn- suite-of [path]
+  (or (some (fn [suite]
+              (when (or (str/starts-with? path (str "tools/agents/" suite "/"))
+                        (re-matches (re-pattern (str "tools/agents/" suite "_test\\.cljc?")) path))
+                suite))
+            suites)
+      "core"))
+
+(defn- path->ns [path]
+  (-> path (str/replace #"\.cljc?$" "") (str/replace "/" ".") (str/replace "_" "-") symbol))
+
+(defn- hidden-tests
+  "Files with a deftest whose name does not end in _test.clj or _test.cljc."
+  [paths]
+  (filter #(and (not (test-file? %))
+                (re-find #"(?m)^\s*\((?:\w+/)?deftest\s" (slurp (str root %))))
+          paths))
+
+(defn- tests-in [ns-sym] (filter (comp :test meta) (vals (ns-interns ns-sym))))
+
+(defn- fail! [& message]
+  (binding [*out* *err*] (println (apply str "test-runner: " message)))
+  (System/exit 1))
+
+(defn -main
+  "Run one suite, or print the names of all of them with --list."
+  [& [suite]]
+  (when (= "--list" suite)
+    (run! println suites)
+    (System/exit 0))
+  (when-not (some #{suite} suites)
+    (fail! "no suite " (pr-str suite) "; there are " (str/join ", " suites)))
+  (let [paths (source-files)]
+    (when-let [hidden (seq (hidden-tests paths))]
+      (fail! "rename to *_test.clj[c], these tests would never run: " (str/join ", " hidden)))
+    (let [nses (->> paths (filter test-file?) (filter #(= suite (suite-of %))) (mapv path->ns))]
+      (when (empty? nses) (fail! "no test files in suite " suite))
+      (apply require nses)
+      (when-let [empties (seq (remove (comp seq tests-in) nses))]
+        (fail! "no tests in " (str/join ", " empties)))
+      (let [{:keys [test fail error]} (apply t/run-tests nses)]
+        (System/exit (if (and (pos? test) (zero? (+ fail error))) 0 1))))))

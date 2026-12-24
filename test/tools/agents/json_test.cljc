@@ -1,6 +1,6 @@
 (ns tools.agents.json-test
   "The shared JSON codec. Pure logic — zero I/O, identical on JVM Clojure and
-   Babashka. Run by the core suite (tools.agents.core.test-runner); each
+   Babashka. Run by the core suite (tools.agents.test-runner); each
    client suite keeps one test pinning its own error `:type` keywords and
    message prefixes."
   (:require [clojure.string :as str]
