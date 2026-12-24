@@ -879,7 +879,7 @@
 
 (defn -main
   "`-main` with no arguments speaks stdio, which is what an MCP client
-   launches. `--http [port]` serves Streamable HTTP, JVM Clojure only.
+   launches. `--http [port]` serves Streamable HTTP.
 
    The stdio branch is the interesting one: `notify!` has to reach the
    connection, but the connection does not exist until `serve!` builds it, and

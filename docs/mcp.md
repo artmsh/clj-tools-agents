@@ -676,12 +676,9 @@ bb test-mcp                                     # Babashka
 ./script/test-all.sh                            # every runtime, every library
 ```
 
-The MCP suite is green on both runtimes: 210 tests / 775 assertions. So is
-the rest of `test-all.sh` — core 75/464, anthropic 156/368, openai 154/536,
-gemini 38/97 and fusion 5/19.
-
-Seven suites, hermetic — loopback only, ephemeral ports, and the only
-subprocess is this repo's own weather server.
+The suite is hermetic: loopback only, ephemeral ports, and the only
+subprocesses are the example servers, a server made to misbehave
+(`hostile.cljc`), and small shell scripts that play a bad server.
 
 - **`mcp_test.cljc`** — the core namespace: the JSON codec's error contract
   and framing safety (codec behaviour itself — round trips, full C0 escaping,
@@ -725,7 +722,7 @@ subprocess is this repo's own weather server.
   handler threads, 404 off `:path`, a 403 for a forbidden `Origin`, and
   `:stop!` releasing the port.
 - **`stdio_test.cljc`** — framing (one message per line; tool output that
-  contains newlines cannot break it), `-32700` with a null id, notification
+  contains newlines cannot break it), `-32700` without an `id`, notification
   ordering, listen/notify/cancel/close, `log!` writing nothing to stdout, and
   a real subprocess round trip against the weather server.
   Legacy-handshake compatibility: `initialize`
@@ -742,7 +739,26 @@ subprocess is this repo's own weather server.
   `the-tasks-tools-are-deliberately-absent`, handles replacing session
   resources, `touch-resource` reaching a notification sink, MRTR replacing
   server-initiated requests, and capability-gated tools that list
-  unconditionally but refuse at call time.
+  unconditionally but refuse at call time. `examples_input_test.cljc` adds the
+  arguments their schemas do not allow.
+- **`survival_test.cljc`**, **`json_wire_test.cljc`** — whatever a handler throws
+  or returns and whatever arrives, there is one answer and the next message is
+  served, on stdio, with the older handshake and over HTTP.
+- **`server_rules_test.cljc`**, **`results_test.cljc`**, **`registration_test.cljc`**,
+  **`uri_template_test.cljc`**, **`subscriptions_test.cljc`**,
+  **`client_rules_test.cljc`** — one table of cases per rule.
+- **`http_rules_test.cljc`**, **`param_headers_test.cljc`**,
+  **`http_host_test.cljc`**, **`http_client_rules_test.cljc`** — the same for
+  Streamable HTTP: headers, status codes, parallel handlers, the body limit,
+  and how a request fails, times out or is cancelled.
+- **`stdio_client_test.cljc`**, **`child_process_test.cljc`** — `connect!`
+  against servers that hang, die or talk nonsense, and each example started as
+  a process of its own.
+- **`simulation_test.cljc`** — random messages, headers, streams, lists and
+  answers against a model written from this document (`simulation.cljc`). The
+  seeds are fixed; `MCP_SIM_SEED`, `MCP_SIM_SEEDS` and `MCP_SIM_FACTOR` choose
+  others and longer runs. A failure prints its seed and the smallest case that
+  still shows it.
 
 ## License
 
