@@ -337,6 +337,53 @@
       (let [token (try (token/token! src) (catch Exception e e))]
         (is (= ["OLDACCESSSECRET" true] [token (Thread/interrupted)]))))))
 
+(deftest beta-header-may-be-a-vector ; C2, R82
+  (doseq [[value expected] {["a" "b"] "mine,a,b", ["a,mine" nil "b"] "mine,a,b", '("a") "mine,a", "a, b" "mine,a,b", [] "mine", nil "mine"}
+          [op call] {"request!" #(a/request! %1 "t" {:path "/v1/x" :headers %2})
+                     "vaults-list" #(ma/vaults-list %1 {} {:headers %2})}]
+    (let [{:keys [requests error]} (run [(json-reply {"data" []})] {:betas ["mine"]} #(call % {"Anthropic-Beta" value "x-other" ["1" "2"]}))
+          {:strs [anthropic-beta x-other]} (:headers (first requests))]
+      (is (nil? error))
+      (is (= expected (str/replace anthropic-beta #",managed-agents-[^,]*" "")) (str op " " (pr-str value)))
+      (is (= ["1" "2"] x-other) "another header keeps its vector"))))
+
+(deftest client-changed-by-assoc-is-checked-at-each-request ; C4, R83
+  (doseq [[change type option]
+          [[{:base-url "https://USR:PWSECRET@x.example"} :invalid-options :base-url]
+           [{:base-url "  "} :invalid-options :base-url]
+           [{:base-url nil} :invalid-options :base-url]
+           [{:max-retries -1} :invalid-max-retries nil]
+           [{:max-retries "3"} :invalid-max-retries nil]
+           [{:api-key "PWSECRET\n"} :invalid-credentials nil]
+           [{:api-key nil :auth-token " "} :invalid-credentials nil]
+           [{:api-key nil :credential-source "PWSECRET"} :invalid-credentials nil]]
+          [op call] (assoc message-calls
+                           "request!" #(a/request! % "t" {:path "/v1/x"})
+                           "sessions-events-stream" #(ma/sessions-events-stream % "s"))]
+    (let [{:keys [error requests]} (run [(json-reply {})] {} #(call (merge % change)))]
+      (is (= [(keyword "tools.agents.anthropic.error" (name type)) option []]
+             [(err-type error) (:option (ex-data error)) requests])
+          (str op " " (pr-str change)))
+      (is (not (leaks? error "PWSECRET"))))))
+
+(deftest token-is-taken-from-a-2xx-answer-only ; C8, R85
+  (doseq [status [nil 100 199 300 302 304 399]
+          config [(oidc-config) oauth-config]]
+    (let [src (default-source (profile-dir config expired-creds)
+                              (constantly (assoc (json-reply {"access_token" "NEWSECRET" "refresh_token" "r" "expires_in" 600}) :status status)))
+          e   (thrown #(token/token! src))]
+      (is (= [:tools.agents.anthropic.error/token-exchange status] ((juxt :type :status) (ex-data e))) (pr-str status))
+      (is (not (leaks? e "NEWSECRET"))))))
+
+(deftest blank-frame-of-a-stream-is-skipped ; C9, R87
+  (let [sse  (str "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n"
+                  "data:  \n\nevent: ping\ndata:\ndata:\n\nevent: error\ndata:  \n\n"
+                  "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+        read (fn [open] (let [{:keys [value error]} (run [{:status 200 :headers {} :body sse}] {} #(into [] (open %)))]
+                          (or error (mapv #(get % "type") value))))]
+    (is (= ["message_start" "message_stop"] (read #(a/messages-stream % {}))))
+    (is (= ["message_start" "message_stop"] (read #(ma/sessions-events-stream % "s"))))))
+
 (deftest request-body-that-is-no-json-is-refused-before-any-request ; R67, and one spelling per field
   (doseq [body   [{:messages (java.io.ByteArrayInputStream. (byte-array 1))} (java.io.ByteArrayInputStream. (byte-array 1))
                   {:model "a" "model" "b"}]
