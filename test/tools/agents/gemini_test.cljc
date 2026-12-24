@@ -427,6 +427,21 @@
 (defn- with-env [env f]
   (with-redefs [tools.agents.gemini/getenv env] (f)))
 
+(deftest an-http-or-json-option-that-cannot-be-used-is-named
+  (doseq [[option bads] {:http ["x" {:method :get} :kw 5] :json ["x" {} {:read g/read-json} {:read 1 :write 2} 5]}
+          bad           bads]
+    (testing (pr-str option bad)
+      (is (= {:type :tools.agents.gemini/invalid-options :option option} (ex-data (thrown #(g/client {:api-key "k" option bad})))))
+      (doseq [[what f] {"generate" #(g/generate-content % "m" {}) "stream" #(g/generate-content-stream % "m" {}) "list" #(g/models-list %)}]
+        (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))
+              client (assoc (g/client {:api-key "k" :base-url "http://127.0.0.1:1" :http http}) option bad)
+              e      (binding [g/*sleep-fn* (fn [_] (throw (Error. "retried")))] (thrown #(f client)))]
+          (is (= {:type :tools.agents.gemini/invalid-options :option option} (ex-data e)) (str "after assoc, " what))
+          (is (empty? @calls))))))
+  (testing "nil on a client is the built-in one"
+    (let [{:keys [http]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))]
+      (is (= {} (g/generate-content (assoc (g/client {:api-key "k" :base-url "http://127.0.0.1:1" :http http}) :json nil) "m" {}))))))
+
 (deftest a-blank-variable-is-unset-and-a-blank-option-is-refused
   (doseq [blank ["" "  "]]
     (with-env {"GOOGLE_GEMINI_BASE_URL" blank "GOOGLE_API_KEY" blank "GEMINI_API_KEY" "k"}
@@ -515,6 +530,14 @@
     (let [{:keys [http]} (recording-http (fn [_] {:status 200 :headers {} :body 42}))
           e (binding [g/*sleep-fn* (fn [_])] (thrown #(g/generate-content-stream (fake-client http) "m" {})))]
       (is (= :tools.agents.gemini/api-connection-error (:type (ex-data e)))))))
+
+(deftest a-nil-body-is-an-empty-one
+  (let [client (fn [status] (fake-client (:http (recording-http (fn [_] {:status status :headers {} :body nil}))) :max-retries 0))]
+    (is (= :tools.agents.gemini/json-parse-error (:type (ex-data (thrown #(g/generate-content (client 200) "m" {}))))))
+    (let [s (g/generate-content-stream (client 200) "m" {})]
+      (is (= [[] :eof] [(into [] s) (stream/outcome s)])))
+    (doseq [f [g/generate-content g/generate-content-stream]]
+      (is (= [:tools.agents.gemini/internal-server-error 500] ((juxt :type :status) (ex-data (thrown #(f (client 500) "m" {})))))))))
 
 (deftest the-backoff-never-passes-its-maximum
   (doseq [n [6 7 53 54 63 64 1000 1000000000]]

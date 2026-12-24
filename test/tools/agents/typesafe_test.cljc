@@ -292,6 +292,20 @@
       (is (= [:tools.agents.typesafe/invalid-credentials 0 0]
              (refused (assoc (ts/client {:api-key "k"}) :api-key k)))))))
 
+(deftest an-http-or-json-option-that-cannot-be-used-is-named
+  (doseq [[option bads] {:http ["x" {:method :get} :kw 5] :json ["x" {} {:read ts/read-json} {:read 1 :write 2} 5]}
+          bad           bads]
+    (testing (pr-str option bad)
+      (is (= {:type :tools.agents.typesafe/invalid-options :option option} (ex-data (thrown #(ts/client {:api-key "k" option bad})))))
+      (let [{:keys [http calls]} (recording-http (fn [_] (ok "{}")))
+            client (assoc (ts/client {:api-key "k" :base-url "http://127.0.0.1:1" :http http}) option bad)
+            e      (binding [ts/*sleep-fn* (fn [_] (throw (Error. "retried")))] (thrown #(ts/decide client {"model" "m"})))]
+        (is (= {:type :tools.agents.typesafe/invalid-options :option option} (ex-data e)) "after assoc")
+        (is (empty? @calls)))))
+  (testing "nil on a client is the built-in one"
+    (let [{:keys [http]} (recording-http (fn [_] (ok "{}")))]
+      (is (= {} (ts/decide (assoc (ts/client {:api-key "k" :base-url "http://127.0.0.1:1" :http http}) :json nil) {}))))))
+
 (deftest a-request-that-cannot-be-built-is-not-retried
   ;; The built-in transport, so an address where nobody listens: a case that
   ;; is not refused must not reach the provider.
@@ -392,6 +406,11 @@
     (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body body}))]
       (is (nil? (ts/decide (ts/client {:api-key "k" :base-url "http://x" :http http}) {})))
       (is (= 1 (count @calls))))))
+
+(deftest a-non-2xx-without-a-body-is-its-status
+  (let [{:keys [http]} (recording-http (fn [_] {:status 500 :headers {} :body nil}))]
+    (is (= [:tools.agents.typesafe/internal-server-error 500]
+           ((juxt :type :status) (ex-data (thrown #(ts/decide (ts/client {:api-key "k" :base-url "http://x" :http http}) {}))))))))
 
 (deftest a-path-that-leaves-the-base-url-is-refused
   (doseq [base ["https://fake.example" "https://fake.example/"]
