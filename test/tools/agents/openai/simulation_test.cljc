@@ -287,9 +287,10 @@
         :else                           (or (contains? #{408 409 429} status) (>= status 500))))
 
 (defn- wait-ok?
-  "Is ms the wait for retry number n after this answer?"
+  "Is ms the wait for retry number n after this answer? Waits are whole
+   milliseconds, so less than one is none and the backoff applies."
   [{:keys [status wait]} n ms]
-  (if (and wait (not= :no-answer status) (< 0 wait))
+  (if (and wait (not= :no-answer status) (<= 1 wait))
     (<= (dec wait) ms (inc wait))
     (let [full (min 8000 (* 500 (bit-shift-left 1 n)))]
       (<= (long (* 0.74 full)) ms full))))
