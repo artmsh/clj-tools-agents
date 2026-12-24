@@ -6,6 +6,7 @@
             [clojure.test :refer [deftest is testing]]
             [tools.agents.gemini :as g]
             [tools.agents.stream :as stream]
+            [tools.agents.token :as token]
             [tools.agents.test-support :refer [recording-http input-stream recording-codec throwing-codec]]))
 
 ;; ---------------------------------------------------------------------------
@@ -337,3 +338,245 @@
     (is (= 2 (:retries-taken (ex-data e))))
     (is (instance? java.net.http.HttpTimeoutException (ex-cause e)))
     (is (= 3 (count @calls)))))
+
+;; ---------------------------------------------------------------------------
+;; What cannot be sent is refused before a request, and never retried
+;; ---------------------------------------------------------------------------
+
+(defn- thrown [f] (try (f) nil (catch Throwable e e)))
+
+(defn- texts
+  "Everything a log could show of e: messages and ex-data down the cause chain."
+  [e]
+  (apply str (map #(str % (pr-str (ex-data %))) (take-while some? (iterate ex-cause e)))))
+
+(def ^:private entry-points
+  {"generate" #(g/generate-content % "m" {})
+   "stream"   #(g/generate-content-stream % "m" {})
+   "list"     #(g/models-list %)})
+
+(defn- refused
+  "[:type, requests sent, sleeps] of a call that has to throw."
+  [client f]
+  (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))
+        sleeps (atom 0)
+        e      (binding [g/*sleep-fn* (fn [_] (swap! sleeps inc))]
+                 (thrown #(f (assoc client :http http))))]
+    (is (not (str/includes? (texts e) "SECRET")))
+    [(:type (ex-data e)) (count @calls) @sleeps]))
+
+(deftest an-unusable-api-key-is-refused-and-not-shown
+  (doseq [k ["SECRET\n" (str "SECRET" (char 0)) (str "SECRET" (char 0x4e2d)) 'SECRET]]
+    (testing "when the client is built, from the option or the environment"
+      (doseq [f [#(g/client {:api-key k}) #(g/resolve-credentials {} (constantly (str k "\n")))]]
+        (let [e (thrown f)]
+          (is (= :tools.agents.gemini/invalid-credentials (:type (ex-data e))))
+          (is (not (str/includes? (texts e) "SECRET"))))))
+    (testing "after assoc"
+      (doseq [[what f] entry-points]
+        (is (= [:tools.agents.gemini/invalid-credentials 0 0]
+               (refused (assoc (g/client {:api-key "k"}) :api-key k) f)) what)))))
+
+(deftest a-source-without-a-usable-token-sends-nothing
+  (doseq [tok [nil "" "  " 42 "SECRET\r\nx: y"]
+          [what f] entry-points]
+    (let [source (reify token/TokenSource (-token [_] tok) (-invalidate [_ _] true))]
+      (is (= [:tools.agents.gemini/invalid-credentials 0 0]
+             (refused (g/client {:credential-source source}) f))
+          (str what " " (pr-str tok))))))
+
+(deftest a-request-that-cannot-be-built-is-not-retried
+  (doseq [[client type option] [[(g/client {:api-key "k" :base-url "http://SECRET host"}) :tools.agents.gemini/invalid-options :base-url]
+                                [(g/client {:api-key "k" :base-url "ftp://SECRET"}) :tools.agents.gemini/invalid-options :base-url]
+                                [(assoc (g/client {:api-key "k"}) :base-url "SECRET/x") :tools.agents.gemini/invalid-options :base-url]
+                                [(assoc (g/client {:api-key "k"}) :timeout-ms ##Inf) :tools.agents.gemini/invalid-options :timeout-ms]
+                                [(assoc (g/client {:api-key "k"}) :connect-timeout-ms 0) :tools.agents.gemini/invalid-options :connect-timeout-ms]]
+          [what f] entry-points]
+    (let [sleeps (atom 0)
+          e      (binding [g/*sleep-fn* (fn [_] (swap! sleeps inc))] (thrown #(f client)))]
+      (is (= [type option 0] [(:type (ex-data e)) (:option (ex-data e)) @sleeps]) what)
+      (is (not (str/includes? (texts e) "SECRET")))))
+  (testing "what an injected :http throws is still a connection failure"
+    (let [{:keys [http calls]} (recording-http (fn [_] (throw (IllegalArgumentException. "mine"))))
+          e (binding [g/*sleep-fn* (fn [_])] (thrown #(g/generate-content (fake-client http :max-retries 1) "m" {})))]
+      (is (= [:tools.agents.gemini/api-connection-error 2] [(:type (ex-data e)) (count @calls)])))))
+
+(deftest a-model-name-cannot-change-the-endpoint
+  (let [with-model {"generate" #(g/generate-content %1 %2 {})
+                    "count"    #(g/count-tokens %1 %2 {})
+                    "stream"   #(g/generate-content-stream %1 %2 {})
+                    "get"      g/models-get}]
+    (doseq [[what f] with-model]
+      (testing (str what ": refused, as python-genai's t_model refuses some of them")
+        (doseq [m [nil "" 42 :m "." ".." "a..b" "a?b" "a&b" "models/" "tunedModels/" "models/." "models/.." "tunedModels/a?b"]]
+          (is (= [:tools.agents.gemini/invalid-request 0 0]
+                 (refused (g/client {:api-key "k"}) #(f % m))) (pr-str m))))
+      (testing (str what ": encoded after the prefix")
+        (doseq [[m path] {"gemini-2.5-flash" "models/gemini-2.5-flash"
+                          "a/b#c d%"         "models/a%2Fb%23c%20d%25"
+                          "models/a/b"       "models/a%2Fb"
+                          "tunedModels/a b"  "tunedModels/a%20b"}]
+          (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))]
+            (f (fake-client http) m)
+            (is (str/starts-with? (:url (first @calls)) (str "https://fake.example/v1beta/" path)) m)
+            (is (re-matches #"[^#?]*(\?alt=sse)?" (:url (first @calls))))))))))
+
+(defn- with-env [env f]
+  (with-redefs [tools.agents.gemini/getenv env] (f)))
+
+(deftest a-blank-variable-is-unset-and-a-blank-option-is-refused
+  (doseq [blank ["" "  "]]
+    (with-env {"GOOGLE_GEMINI_BASE_URL" blank "GOOGLE_API_KEY" blank "GEMINI_API_KEY" "k"}
+      #(is (= ["k" g/default-base-url] ((juxt :api-key :base-url) (g/client)))))
+    (with-env (constantly blank)
+      #(is (= :tools.agents.gemini/missing-credentials (:type (ex-data (thrown g/client))))))
+    (is (= :tools.agents.gemini/invalid-credentials (:type (ex-data (thrown #(g/client {:api-key blank}))))))
+    (is (= {:type :tools.agents.gemini/invalid-options :option :base-url}
+           (ex-data (thrown #(g/client {:api-key "k" :base-url blank}))))))
+  (with-env {"GOOGLE_GEMINI_BASE_URL" "https://env.example" "GOOGLE_API_KEY" "k"}
+    #(is (= ["https://env.example" "https://opt.example" "https://env.example"]
+            (map :base-url [(g/client) (g/client {:base-url "https://opt.example"}) (g/client {:base-url nil})])))))
+
+(deftest user-information-in-the-base-url-is-refused
+  (let [bad "https://us:SECRET@fake.example"]
+    (doseq [f [#(g/client {:api-key "k" :base-url bad})
+               #(with-env {"GOOGLE_GEMINI_BASE_URL" bad} (fn [] (g/client {:api-key "k"})))]]
+      (let [e (thrown f)]
+        (is (= {:type :tools.agents.gemini/invalid-options :option :base-url} (ex-data e)))
+        (is (not (str/includes? (texts e) "SECRET")))))
+    (doseq [[what f] entry-points]
+      (is (= [:tools.agents.gemini/invalid-options 0 0]
+             (refused (assoc (g/client {:api-key "k"}) :base-url bad) f)) what))))
+
+(deftest max-retries-is-normalised-or-refused
+  (doseq [[n sent] {0 1, 2 3, -3 1, 1.9 2, 3/2 2, nil 5, "2" 5}]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status 503 :headers {} :body ""}))]
+      (binding [g/*sleep-fn* (fn [_])]
+        (thrown #(g/generate-content (fake-client http :max-retries n) "m" {}))
+        (is (= sent (count @calls)) (pr-str n))
+        (reset! calls [])
+        (thrown #(g/generate-content (assoc (fake-client http) :max-retries n) "m" {}))
+        (is (= sent (count @calls)) (str "after assoc: " (pr-str n))))))
+  (doseq [n [##NaN ##Inf ##-Inf 1e300 10000000000000000000N]]
+    (is (= {:type :tools.agents.gemini/invalid-options :option :max-retries}
+           (ex-data (thrown #(g/client {:api-key "k" :max-retries n})))) (pr-str n))
+    (doseq [[what f] entry-points]
+      (is (= [:tools.agents.gemini/invalid-options 0 0]
+             (refused (assoc (g/client {:api-key "k"}) :max-retries n) f)) (str what (pr-str n))))))
+
+(defn- listing
+  "models-list-all over pages, a map of pageToken -> body String."
+  [pages]
+  (let [{:keys [http calls]} (recording-http
+                              (fn [req]
+                                {:status 200 :headers {} :body (get pages (get-in req [:query "pageToken"]))}))
+        limited (fn [req] (if (< 20 (count @calls)) (throw (Error. "asks for ever")) (http req)))]
+    [(try (mapv #(get % "name") (g/models-list-all (fake-client limited)))
+          (catch Throwable e (or (:type (ex-data e)) (ex-message e))))
+     (count @calls)]))
+
+(deftest models-list-all-follows-every-token-once
+  (is (= [["a" "b"] 4]
+         (listing {nil "{\"nextPageToken\":\"1\"}"
+                   "1" "{\"models\":[{\"name\":\"a\"}],\"nextPageToken\":\"2\"}"
+                   "2" "{\"models\":[],\"nextPageToken\":\"3\"}"
+                   "3" "{\"models\":[{\"name\":\"b\"}]}"}))
+      "an empty page with a token is not the end")
+  (testing "a token that comes back"
+    (is (= [:tools.agents.gemini/json-parse-error 2]
+           (listing {nil "{\"nextPageToken\":\"1\"}" "1" "{\"models\":[{\"name\":\"a\"}],\"nextPageToken\":\"1\"}"})))
+    (is (= [:tools.agents.gemini/json-parse-error 3]
+           (listing {nil "{\"nextPageToken\":\"1\"}" "1" "{\"nextPageToken\":\"2\"}" "2" "{\"nextPageToken\":\"1\"}"})))
+    (testing "also the one the caller began with"
+      (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{\"models\":[{}],\"nextPageToken\":\"t\"}"}))]
+        (doseq [params [{"pageToken" "t"} {:pageToken "t"}]]
+          (reset! calls [])
+          (is (= :tools.agents.gemini/json-parse-error
+                 (:type (ex-data (thrown #(dorun (take 9 (g/models-list-all (fake-client http) params))))))))
+          (is (= 1 (count @calls)))))))
+  (testing "a page of another shape"
+    (doseq [body ["[]" "42" "null" "\"x\"" "{\"models\":5}" "{\"models\":{\"a\":1}}" "{\"models\":[5]}" "{\"models\":[],\"nextPageToken\":5}"]]
+      (is (= [:tools.agents.gemini/json-parse-error 1] (listing {nil body})) body)))
+  (testing "no page has a model"
+    (is (= [[] 1] (listing {nil "{}"})) "protobuf leaves an empty list out")))
+
+(deftest a-wrong-shape-is-a-typed-error
+  (doseq [chunk [42 "x" nil [] true]]
+    (is (= :tools.agents.gemini/json-parse-error
+           (:type (ex-data (thrown #(g/accumulate-stream [{"candidates" []} chunk]))))) (pr-str chunk)))
+  (testing "a body no transport may return is a failure of the injected :http"
+    (doseq [status [200 500] body [42 {} (input-stream "{}")]]
+      (let [{:keys [http calls]} (recording-http (fn [_] {:status status :headers {} :body body}))
+            e (binding [g/*sleep-fn* (fn [_])] (thrown #(g/generate-content (fake-client http :max-retries 1) "m" {})))]
+        (is (= [:tools.agents.gemini/api-connection-error 2] [(:type (ex-data e)) (count @calls)]) (pr-str status body))))
+    (let [{:keys [http]} (recording-http (fn [_] {:status 200 :headers {} :body 42}))
+          e (binding [g/*sleep-fn* (fn [_])] (thrown #(g/generate-content-stream (fake-client http) "m" {})))]
+      (is (= :tools.agents.gemini/api-connection-error (:type (ex-data e)))))))
+
+(deftest the-backoff-never-passes-its-maximum
+  (doseq [n [6 7 53 54 63 64 1000 1000000000]]
+    (is (= 60000 (g/retry-delay-ms n (constantly 0.0))) (str n))))
+
+;; ---------------------------------------------------------------------------
+;; The rest of the Gemini table in docs/qa/core.md
+;; ---------------------------------------------------------------------------
+
+(deftest every-status-has-its-type-and-retry-rule
+  (doseq [[status type retried?]
+          [[302 "api-status-error"] [400 "invalid-argument-error"] [401 "authentication-error"] [403 "permission-denied-error"]
+           [404 "not-found-error"] [408 "api-status-error" true] [409 "api-status-error"] [422 "api-status-error"]
+           [429 "resource-exhausted-error" true] [500 "internal-server-error" true] [502 "internal-server-error" true]
+           [503 "internal-server-error" true] [504 "internal-server-error" true] [529 "internal-server-error"]]
+          [body message] [["{\"error\":{\"message\":\"nested\"}}" "nested"] ["{\"message\":\"flat\"}" "flat"]
+                          ["{\"x\":1}" "{\"x\":1}"] ["plain" "plain"] ["" (str status)]]]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status status :headers {} :body body}))
+          e        (binding [g/*sleep-fn* (fn [_])]
+                     (thrown #(g/generate-content (g/client {:api-key "k" :base-url "http://x" :http http :max-retries 1}) "m" {})))
+          attempts (if retried? 2 1)]
+      (is (= {:type (keyword "tools.agents.gemini" type) :status status :body body :retries-taken (dec attempts)}
+             (select-keys (ex-data e) [:type :status :body :retries-taken])))
+      (is (str/includes? (ex-message e) message) (str status " " (pr-str body)))
+      (is (= attempts (count @calls)) (str status)))))
+
+(deftest output-text-never-throws
+  (let [parts (fn [ps] {"candidates" [{"content" {"parts" ps}}]})]
+    (doseq [x [nil 1 "x" [] {"candidates" {}} {"candidates" "x"} {"candidates" [nil]} {"candidates" [1]} {"candidates" ["x"]}
+               {"candidates" [[]]} {"candidates" [{"content" []}]} {"candidates" [{"content" "x"}]}
+               (parts {}) (parts [nil 1 "x" {"text" 5} {"text" nil}]) (parts [{"functionCall" {"name" "f"}}])
+               (parts [{"text" "t" "thought" true}]) {"promptFeedback" {"blockReason" "SAFETY"}}]]
+      (is (nil? (g/output-text x)) (pr-str x)))
+    (is (= "ab" (g/output-text (parts [{"text" "a"} {"text" "t" "thought" true} {"functionCall" {}} {"text" "b"}]))))))
+
+(deftest a-text-is-the-same-however-it-is-split-into-chunks
+  (doseq [seed (range 500)]
+    (let [r     (java.util.Random. seed)
+          part  #(case (.nextInt r 4)
+                   0 {"text" "th" "thought" true}
+                   1 {"functionCall" {"name" "f"}}
+                   {"text" (str (char (+ 97 (.nextInt r 26))))})
+          chunk (fn [] {"candidates" [{"index" 0 "content" {"role" "model" "parts" (vec (repeatedly (.nextInt r 3) part))}}]})
+          cs    (vec (repeatedly (.nextInt r 8) chunk))
+          k     (.nextInt r (inc (count cs)))
+          all   (g/accumulate-stream cs)]
+      (is (= (apply str (map g/output-text cs)) (str (g/output-text all))) (str "seed " seed))
+      (is (= all (g/accumulate-stream (remove nil? (map g/accumulate-stream [(subvec cs 0 k) (subvec cs k)])))) (str "seed " seed)))))
+
+(deftest many-calls-with-one-refused-token-refresh-it-once
+  (let [n       20
+        fetches (atom 0)
+        refused (java.util.concurrent.CountDownLatch. n)
+        source  (token/token-cache {:fetch! (fn [] {:token (str "tok-" (swap! fetches inc)) :expires-at nil})})
+        http    (fn [{:keys [headers]}]
+                  (if (= "Bearer tok-1" (get headers "authorization"))
+                    (do (.countDown refused)
+                        (.await refused 20 java.util.concurrent.TimeUnit/SECONDS)
+                        {:status 401 :headers {} :body ""})
+                    {:status 200 :headers {} :body "{}"}))
+        c       (g/client {:credential-source source :base-url "http://x" :http http :max-retries 0})
+        calls   (doall (repeatedly n #(future (g/generate-content c "m" {}))))]
+    (is (= (repeat n {}) (map #(deref % 30000 :timeout) calls)))
+    (is (= 2 @fetches))))
+
+(deftest a-credential-source-has-to-be-one
+  (doseq [x ["tok" {:token "tok"} (fn [] "tok") 42]]
+    (is (= :tools.agents.gemini/invalid-credentials (:type (ex-data (thrown #(g/client {:credential-source x}))))) (pr-str x))))

@@ -327,3 +327,52 @@
       (Thread/sleep 300)
       (is (= 1 @closed) "the connection is closed, not left to the server")
       (finally (stop!) ((:stop! slow))))))
+
+(defn- byte-at-a-time
+  "An InputStream over bs that gives one byte per read."
+  ^java.io.InputStream [bs]
+  (java.io.SequenceInputStream.
+   (java.util.Collections/enumeration
+    (java.util.ArrayList. ^java.util.Collection (mapv #(java.io.ByteArrayInputStream. (byte-array [%])) bs)))))
+
+(deftest utf-8-is-whole-however-the-bytes-arrive
+  (let [text (str (char 0xe9) (char 0x20ac) (char 0xd83c) (char 0xdf89))
+        data (fn [bs] (into [] (map :data)
+                            (stream/open-event-stream
+                             {:request {} :send! (fn [_] {:status 200 :headers {} :body (byte-at-a-time bs)})})))]
+    (is (= [text "2"] (data (.getBytes (str "data: " text "\r\n\r\ndata: 2\r\n\r\n") "UTF-8"))))
+    (testing "bytes that are no UTF-8 are replaced and end nothing"
+      (doseq [bad [[0xff] [0xc3] [0xe2 0x82] [0xf0 0x9f 0x8e]]]
+        (let [[a b :as events] (data (map unchecked-byte (concat (.getBytes "data: a" "UTF-8") bad (.getBytes "z\n\ndata: 2\n\n" "UTF-8"))))]
+          (is (= 2 (count events)))
+          (is (re-matches (re-pattern (str "a" (char 0xfffd) "+z")) a) (pr-str bad a))
+          (is (= "2" b)))))))
+
+(deftest one-of-two-concurrent-reduces-gets-the-events
+  (dotimes [_ 50]
+    (let [s       (fake-stream "data: 1\n\ndata: 2\n\n" {})
+          go      (promise)
+          results (doall (repeatedly 2 #(future @go (try (into [] (map :data) s) (catch Exception e (:type (ex-data e)))))))]
+      (deliver go true)
+      (is (= #{["1" "2"] ::stream/consumed} (set (map #(deref % 10000 :timeout) results)))))))
+
+(deftest close!-stops-events-that-are-already-buffered
+  (let [text (apply str (map #(str "data: " % "\n\n") (range 3000)))
+        {:keys [port stop!]} (start-server! 0 "/s" (fn [_] {:status 200 :headers sse-headers :body text}))]
+    (try
+      (doseq [[what body] {"String" text "bytes" (.getBytes ^String text "UTF-8") "socket" nil}
+              how [:own-thread :other-thread]]
+        (testing (str what ", " how)
+          (let [s     (if body
+                        (stream/open-event-stream {:request {} :send! (fn [_] {:status 200 :headers {} :body body})})
+                        (open port "/s"))
+                close (if (= how :own-thread) #(stream/close! s) #(deref (future (stream/close! s)) 10000 nil))]
+            (is (= 3 (reduce (fn [n _] (when (= n 2) (close)) (inc n)) 0 s)))
+            (is (= :cancelled (stream/outcome s))))))
+      (finally (stop!)))))
+
+(deftest a-stream-has-no-outcome-before-its-end
+  (let [s (fake-stream "data: 1\n\n" {})]
+    (is (nil? (stream/outcome s)))
+    (is (= [nil] (into [] (map (fn [_] (stream/outcome s))) s)))
+    (is (= :eof (stream/outcome s)))))

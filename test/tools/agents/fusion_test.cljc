@@ -1,6 +1,6 @@
 (ns tools.agents.fusion-test
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is]]
+            [clojure.test :refer [deftest is testing]]
             [tools.agents.fusion :as fusion]
             [tools.agents.json]))
 
@@ -118,3 +118,61 @@
     (fusion/provider-call {:provider :anthropic :model "m" :api-key "k" :http http
                            :timeout-ms 1234 :connect-timeout-ms nil} "p")
     (is (= [[600000 5000] [1234 nil]] @seen))))
+
+(defn- says [id text] {:provider :openai :id id :call (fn [_ _] {:text text :response {"id" id}})})
+
+(deftest a-provider-without-text-adds-nothing
+  (let [r (fusion/fuse [(says :a nil) (says :b "b") (says :c "") (says :d " \n") (says :e "e")] "p")]
+    (is (= [:ok "b\ne" ["b" "e"]] ((juxt :status :answer :texts) r)))
+    (is (= [:ok :ok :ok :ok :ok] (map :status (:results r))) "its own result stays as it is")
+    (is (= [nil "b" "" " \n" "e"] (map :text (:results r)))))
+  (doseq [specs [[] [(says :a nil)] [(says :a "") (says :b " ")]
+                 [{:provider :openai :call (fn [_ _] (throw (ex-info "boom" {})))}]]]
+    (is (= [:error nil []] ((juxt :status :answer :texts) (fusion/fuse specs "p"))))))
+
+(deftest an-error-costs-only-its-provider
+  (letfn [(overflow [x] (inc (overflow x)))]
+    (let [failing (fn [f] {:provider :openai :id :bad :call (fn [_ _] (f))})
+          r       (fusion/fuse [(says :a "a") (failing #(throw (AssertionError. "boom"))) (failing #(overflow 1)) (says :b "b")] "p")]
+      (is (= [:ok "a\nb"] ((juxt :status :answer) r)))
+      (is (= [:ok :error :error :ok] (map :status (:results r))))
+      (is (= [AssertionError StackOverflowError] (keep (comp #(when % (class %)) :error) (:results r)))))))
+
+(deftest an-interruption-is-no-provider-result
+  (is (thrown? InterruptedException
+               (fusion/provider-call {:provider :openai :call (fn [_ _] (throw (InterruptedException.)))} "p")))
+  (testing "the caller of fuse stops waiting, and so do the providers"
+    (let [started (promise) stopped (promise) result (promise)
+          waits   {:provider :openai :call (fn [_ _]
+                                             (deliver started true)
+                                             (try (Thread/sleep 60000)
+                                                  (catch InterruptedException e (deliver stopped true) (throw e))))}
+          caller  (Thread. (fn [] (deliver result (try (fusion/fuse [waits (says :b "b")] "p") (catch Throwable e e)))))]
+      (.start caller)
+      (is (true? (deref started 10000 :timeout)))
+      (.interrupt caller)
+      (is (instance? InterruptedException (deref result 10000 :timeout)))
+      (is (true? (deref stopped 10000 :timeout))))))
+
+(deftest a-built-in-provider-sends-the-documented-request
+  (let [sent (fn [spec]
+               (let [calls (atom [])]
+                 [(fusion/provider-call (assoc spec :model "m" :base-url "http://x" :http (fn [req] (swap! calls conj req) {:status 200 :headers {} :body "{\"output\":[]}"})) "p")
+                  (update (first @calls) :body #(tools.agents.json/read-json %))]))]
+    (testing "OpenAI"
+      (let [[result req] (sent {:provider :openai :api-key "k" :system "s"})]
+        (is (= [:openai :ok] ((juxt :id :status) result)) "the id falls back to the provider")
+        (is (= {"model" "m" "input" "s\n\np"} (:body req)))
+        (is (= "Bearer k" (get-in req [:headers "authorization"])))))
+    (testing "Anthropic"
+      (let [[result req] (sent {:provider :anthropic :api-key "k" :system "s"})]
+        (is (= :anthropic (:id result)))
+        (is (= {"model" "m" "max_tokens" 1024 "system" "s" "messages" [{"role" "user" "content" "p"}]} (:body req)))
+        (is (= "k" (get-in req [:headers "x-api-key"]))))
+      (let [[_ req] (sent {:provider :anthropic :auth-token "t" :max-tokens 7})]
+        (is (= {"model" "m" "max_tokens" 7 "messages" [{"role" "user" "content" "p"}]} (:body req)))
+        (is (= "Bearer t" (get-in req [:headers "authorization"]))))))
+  (testing "any other provider works through its :call"
+    (is (= [:mine :ok "m: p"]
+           ((juxt :id :status :text)
+            (fusion/provider-call {:provider :mine :model "m" :call (fn [spec prompt] {:text (str (:model spec) ": " prompt)})} "p"))))))

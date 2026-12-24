@@ -79,7 +79,11 @@
    other UTF-8 byte becomes `%XX` (upper-case hex). Unlike `url-encode`
    (form encoding) a space is `%20`, not `+`, and `:` stays literal, so
    `ft:gpt-4o-mini:org::ckpt-step-1` is sent verbatim while `/`, `?`, `#`
-   and `%` cannot reroute the request. Keywords encode via `name`."
+   and `%` cannot reroute the request. Keywords encode via `name`.
+
+   It encodes anything and refuses nothing: \"\", \".\" and \"..\" come out as
+   they are and would address another resource, so check an id with
+   tools.agents.validate/path-id-problem first."
   [v]
   (let [s  (if (or (keyword? v) (symbol? v)) (name v) (str v))
         sb (StringBuilder.)]
@@ -511,6 +515,19 @@
     (string? body) (java.io.ByteArrayInputStream. (.getBytes ^String body "UTF-8"))
     (bytes? body)  (java.io.ByteArrayInputStream. ^bytes body)
     :else (throw (ex-info (str "tools.agents.http/stream-body: unsupported :as :stream body "
+                               (.getName (class body)))
+                          {:type :tools.agents.http/invalid-response}))))
+
+(defn string-body
+  "The body of an `:as :string` response as a String, or nil when it has none.
+   `stream-body`'s counterpart: an injected request fn may return a byte[]
+   (UTF-8) instead; anything else throws :tools.agents.http/invalid-response."
+  ^String [body]
+  (cond
+    (nil? body)    nil
+    (string? body) body
+    (bytes? body)  (String. ^bytes body "UTF-8")
+    :else (throw (ex-info (str "tools.agents.http/string-body: unsupported :as :string body "
                                (.getName (class body)))
                           {:type :tools.agents.http/invalid-response}))))
 

@@ -1,11 +1,13 @@
 # toolkit for programmatic agentic coding
 
-Pure-Clojure libraries for talking to LLMs — three provider API clients and
-one Model Context Protocol implementation — under one shared base namespace
-`tools.agents`. Each is ergonomically modeled on that vendor's own official
-Python SDK (`client` value standing in for the SDK's constructor,
+Pure-Clojure libraries for talking to LLMs — four provider API clients
+(Anthropic, OpenAI, Gemini, TypeSafe), one Model Context Protocol
+implementation and an orchestration of several providers — under one shared
+base namespace `tools.agents`. Each client whose vendor has an official
+Python SDK is ergonomically modeled on it (`client` value standing in for the SDK's constructor,
 resource methods matching its `create(**params)` calls, a typed `ex-info`
-error hierarchy matching its exception classes) and runs unmodified on **JVM
+error hierarchy matching its exception classes); TypeSafe has none, so its
+client follows the API's documentation. All run unmodified on **JVM
 Clojure** and **Babashka**.
 
 Merged from the formerly separate `corevector-anthropic` and
@@ -16,8 +18,8 @@ one `tools.agents.*` namespace root instead of two `corevector.*` ones.
 
 | Library | Namespace | Docs |
 |---|---|---|
-| Anthropic Messages API | `tools.agents.anthropic` (+ `.batches`, `.visualize`, `.spec`) | [docs/anthropic.md](docs/anthropic.md) |
-| OpenAI Responses, Chat Completions & Decisions APIs | `tools.agents.openai` | [docs/openai.md](docs/openai.md) |
+| Anthropic Messages API | `tools.agents.anthropic` (+ `.batches`, `.credentials`, `.visualize`, `.spec`) | [docs/anthropic.md](docs/anthropic.md) |
+| OpenAI Responses, Chat Completions & Decisions APIs | `tools.agents.openai` (+ `.batches`, `.credentials`, `.embeddings`, `.files`, `.fine-tuning`, `.images`, `.realtime`, `.webhooks`) | [docs/openai.md](docs/openai.md) |
 | OpenAI Agents API (beta) — managed sessions, turns, subagents, OpenAI-hosted & self-hosted sandboxes, environment templates, vaults & credentials | `tools.agents.openai.agents` | [docs/openai-agents.md](docs/openai-agents.md) |
 | Claude Managed Agents (beta) — agents, environments, vaults, credentials, sessions, session event stream, `await-idle`, reconnect | `tools.agents.anthropic.agents` | [docs/anthropic-agents.md](docs/anthropic-agents.md), [vaults](docs/anthropic-vaults.md) |
 | Gemini Developer API | `tools.agents.gemini` | [docs/gemini.md](docs/gemini.md) |
@@ -54,13 +56,21 @@ small hand-written codec in `tools.agents.json` (`src/tools/agents/json.cljc`):
 
 - `write-json` encodes nil/bool/number/string/keyword/vector/seq/map. Map keys
   (strings, keywords or symbols) pass through **verbatim**, with no
-  kebab↔snake conversion. A ratio is rejected rather than emitted as invalid
-  `n/d`. **Every** character below 0x20 is escaped as `\u00XX`, so the output
-  is always valid JSON (RFC 8259 §7) and never contains a raw newline, which
-  MCP's stdio framing depends on.
+  kebab↔snake conversion; a keyword's namespace is dropped. The output is
+  always valid JSON (RFC 8259). What JSON cannot say throws instead: a ratio,
+  NaN, an infinity, two keys of one map with the same text (`{:a 1 "a" 2}`),
+  and any other type. The error names the class of the value, never the value.
+  **Every** character below 0x20 is escaped as `\u00XX`, so there is never a raw
+  newline, which MCP's stdio framing depends on; a surrogate without its other
+  half is escaped too.
 - `read-json` decodes objects into maps with **string** keys, arrays into
-  vectors, and keeps integers as integers. It rejects leading-zero numbers
-  (`010`), which Clojure's reader would otherwise read as octal.
+  vectors, and keeps integers as integers, of any size. It accepts one value
+  and white space, nothing else: text after the value, numbers JSON does not
+  have (`010`, `1.`, `NaN`) or a double cannot hold (`1e400`), and raw control
+  characters in strings are parse errors. Of two equal keys the last counts.
+- Arrays and objects may be nested **1,000 levels** deep, for reading and
+  writing, on every thread of both runtimes. One more is a typed error, not a
+  `StackOverflowError`.
 - `read-jsonl` decodes JSON Lines from a String or `java.io.Reader` into a
   lazy seq, skipping blank lines. A parse error's message names the 1-based
   line, and its ex-data carries `:line`.
@@ -104,7 +114,9 @@ The fn has exactly `request!`'s contract:
   header names, and throws only when no response arrives (the client types
   that as its connection error and retries it);
 - for `:as :stream` the body is a `java.io.InputStream`; a String or byte[]
-  body is accepted and wrapped.
+  body is accepted and wrapped;
+- what it writes into its own exceptions is its responsibility: the client
+  keeps them as the cause of its connection error, so leave credentials out.
 
 ```clojure
 ;; pseudocode: adapt a hato-style client
@@ -161,15 +173,16 @@ has none, and the gemini client uses the same values:
 | option | default | meaning |
 |---|---|---|
 | `:connect-timeout-ms` | 5000 | TCP/TLS connect timeout |
-| `:timeout-ms` | 600000 | non-streaming calls: deadline for the whole response; streams: deadline for the response **headers** only |
+| `:timeout-ms` | 600000 | non-streaming calls: deadline for the whole response; streams: deadline for the response **headers**, and for the body when the answer is an error |
 
 Both are client options on `anthropic/client`, `openai/client` (every openai
 resource namespace and openai.agents), `gemini/client`, `typesafe/client`,
-`mcp.http/connect!` and fusion provider specs. nil disables either. Override
-per call with `(assoc client :timeout-ms n)`; `anthropic/request!` and
+`mcp.http/connect!` and fusion provider specs. nil disables either; anything
+else but a positive number up to 1e15 is refused with the client's
+`invalid-options`. Override per call with `(assoc client :timeout-ms n)`; `anthropic/request!` and
 `openai/request!` also take both keys per request.
 
-A stream body is never timed, so a long SSE stream or an MCP
+The body of a 2xx stream is never timed, so a long SSE stream or an MCP
 `subscriptions/listen` is not cut; bound a stalled stream with
 `tools.agents.stream/close!` from a watchdog. A timeout is retried like any
 connection failure (the SDKs retry `APITimeoutError`) and surfaces as the
@@ -177,6 +190,24 @@ client's connection-error `:type` with `:timeout? true` in `ex-data` and the
 `java.net.http.HttpTimeoutException` as cause; MCP throws
 `:tools.agents.mcp.error/transport` with `:timeout? true`. Credential token
 exchanges keep their own SDK timeouts (anthropic 30 s, openai 10 s).
+
+## What is never sent again
+
+`:max-retries` and the retry after a 401 are for failures that may pass. Three
+things end a call at once, on every client:
+
+- **An interruption** of the calling thread, during a request, while reading a
+  stream or in the pause before a retry. The exchange is cancelled and the
+  `InterruptedException` itself propagates.
+- **A request that cannot be built**: a base URL that is none, a credential with
+  a line break, a header that may not be set. It throws the client's
+  `invalid-options`, `invalid-credentials` or `invalid-request` before any I/O.
+  `tools.agents.http/request!` on its own throws
+  `:tools.agents.http/invalid-request` with `:problem` (`:url`, `:header` or
+  `:method`) and the name in `:header`. The value is never shown.
+- **A body that can be read only once**: a `java.io.InputStream`, as the body or
+  in a multipart part. Its first failure surfaces, a 401 with a refreshable
+  credential too. Pass bytes, a `File` or a `Path` to have retries.
 
 ## Refreshable credentials: `tools.agents.token`
 
@@ -199,7 +230,14 @@ openai (and so openai.agents) and gemini clients:
   Refresh is single-flight: concurrent callers share one in-flight `fetch!`.
   A failed fetch throws to every waiter and leaves nothing cached, so the
   next call fetches again. Fetch failures propagate as-is; they are not
-  retried as connection errors.
+  retried as connection errors. An interrupted fetch fails only its own
+  caller: one of the waiters fetches again.
+- A `fetch!` that asks its own source for a token throws
+  `:tools.agents.token/recursive-fetch`. A clock that went back behind the time
+  of the fetch makes a token that expires stale.
+- A source that returns no usable token (nil, blank, not a String, or with a
+  control character) throws the client's `invalid-credentials`, and nothing is
+  sent.
 - On a 401 the client calls `(token/invalidate! src used-token)` and retries
   **once**, outside `:max-retries` and without backoff. A second 401 throws
   the usual authentication error (openai also invalidates the token again, as

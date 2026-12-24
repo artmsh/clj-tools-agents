@@ -21,6 +21,17 @@
    token exchange inside a credential source) uses it too."
   (:require [tools.agents.http :as http]))
 
+(defn max-retries
+  "A client's `:max-retries` option as a usable budget: nil or anything but a
+   number is `default`, a negative number is 0, a fraction is truncated. Returns
+   nil for a number that is no count: NaN, an infinity, or one beyond a long.
+   The client then throws its own invalid-options."
+  [n default]
+  (cond
+    (not (number? n))                          default
+    (not (<= Long/MIN_VALUE n Long/MAX_VALUE)) nil
+    :else                                      (max 0 (long n))))
+
 (defn- default-finish [outcome]
   (if (contains? outcome :error)
     (throw (:error outcome))

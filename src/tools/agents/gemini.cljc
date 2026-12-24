@@ -44,8 +44,10 @@
    generateContent`. `generate-content`/`count-tokens` below take `model` as
    an explicit argument for exactly this reason; `request` never carries a
    \"model\" key. A `model` already prefixed with \"models/\" or
-   \"tunedModels/\" is used verbatim; a bare model id gets \"models/\"
-   prepended, matching the SDK's own path-building.
+   \"tunedModels/\" keeps its prefix; a bare model id gets \"models/\"
+   prepended, matching the SDK's own path-building. What follows the prefix is
+   percent-encoded; an empty name, and one with \"..\", \"?\" or \"&\", throws
+   :tools.agents.gemini/invalid-request before any I/O.
 
    RETRIES: on by default (:max-retries, default 4 — python-genai's
    `_RETRY_ATTEMPTS = 5` including the initial call, so 4 retries) on
@@ -86,7 +88,8 @@
             [tools.agents.json :as json]
             [tools.agents.retry :as retry]
             [tools.agents.stream :as stream]
-            [tools.agents.token :as token]))
+            [tools.agents.token :as token]
+            [tools.agents.validate :as validate]))
 
 ;; python-genai's HttpOptions defaults (Gemini Developer API, not Vertex):
 ;; base_url = 'https://generativelanguage.googleapis.com/', api_version =
@@ -164,22 +167,57 @@
 ;; Credentials / client construction
 ;; ---------------------------------------------------------------------------
 
+(defn- invalid-options! [fn-name option msg]
+  (throw (ex-info (str "tools.agents.gemini/" fn-name ": " option " " msg)
+                  {:type :tools.agents.gemini/invalid-options :option option})))
+
+(defn- check-base-url!
+  "url when a credential may go to it, else throws `invalid-options` without
+   showing it: with user information in it, it holds a credential itself."
+  [fn-name url]
+  (when-let [problem (if (or (not (string? url)) (str/blank? url))
+                       "must be a URL, not blank"
+                       (validate/userinfo-problem url))]
+    (invalid-options! fn-name :base-url problem))
+  url)
+
+(defn- resolve-max-retries [fn-name {:keys [max-retries]}]
+  (or (retry/max-retries max-retries default-max-retries)
+      (invalid-options! fn-name :max-retries "must be a finite number that fits a long")))
+
+(defn- env
+  "The variable's value, or nil when it is unset or blank."
+  [getenv-fn name]
+  (let [v (getenv-fn name)]
+    (when-not (str/blank? v) v)))
+
+(defn- check-credential!
+  "s when it can be sent as a credential, else throws `invalid-credentials`,
+   which says what is wrong with it and never shows it."
+  [fn-name what s]
+  (when-let [problem (validate/credential-problem s)]
+    (throw (ex-info (str "tools.agents.gemini/" fn-name ": " what " " problem)
+                    {:type :tools.agents.gemini/invalid-credentials})))
+  s)
+
 (defn resolve-credentials
   "Pure credential-resolution logic, factored out for testability (process env
    vars can't be reliably unset mid-test-run, so tests inject a fake getenv-fn
    instead of touching the real environment).
 
    Precedence: explicit :api-key -> GOOGLE_API_KEY env var -> GEMINI_API_KEY
-   env var -> throw — same order and same two env vars as python-genai's
-   `get_env_api_key` (see ns docstring's AUTH section). Returns {:api-key s}."
+   env var -> throw; a blank variable counts as unset. Same order and same two env vars as python-genai's
+   `get_env_api_key` (see ns docstring's AUTH section). Returns {:api-key s}.
+   A key that cannot be sent as a header (blank, or with a line break or
+   another control character) throws :tools.agents.gemini/invalid-credentials."
   [{:keys [api-key]} getenv-fn]
-  (if api-key
-    {:api-key api-key}
-    (let [google-key (getenv-fn "GOOGLE_API_KEY")
-          gemini-key (getenv-fn "GEMINI_API_KEY")]
+  (if (some? api-key)
+    {:api-key (check-credential! "client" "the :api-key" api-key)}
+    (let [google-key (env getenv-fn "GOOGLE_API_KEY")
+          gemini-key (env getenv-fn "GEMINI_API_KEY")]
       (cond
-        (seq google-key) {:api-key google-key}
-        (seq gemini-key) {:api-key gemini-key}
+        google-key {:api-key (check-credential! "client" "the key in GOOGLE_API_KEY" google-key)}
+        gemini-key {:api-key (check-credential! "client" "the key in GEMINI_API_KEY" gemini-key)}
         :else (throw (ex-info (str "tools.agents.gemini/client: no credentials found — pass :api-key, "
                                     "or set the GOOGLE_API_KEY or GEMINI_API_KEY environment variable")
                                {:type :tools.agents.gemini/missing-credentials}))))))
@@ -220,11 +258,17 @@
                    `https://generativelanguage.googleapis.com` (also resolved
                    from GOOGLE_GEMINI_BASE_URL — not an official env var name,
                    this library's own convention, matching how tools.agents.
-                   openai resolves OPENAI_BASE_URL)
+                   openai resolves OPENAI_BASE_URL; blank counts as unset).
+                   Blank, or with user information (user:password@host),
+                   throws {:type :tools.agents.gemini/invalid-options}
      :api-version  URL version segment, default \"v1beta\" (python-genai's
                    own default for the Gemini Developer API)
      :max-retries  how many times to retry a failed request, default 4
-                   (`default-max-retries`). 0 disables retries.
+                   (`default-max-retries`). 0 disables retries, a negative
+                   number counts as 0, a fraction is truncated, no number
+                   is the default. NaN, an infinity or a number beyond a
+                   long throws {:type :tools.agents.gemini/invalid-options},
+                   also when `assoc`ed later.
      :timeout-ms   request deadline in ms, default 600000; nil disables it.
                    python-genai has NO default (`HttpOptions.timeout` None
                    -> httpx `timeout=None`); this library uses openai-python's
@@ -270,11 +314,11 @@
                      {:type :tools.agents.gemini/invalid-options :option k})))
    (let [creds (resolve-client-credentials opts getenv)]
      (map->GeminiClient
-      (cond-> (merge {:base-url    (or (:base-url opts) (getenv "GOOGLE_GEMINI_BASE_URL") default-base-url)
+      (cond-> (merge {:base-url    (check-base-url! "client" (if (some? (:base-url opts))
+                                                               (:base-url opts)
+                                                               (or (env getenv "GOOGLE_GEMINI_BASE_URL") default-base-url)))
                       :api-version (or (:api-version opts) default-api-version)
-                      :max-retries (if (number? (:max-retries opts))
-                                     (max 0 (long (:max-retries opts)))
-                                     default-max-retries)}
+                      :max-retries (resolve-max-retries "client" opts)}
                      (http/timeout-opts opts)
                      creds)
         (:http opts) (assoc :http (:http opts))
@@ -314,11 +358,6 @@
 (def ^:private retry-max-delay-ms 60000)     ;; tenacity's max=60.0s
 (def ^:private retry-jitter-ms 1000)         ;; tenacity's jitter=1 (seconds)
 
-(defn- pow2 [n]
-  ;; n is always small (retries-taken, bounded by max-retries), so a plain
-  ;; loop beats Math/pow's float round-trip.
-  (loop [i 0 v 1] (if (>= i n) v (recur (inc i) (* v 2)))))
-
 (defn retry-delay-ms
   "How long to wait before attempt number (retries-taken + 1), in ms —
    python-genai's tenacity `wait_exponential_jitter(initial=1.0, max=60.0,
@@ -327,7 +366,9 @@
    1.0); the 1-arity uses clojure.core/rand."
   ([retries-taken] (retry-delay-ms retries-taken rand))
   ([retries-taken rand-fn]
-   (let [exp    (* retry-initial-delay-ms (pow2 retries-taken))
+   (let [;; Doubling stops at the maximum: 2^54 seconds are too many ms for a long.
+         exp    (loop [i 0 v retry-initial-delay-ms]
+                  (if (or (>= i retries-taken) (>= v retry-max-delay-ms)) v (recur (inc i) (* v 2))))
          jitter (long (* retry-jitter-ms (rand-fn)))]
      (min retry-max-delay-ms (+ exp jitter)))))
 
@@ -356,33 +397,46 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- model-path
-  "\"models/gemini-2.5-flash\" verbatim if model already carries a
-   \"models/\"/\"tunedModels/\" prefix, else \"models/\" + model — the same
-   normalization google-genai's own path-building applies."
-  [model]
-  (if (or (str/starts-with? model "models/") (str/starts-with? model "tunedModels/"))
-    model
-    (str "models/" model)))
+  "The path of a model name: \"models/\" + a bare id, or the \"models/\" or
+   \"tunedModels/\" prefix the name already has, then the id encoded by
+   tools.agents.http/encode-path-segment, so a `/`, `#` or `%` in it cannot
+   address anything else. Throws :tools.agents.gemini/invalid-request before
+   any I/O for what python-genai's t_model refuses (an empty name, \"..\", \"?\"
+   or \"&\" anywhere in it), a value that is no String, and a prefix or \".\"
+   alone."
+  [fn-name model]
+  (let [refuse! (fn [problem]
+                  (throw (ex-info (str "tools.agents.gemini/" fn-name ": the model name " problem ", got: " (pr-str model))
+                                  {:type :tools.agents.gemini/invalid-request :status nil :body nil})))]
+    (when-not (string? model) (refuse! "is not a string"))
+    (when (re-find #"\.\.|[?&]" model) (refuse! "contains \"..\", \"?\" or \"&\""))
+    (let [prefix (or (some #(when (str/starts-with? model %) %) ["models/" "tunedModels/"]) "models/")
+          id     (if (str/starts-with? model prefix) (subs model (count prefix)) model)]
+      (some-> (validate/path-id-problem id) refuse!)
+      (str prefix (http/encode-path-segment id)))))
 
 (defn- version-url
   "Join client's base-url + api-version + \"/\" + path, e.g.
    .../v1beta/models."
-  [{:keys [base-url api-version]} path]
-  (let [base (if (str/ends-with? base-url "/") (subs base-url 0 (dec (count base-url))) base-url)]
+  [{:keys [base-url api-version]} fn-name path]
+  (let [base-url (check-base-url! fn-name base-url)
+        base     (if (str/ends-with? base-url "/") (subs base-url 0 (dec (count base-url))) base-url)]
     (str base "/" api-version "/" path)))
 
 (defn- endpoint-url
   "Join client's base-url + api-version + \"models/{model}:{method}\", e.g.
    .../v1beta/models/gemini-2.5-flash:generateContent."
-  [client model method]
-  (version-url client (str (model-path model) ":" method)))
+  [client fn-name model method]
+  (version-url client fn-name (str (model-path fn-name model) ":" method)))
 
 (defn- request-headers
   "Headers for ONE attempt, plus the token they carry (nil for a static key):
-   [headers used-token]. A :credential-source fetch failure propagates as-is."
+   [headers used-token]. A :credential-source fetch failure propagates as-is;
+   a token that cannot be sent (nil, blank, with a control character) throws
+   :tools.agents.gemini/invalid-credentials."
   [fn-name client]
   (if-let [src (:credential-source client)]
-    (let [tok (token/token! src)]
+    (let [tok (check-credential! fn-name "the token of the :credential-source" (token/token! src))]
       [{"authorization" (str "Bearer " tok)
         "content-type"  "application/json"}
        tok])
@@ -391,7 +445,7 @@
         (throw (ex-info (str "tools.agents.gemini/" fn-name ": client has no :api-key — build it via "
                              "tools.agents.gemini/client")
                         {:type :tools.agents.gemini/missing-credentials})))
-      [{"x-goog-api-key" (:api-key client)
+      [{"x-goog-api-key" (check-credential! fn-name "the :api-key" (:api-key client))
         "content-type"   "application/json"}
        nil])))
 
@@ -418,10 +472,6 @@
   [e]
   (let [data (ex-data e)]
     (boolean (and data (keyword? (:type data)) (= "tools.agents.gemini" (namespace (:type data)))))))
-
-(defn- resolve-max-retries [client]
-  (let [n (:max-retries client)]
-    (if (number? n) (max 0 (long n)) default-max-retries)))
 
 (defn- http-status-error
   "The typed ex-info for a final non-2xx response."
@@ -456,6 +506,25 @@
       (let [status (:status response)]
         (and (not (two-xx? status)) (retryable-status? status)))))
 
+(defn- exchange!
+  "One exchange through the client's :http fn (default
+   tools.agents.http/request!), with the client's timeouts. A request that
+   tools.agents.http cannot build is no connection failure, and sending it
+   again cannot help: it becomes an error of this namespace, which the retry
+   loop does not retry. No value is shown."
+  [client fn-name req]
+  (try
+    ((or (:http client) http/request!) (http/with-timeouts req client))
+    (catch clojure.lang.ExceptionInfo e
+      (let [{:keys [type problem header option]} (ex-data e)
+            msg (str "tools.agents.gemini/" fn-name ": " (ex-message e))]
+        (cond
+          (not= :tools.agents.http/invalid-request type) (throw e)
+          option           (invalid-options! fn-name option "cannot be used: nil or a positive number of milliseconds")
+          (= :url problem) (invalid-options! fn-name :base-url "does not give a URL that can be requested")
+          :else (throw (ex-info msg (cond-> {:type :tools.agents.gemini/invalid-request}
+                                      header (assoc :header header)))))))))
+
 (defn- send-json!
   "Shared transport for every resource method: build headers, encode the
    request map (nil sends no body), send it to url with :method/:query,
@@ -471,7 +540,7 @@
   [client fn-name {:keys [method url query body] :or {method :post}}]
   (let [codec       (client-codec client)
         body-str    (when (some? body) ((:write codec) body))
-        max-retries (resolve-max-retries client)]
+        max-retries (resolve-max-retries fn-name client)]
     (retry/with-retries
      {:max-retries     max-retries
       ;; Headers are rebuilt on every attempt, so credentials that change
@@ -479,11 +548,11 @@
       ;; the try: a token fetch failure is not a connection failure.
       :prepare         (fn [_] (request-headers fn-name client))
       :attempt         (fn [[headers _]]
-                         ((or (:http client) http/request!)
-                          (http/with-timeouts (cond-> {:method method :url url :headers headers}
-                                                (some? query)    (assoc :query query)
-                                                (some? body-str) (assoc :body body-str))
-                                              client)))
+                         (-> (exchange! client fn-name
+                                        (cond-> {:method method :url url :headers headers}
+                                          (some? query)    (assoc :query query)
+                                          (some? body-str) (assoc :body body-str)))
+                             (update :body http/string-body)))
       :rethrow?        own-error?
       :unauthorized?   unauthorized?
       :on-unauthorized (invalidate-fn client)
@@ -505,7 +574,7 @@
   "POST request to {model}:{method} through send-json! — generate-content /
    count-tokens."
   [client fn-name model method request]
-  (send-json! client fn-name {:method :post :url (endpoint-url client model method) :body request}))
+  (send-json! client fn-name {:method :post :url (endpoint-url client fn-name model method) :body request}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — resource methods
@@ -542,25 +611,6 @@
 ;; Public API — Models (client.models.list/get, python-genai models.py)
 ;; ---------------------------------------------------------------------------
 
-(defn- model-resource-path
-  "model-path with everything after the \"models/\"/\"tunedModels/\" prefix
-   encoded by tools.agents.http/encode-path-segment, so a name carrying `/`,
-   `?`, `#` or `%` cannot reroute the request. An empty or non-string model
-   throws :tools.agents.gemini/invalid-request before any I/O, as
-   python-genai's t_model raises ValueError."
-  [fn-name model]
-  (when-not (and (string? model) (seq model))
-    (throw (ex-info (str "tools.agents.gemini/" fn-name ": expected a non-empty model name, got: " (pr-str model))
-                    {:type :tools.agents.gemini/invalid-request :status nil :body nil})))
-  (let [path   (model-path model)
-        prefix (if (str/starts-with? path "tunedModels/") "tunedModels/" "models/")
-        id     (subs path (count prefix))]
-    ;; a bare prefix would turn get into a list
-    (when (= "" id)
-      (throw (ex-info (str "tools.agents.gemini/" fn-name ": expected a model id after " (pr-str prefix) ", got: " (pr-str model))
-                      {:type :tools.agents.gemini/invalid-request :status nil :body nil})))
-    (str prefix (http/encode-path-segment id))))
-
 (defn models-list
   "GET {base-url}/{api-version}/models — one page of base models; the
    analogue of python-genai's client.models.list(config={...}) with
@@ -572,23 +622,47 @@
    Same retry policy, error hierarchy and ex-data shape as generate-content."
   ([client] (models-list client nil))
   ([client params]
-   (send-json! client "models-list" {:method :get :url (version-url client "models") :query params})))
+   (send-json! client "models-list" {:method :get :url (version-url client "models-list" "models") :query params})))
+
+(defn- wrong-shape! [fn-name msg]
+  (throw (ex-info (str "tools.agents.gemini/" fn-name ": " msg)
+                  {:type :tools.agents.gemini/json-parse-error})))
+
+(defn- check-page! [page]
+  (let [{models "models" token "nextPageToken"} (when (map? page) page)]
+    (when-not (and (map? page)
+                   (or (nil? models) (and (sequential? models) (every? map? models)))
+                   (or (nil? token) (string? token)))
+      (wrong-shape! "models-list-all" "the page is not an object with a list of models and a page token"))
+    page))
+
+(defn- models-from
+  "The models of the page params ask for and of all pages after it. `followed`
+   holds the page tokens already sent."
+  [client params followed]
+  (lazy-seq
+   (let [page  (check-page! (models-list client params))
+         token (get page "nextPageToken")]
+     (concat (get page "models")
+             (when (seq token)
+               (lazy-seq
+                (when (contains? followed token)
+                  (wrong-shape! "models-list-all" "the server repeats a page token that was already followed"))
+                (models-from client (assoc (dissoc params :pageToken) "pageToken" token) (conj followed token))))))))
 
 (defn models-list-all
   "Lazy seq of every Model across pages, fetching the next page only when
    the seq is realized that far — python-genai's Pager iteration over
    client.models.list(). Each next page re-sends params with \"pageToken\"
-   set to the previous page's \"nextPageToken\"; an absent or empty token,
-   or an empty page, ends the seq."
+   set to the previous page's \"nextPageToken\"; an absent or empty token
+   ends the seq, a page without models does not.
+
+   A page that is no such page, and a page token that comes back after it was
+   followed (the seq would never end), throw
+   :tools.agents.gemini/json-parse-error."
   ([client] (models-list-all client nil))
   ([client params]
-   (lazy-seq
-    (let [page   (models-list client params)
-          models (get page "models")
-          token  (get page "nextPageToken")]
-      (concat models
-              (when (and (seq models) (string? token) (seq token))
-                (models-list-all client (assoc (dissoc (or params {}) :pageToken) "pageToken" token))))))))
+   (models-from client params (set (vals (select-keys params ["pageToken" :pageToken]))))))
 
 (defn models-get
   "GET {base-url}/{api-version}/models/{model} (or tunedModels/{id}) — the
@@ -596,11 +670,11 @@
    id (\"gemini-2.5-flash\", prefixed with \"models/\") or a full
    \"models/...\"/\"tunedModels/...\" name, normalized as generate-content
    does. Returns the Model map. An unknown model throws
-   :tools.agents.gemini/not-found-error; an empty one
+   :tools.agents.gemini/not-found-error; one that cannot be part of a path
    :tools.agents.gemini/invalid-request before any I/O."
   [client model]
   (send-json! client "models-get"
-              {:method :get :url (version-url client (model-resource-path "models-get" model))}))
+              {:method :get :url (version-url client "models-get" (model-path "models-get" model))}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — streaming
@@ -668,10 +742,10 @@
    `stream-complete?` on the accumulated response."
   [client model request]
   (let [fn-name     "generate-content-stream"
-        url         (str (endpoint-url client model "streamGenerateContent") "?alt=sse")
+        url         (str (endpoint-url client fn-name model "streamGenerateContent") "?alt=sse")
         codec       (client-codec client)
         body-str    ((:write codec) request)
-        max-retries (resolve-max-retries client)
+        max-retries (resolve-max-retries fn-name client)
         ;; retries-taken of the settled opening attempt, read by the error
         ;; paths below once open! has returned.
         retries     (atom 0)
@@ -702,9 +776,8 @@
                                              (throw (connection-error fn-name error retries-taken))
                                              response))}))]
     (stream/open-event-stream
-     {:request       {:method :post :url url :body body-str}
-      :send!         (fn [req] ((or (:http client) http/request!)
-                                (http/with-timeouts (assoc req :headers @headers) client)))
+     {:request       (http/with-timeouts {:method :post :url url :body body-str} client)
+      :send!         (fn [req] (exchange! client fn-name (assoc req :headers @headers)))
       :open!         open!
       :on-error      (fn [{:keys [status body]}]
                        (throw (http-status-error codec fn-name status body @retries)))
@@ -818,10 +891,13 @@
    Arities: [] -> nil, [acc] -> acc, [acc chunk] -> acc, so it works with
    reduce (init nil) and transduce. Throws the same typed ex-info as the
    stream on an error chunk ({\"error\" {...}}), so a fixture reduced
-   without the transport still fails loudly."
+   without the transport still fails loudly, and
+   :tools.agents.gemini/json-parse-error on a chunk that is no map."
   ([] nil)
   ([acc] acc)
   ([acc chunk]
+   (when-not (map? chunk)
+     (wrong-shape! "accumulate-chunk" "the chunk is not a JSON object"))
    (when (error-chunk? chunk)
      (throw (stream-error "accumulate-chunk" chunk nil nil)))
    (let [acc       (or acc {})
