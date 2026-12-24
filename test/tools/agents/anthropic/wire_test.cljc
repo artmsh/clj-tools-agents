@@ -338,6 +338,23 @@
       (is (= "AT1" (eventually #(try (token/token! src) (catch clojure.lang.ExceptionInfo _ nil)))))
       (is (= "RT1" (stored dir "refresh_token"))))))
 
+(deftest refresh-that-ends-while-a-caller-looks-at-it ; C1, R117
+  ;; The caller has read the promise of a running refresh, which ends before it
+  ;; asks whether it has. An atom that still holds the ended one looks the same.
+  (let [failure (ex-info "refresh failed" {:type :tools.agents.anthropic.error/token-exchange})
+        fetch   (fn [ended force?]
+                  (let [[http requests] (recorder (fn [_] (json-reply {"access_token" "AT1" "expires_in" 600})))
+                        dir     (profile-dir oauth-config (assoc expired-creds "expires_at" 99999999999))
+                        refresh (atom (doto (promise) (deliver ended)))
+                        call    #(#'creds/fetch-user-oauth {:credentials-file (profile-file dir "credentials") :profile "default"
+                                                            :config oauth-config :now-ms (constantly 0) :refresh refresh :http-fn http
+                                                            :base-url "https://x.example" :timeout-ms 1000}
+                                                           force?)]
+                    [(try (:token (call)) (catch Exception e e)) (count @requests) @refresh]))]
+    (doseq [force? [true false]]
+      (is (= [failure 0 nil] (fetch {:error failure} force?)) "its error, not the token that was to be replaced")
+      (is (= ["OLDACCESSSECRET" 0 nil] (fetch {:value {:token "AT0"}} force?)) "what the file holds after a good one"))))
+
 (deftest refresh-is-not-begun-for-an-interrupted-caller ; C1, R81
   (let [[http requests] (recorder (fn [_] (json-reply {})))
         src (default-source (profile-dir oauth-config expired-creds) http)]
