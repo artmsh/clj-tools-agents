@@ -153,7 +153,7 @@ Non-status error types:
 | malformed request/response JSON; a page (`models-list-all`) or chunk (`accumulate-chunk`) of another shape | `:tools.agents.gemini/json-encode-error` / `:tools.agents.gemini/json-parse-error` |
 | missing credentials (client construction or a hand-built client map) | `:tools.agents.gemini/missing-credentials` |
 | `:credential-source` not a `TokenSource`, or combined with `:api-key`; a key or token that is blank or cannot be sent in a header | `:tools.agents.gemini/invalid-credentials` |
-| `:http` is not a fn, `:json` not a `{:read :write}` codec map, `:base-url` blank, with user information or no URL, a timeout that is not nil or a positive number, `:max-retries` NaN, infinite or beyond a long (`:option` in `ex-data`) | `:tools.agents.gemini/invalid-options` |
+| `:http` is not a fn, `:json` not a `{:read :write}` codec map, `:base-url` blank, with user information or no URL, an `:api-version` that cannot be part of a URL, a timeout that is not nil or a positive number, `:max-retries` NaN, infinite or beyond a long (`:option` in `ex-data`) | `:tools.agents.gemini/invalid-options` |
 | a model name that cannot be part of the path (every function that takes one) | `:tools.agents.gemini/invalid-request` |
 
 None of these is retried, and all are thrown before any I/O, except the parse

@@ -203,8 +203,9 @@ things end a call at once, on every client:
 - **An interruption** of the calling thread, during a request, while reading a
   stream or in the pause before a retry. The exchange is cancelled and the
   `InterruptedException` itself propagates.
-- **A request that cannot be built**: a base URL that is none, a credential with
-  a line break, a header that may not be set. It throws the client's
+- **A request that cannot be built**: a base URL that is none, a `:path` of
+  `request!` that does not begin with `/`, a credential with a line break, a
+  header that may not be set. It throws the client's
   `invalid-options`, `invalid-credentials` or `invalid-request` before any I/O.
   `tools.agents.http/request!` on its own throws
   `:tools.agents.http/invalid-request` with `:problem` (`:url`, `:header` or

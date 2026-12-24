@@ -521,7 +521,10 @@
         (cond
           (not= :tools.agents.http/invalid-request type) (throw e)
           option           (invalid-options! fn-name option "cannot be used: nil or a positive number of milliseconds")
-          (= :url problem) (invalid-options! fn-name :base-url "does not give a URL that can be requested")
+          (and (= :url problem) (not (http/absolute-http-url? (:base-url client))))
+          (invalid-options! fn-name :base-url "is not an absolute http(s) URL")
+          (and (= :url problem) (not (http/absolute-http-url? (version-url client fn-name ""))))
+          (invalid-options! fn-name :api-version "cannot be part of a URL")
           :else (throw (ex-info msg (cond-> {:type :tools.agents.gemini/invalid-request}
                                       header (assoc :header header)))))))))
 

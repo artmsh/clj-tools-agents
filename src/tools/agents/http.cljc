@@ -409,9 +409,19 @@
    (throw (ex-info (str "tools.agents.http/request!: " msg)
                    (merge {:type :tools.agents.http/invalid-request :problem problem} extra)))))
 
+(defn- builder-for ^java.net.http.HttpRequest$Builder [url]
+  (when (string? url)
+    (try (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))
+         (catch IllegalArgumentException _ nil))))
+
+(defn absolute-http-url?
+  "Can `request!` send to url, going by its text alone? For a client that has
+   to say which of the parts it joined a URL from is the bad one."
+  [url]
+  (some? (builder-for url)))
+
 (defn- request-builder ^java.net.http.HttpRequest$Builder [url]
-  (or (try (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))
-           (catch IllegalArgumentException _ nil))
+  (or (builder-for url)
       (cannot-build! :url "the :url is not an absolute http(s) URL")))
 
 (defn- add-header! [^java.net.http.HttpRequest$Builder builder header value]
