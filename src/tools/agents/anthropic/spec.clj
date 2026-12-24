@@ -145,6 +145,9 @@
     :tools.agents.anthropic.error/token-exchange
     :tools.agents.anthropic.error/profile
     :tools.agents.anthropic.error/invalid-max-retries
+    :tools.agents.anthropic.error/invalid-options
+    :tools.agents.anthropic.error/invalid-argument
+    :tools.agents.anthropic.error/invalid-request
     :tools.agents.anthropic.error/streaming-unsupported
     :tools.agents.anthropic.error/invalid-response
     :tools.agents.anthropic.error/no-text-content

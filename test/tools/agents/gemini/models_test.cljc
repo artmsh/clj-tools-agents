@@ -75,13 +75,13 @@
       (is (= "models/gemini-2.5-flash" (get (g/models-get client "gemini-2.5-flash") "name")))
       (g/models-get client "models/gemini-2.5-flash")
       (g/models-get client "tunedModels/my-tuned")
-      (g/models-get client "a/b?c d")
+      (g/models-get client "a/b#c d")
       (let [[r1 r2 r3 r4] @captured]
         (is (= ["GET" "/v1beta/models/gemini-2.5-flash"] [(:method r1) (:path r1)]))
         (is (= "/v1beta/models/gemini-2.5-flash" (:path r2)))
         (is (= "/v1beta/tunedModels/my-tuned" (:path r3)))
         ;; httpkit reports the raw path, the JDK server the decoded one
-        (is (contains? #{"/v1beta/models/a%2Fb%3Fc%20d" "/v1beta/models/a/b?c d"} (:path r4)))
+        (is (contains? #{"/v1beta/models/a%2Fb%23c%20d" "/v1beta/models/a/b#c d"} (:path r4)))
         (is (nil? (:query r4)))))))
 
 (deftest get-404-is-typed-and-empty-model-throws-before-io

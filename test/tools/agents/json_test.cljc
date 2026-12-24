@@ -364,3 +364,47 @@
        (let [e (thrown #((:read c) "{bad"))]
          (is (= ::parse (:type (ex-data e))))
          (is (some? (ex-cause e)))))))
+
+;; ---------------------------------------------------------------------------
+;; The rest of the JSON table in docs/qa/core.md
+;; ---------------------------------------------------------------------------
+
+(deftest write-json-refuses-every-other-type
+  (doseq [[what v] {"a nil key" {nil 1} "a character" \a "a date" (java.util.Date. 0)
+                    "a java.util map" (java.util.HashMap. {"a" 1}) "a java.util list" (java.util.ArrayList. [1])}
+          form [v [v] {"a" v}]]
+    (is (= ::json/encode-error (:type (ex-data (thrown #(json/write-json form))))) what)))
+
+(deftest numbers-keep-their-value
+  (testing "integers of any size, both ways"
+    (doseq [text ["9223372036854775807" "-9223372036854775808" "9223372036854775808" "-9223372036854775809"
+                  "123456789012345678901234567890"]]
+      (is (integer? (json/read-json text)))
+      (is (= text (json/write-json (json/read-json text))))))
+  (testing "whatever is written is a JSON number with that value"
+    (doseq [v [1.10M 1E+400M 1E-400M 1N 1e21 1e-7 0.1 Double/MIN_VALUE Double/MAX_VALUE (short 3) (byte 1) (BigInteger. "12")]]
+      (let [text (json/write-json v)]
+        (is (re-matches #"-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][-+]?[0-9]+)?" text))
+        (is (zero? (compare (bigdec text) (bigdec v))) (pr-str v))))
+    (is (= "-0.0" (str (json/read-json (json/write-json -0.0)))))))
+
+(deftest no-part-of-a-document-is-a-document
+  (let [doc "{\"a\":[1,-2.5e3,true,false,null,\"x\\n\\u00e9\"],\"b\":{\"c\":{}},\"d\":[]}"]
+    (is (= ["a" "b" "d"] (sort (keys (json/read-json doc)))))
+    (doseq [text (concat (map #(subs doc 0 %) (range (count doc))) [" \n" nil])]
+      (is (= ::json/parse-error (:type (ex-data (thrown #(json/read-json text))))) (pr-str text)))))
+
+(deftest five-megabytes-take-seconds-at-most
+  (doseq [[what v] {"plain" (str/join (repeat 5000000 "A")) "escaped" (str/join (repeat 500000 "abcdefgh\n\""))}]
+    (is (true? (deref (future (= v (json/read-json (json/write-json v)))) 30000 :too-slow)) what)))
+
+(deftest a-json-line-ends-at-lf-only-and-a-cut-one-throws
+  (let [text (str "a" (char 0x2028) "b" (char 0x85))]
+    (is (= [text 2] (json/read-jsonl (str "\"" text "\"\n2")))))
+  (let [s (json/read-jsonl "1\n{\"a\":")]
+    (is (= 1 (first s)))
+    (is (= [::json/parse-error 2] ((juxt :type :line) (ex-data (thrown #(doall s)))))))
+  (testing "the Reader stays open: a closed StringReader would throw"
+    (let [r (java.io.StringReader. "1\n2")]
+      (is (= [1 2] (json/read-jsonl r)))
+      (is (= -1 (.read r))))))

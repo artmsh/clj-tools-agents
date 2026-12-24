@@ -378,9 +378,9 @@
                  (assoc wif-env "ANTHROPIC_FEDERATION_RULE_ID" "")
                  (-> wif-env (dissoc "ANTHROPIC_IDENTITY_TOKEN") (assoc "ANTHROPIC_IDENTITY_TOKEN_FILE" ""))]]
       (is (nil? (creds/workload-identity-from-env {:getenv (env-fn env)})) (pr-str env))))
-  (testing "an empty ANTHROPIC_IDENTITY_TOKEN still counts as set (SDK: `in os.environ`)"
-    (is (some? (creds/workload-identity-from-env
-                {:getenv (env-fn (assoc wif-env "ANTHROPIC_IDENTITY_TOKEN" ""))}))))
+  (testing "an empty ANTHROPIC_IDENTITY_TOKEN is unset (the SDK takes it as set)"
+    (is (nil? (creds/workload-identity-from-env
+               {:getenv (env-fn (assoc wif-env "ANTHROPIC_IDENTITY_TOKEN" ""))}))))
   (testing "file wins over literal; optional ids; empty workspace dropped; scope not sent"
     (let [f    (temp-file "file-jwt")
           env  (assoc wif-env "ANTHROPIC_IDENTITY_TOKEN_FILE" (str f)

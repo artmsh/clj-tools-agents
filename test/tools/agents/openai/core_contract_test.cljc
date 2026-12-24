@@ -147,10 +147,10 @@
             #(oai/request! (built-in) {:path "/x" :method "MARKER 1"})]
            ["a timeout that is none" :tools.agents.openai/invalid-options
             #(oai/request! (built-in) {:path "/x" :timeout-ms -1})]
-           ["an exchange URL that is none" :tools.agents.openai/invalid-credentials
+           ["an exchange URL whose host is none" :tools.agents.openai/invalid-credentials
             #(let [asked (atom 0)
                    src   (creds/workload-identity-source
-                          {:identity-provider-id "idp" :service-account-id "sa" :token-exchange-url "not a url MARKER"
+                          {:identity-provider-id "idp" :service-account-id "sa" :token-exchange-url "https://auth_MARKER/token"
                            :provider {:token-type :jwt :get-token (fn [] (when (= 2 (swap! asked inc)) (throw (Error. "retried"))) "subject")}})]
                (oai/responses-create (oai/client {:credential-source src}) {}))]
            ["an authorization header of the caller" :tools.agents.openai/invalid-credentials

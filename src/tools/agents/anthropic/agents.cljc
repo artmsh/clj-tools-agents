@@ -88,38 +88,38 @@
   (update client :betas (fn [bs] (vec (distinct (conj (vec bs) beta))))))
 
 (defn- id-segment
-  "A caller-supplied id as one URL path segment. An empty or non-string id
-   throws :tools.agents.anthropic.error/invalid-argument BEFORE any request
-   (as tools.agents.anthropic.batches does): \"\" would otherwise turn a
-   retrieve into a list and a delete into a DELETE on the collection."
+  "A caller-supplied id as one URL path segment; an unusable id throws, see
+   tools.agents.anthropic/path-segment."
   [fn-name what id]
-  (when-not (and (string? id) (seq id))
-    (throw (ex-info (str (caller fn-name) ": expected a non-empty " what " id, got: " (pr-str id))
-                    {:type :tools.agents.anthropic.error/invalid-argument :status nil :body nil})))
-  ;; URLEncoder is form encoding (space -> +); a path segment needs %20.
-  (str/replace (http/url-encode id) "+" "%20"))
+  (a/path-segment (caller fn-name) what id))
 
 (defn- send-request!
   "tools.agents.anthropic/request! with the Managed Agents beta flag and
    error messages labelled \"tools.agents.anthropic.agents/<fn-name>: \".
-   opts are request!'s (:method :path :query :body :as ...)."
+   opts are request!'s (:method :path :query :body :as ...). Every endpoint
+   here answers with a JSON object."
   [client fn-name opts]
-  (a/request! (with-beta client) (caller fn-name) opts))
+  (a/request! (with-beta client) (caller fn-name) (assoc opts :object? true)))
 
 (defn list-all
   "Lazy seq of every item across the pages `(list-page-fn params)` returns,
    fetching the next page only when the seq is realized that far. Follows
    \"next_page\" (sent back as \"page\"); a null cursor or an empty page ends
-   the seq. Accepts wire-keyed or keywordized page envelopes. Other params
-   (\"limit\", filters) carry over to every page."
+   the seq, a cursor already followed throws
+   :tools.agents.anthropic.error/invalid-response. Accepts wire-keyed or
+   keywordized page envelopes. Other params (\"limit\", filters) carry over
+   to every page."
   [list-page-fn params]
-  (lazy-seq
-   (let [page (list-page-fn params)
-         data (get page "data" (:data page))
-         cur  (get page "next_page" (:next-page page))]
-     (concat data
-             (when (and (seq data) (string? cur) (seq cur))
-               (list-all list-page-fn (assoc (dissoc (or params {}) :page) "page" cur)))))))
+  (let [caller-name (caller "list-all")]
+    (a/page-seq caller-name
+                (fn [{:keys [params]}]
+                  (let [page (list-page-fn params)
+                        data (a/page-items caller-name (get page "data" (:data page)))
+                        cur  (get page "next_page" (:next-page page))]
+                    {:items data
+                     :next  (when (and (seq data) (string? cur) (seq cur))
+                              {:cursor cur :params (assoc (dissoc (or params {}) :page) "page" cur)})}))
+                {:params params :cursor (get params "page" (:page params))})))
 
 ;; ---------------------------------------------------------------------------
 ;; Vaults and credentials — client.beta.vaults{,.credentials}
@@ -144,23 +144,47 @@
     (symbol? k) (name k)
     :else k))
 
+(defn- wire-keyed
+  "m as a map with wire keys. Throws :invalid-argument, before any request,
+   for a namespaced keyword and for two spellings of one field in m: one of
+   the values would get lost."
+  [m]
+  (let [refuse! (fn [k problem]
+                  (throw (ex-info (str "tools.agents.anthropic.agents: field " (pr-str k) " " problem)
+                                  {:type :tools.agents.anthropic.error/invalid-argument :status nil :body nil})))]
+    (reduce (fn [acc [k v]]
+              (let [wire-key (resource-field-key k)]
+                (when (and (or (keyword? k) (symbol? k)) (namespace k))
+                  (refuse! k "has a namespace"))
+                (when (contains? acc wire-key)
+                  (refuse! wire-key "is given twice, in different spellings"))
+                (assoc acc wire-key v)))
+            {} m)))
+
 (defn- resource-body [value]
   (cond
     (map? value)
-    (into {} (for [[k v] value
-                  :let [wire-key (resource-field-key k)]]
+    (into {} (for [[k v] (wire-keyed value)]
                ;; User metadata and JSON Schema are opaque payloads, including
                ;; their property names and keyword keys.
-               [wire-key (if (#{"metadata" "input_schema" "output_schema"} wire-key) v (resource-body v))]))
+               [k (if (#{"metadata" "input_schema" "output_schema"} k) v (resource-body v))]))
     (sequential? value) (mapv resource-body value)
     :else value))
+
+(defn- response-field
+  "The keyword for wire key k; k itself when the keyword would not turn back
+   into it in a request."
+  [k]
+  (if (and (string? k) (seq k) (not (re-find #"[-/]" k)))
+    (keyword (str/replace k "_" "-"))
+    k))
 
 (defn- resource-response [value]
   (cond
     (map? value)
     (with-meta
       (into {} (for [[k v] value
-                    :let [field (if (string? k) (keyword (str/replace k "_" "-")) k)]]
+                    :let [field (response-field k)]]
                  [field (if (#{:metadata :input-schema :output-schema} field) v (resource-response v))]))
       (meta value))
     (sequential? value) (mapv resource-response value)
@@ -169,9 +193,7 @@
 (defn- merge-query [& maps]
   ;; Keyword and string spellings address the same wire parameter. Normalize
   ;; before merging so an extra query override cannot send two page cursors.
-  (apply merge (for [m maps]
-                 (into {} (for [[k v] m]
-                            [(str (resource-field-key k)) v])))))
+  (apply merge (map wire-keyed maps)))
 
 (defn- send-resource-request! [client fn-name request opts]
   (let [response (send-request! client fn-name
@@ -802,6 +824,29 @@
 
         nil))))
 
+(defn- await-idle-after
+  "`await-idle`, when error, the error object of a session.error or nil, was
+   the last one of this turn before events."
+  [error events {:keys [on-event stop-reasons] :or {stop-reasons default-stop-reasons}}]
+  (let [last-error (volatile! error)
+        result     (reduce (fn [_ event]
+                             (when on-event (on-event event))
+                             (when-let [e (idle-failure event @last-error)] (throw e))
+                             (when (and (map? event) (= "session.error" (get event "type")))
+                               (vreset! last-error (get event "error")))
+                             (when (and (map? event) (= "session.status_idle" (get event "type"))
+                                        (let [sr (stop-reason event)]
+                                          (or (contains? stop-reasons sr)
+                                              (not (contains? default-stop-reasons sr)))))
+                               (reduced event)))
+                           nil events)]
+    (or result
+        (let [outcome (when (satisfies? stream/EventStream events) (stream/outcome events))]
+          (throw (ex-info (str (caller "await-idle") ": events ended before the session went idle (outcome "
+                               (pr-str outcome) "); reconnect with resume-stream")
+                          {:type :tools.agents.anthropic/stream-truncated :status nil :body nil
+                           :outcome outcome}))))))
+
 (defn await-idle
   "Reduce `events` (a `sessions-events-stream` / `resume-stream` reducible,
    or any collection of decoded events) to the session's next
@@ -864,25 +909,7 @@
    closes. Reconnecting to a session that is already idle: the idle is in
    the history, see `resume-stream` and `await-resumed`."
   ([events] (await-idle events nil))
-  ([events {:keys [on-event stop-reasons] :or {stop-reasons default-stop-reasons}}]
-   (let [last-error (volatile! nil)
-         result     (reduce (fn [_ event]
-                              (when on-event (on-event event))
-                              (when-let [e (idle-failure event @last-error)] (throw e))
-                              (when (and (map? event) (= "session.error" (get event "type")))
-                                (vreset! last-error (get event "error")))
-                              (when (and (map? event) (= "session.status_idle" (get event "type"))
-                                         (let [sr (stop-reason event)]
-                                           (or (contains? stop-reasons sr)
-                                               (not (contains? default-stop-reasons sr)))))
-                                (reduced event)))
-                            nil events)]
-     (or result
-         (let [outcome (when (satisfies? stream/EventStream events) (stream/outcome events))]
-           (throw (ex-info (str (caller "await-idle") ": events ended before the session went idle (outcome "
-                                (pr-str outcome) "); reconnect with resume-stream")
-                           {:type :tools.agents.anthropic/stream-truncated :status nil :body nil
-                            :outcome outcome})))))))
+  ([events opts] (await-idle-after nil events opts)))
 
 ;; ---------------------------------------------------------------------------
 ;; Cookbook printing helper
@@ -890,22 +917,46 @@
 ;; managed_agents/utilities.py (2026-10-27).
 ;; ---------------------------------------------------------------------------
 
+;; Seams for tests, which run on a clock of their own.
+(defn- nano-time [] (System/nanoTime))
+(defn- pause! [ms] (Thread/sleep (long ms)))
+
+(defn- retrieve-within
+  "(sessions-retrieve client session-id), or nil when it has not answered
+   within (left) ms: each attempt's timeout is cut to what is left, and a
+   retry whose pause would go past the end is not made."
+  [client session-id left]
+  (let [send!     (or (:http client) http/request!)
+        sleep-fn  a/*sleep-fn*
+        cut       (fn [timeout-ms] (let [ms (max 1 (left))] (if timeout-ms (min timeout-ms ms) ms)))]
+    (try
+      (binding [a/*sleep-fn* (fn [seconds]
+                               (when (>= (* 1000 seconds) (left)) (throw (ex-info "out of time" {::out-of-time true})))
+                               (sleep-fn seconds))]
+        (sessions-retrieve (assoc client :http #(send! (update % :timeout-ms cut))) session-id))
+      (catch clojure.lang.ExceptionInfo e
+        (when-not (or (::out-of-time (ex-data e))
+                      (and (:timeout? (ex-data e)) (not (pos? (left)))))
+          (throw e))))))
+
 (defn wait-for-idle-status
   "Poll sessions-retrieve every 250 ms until its status is idle, then return
    nil. max-wait-ms defaults to 5000; expiration also returns nil, as in the
-   cookbook's wait_for_idle_status. The deadline is monotonic; an in-flight
-   request and the final sleep can overrun it. HTTP errors propagate.
+   cookbook's wait_for_idle_status. The limit is measured on a monotonic
+   clock and bounds the whole call: a poll's own timeout and its retries are
+   cut to what is left (a token exchange keeps its own timeout). At least one
+   poll is made. HTTP errors propagate.
 
    The end_turn SSE event can precede the retrieve status becoming idle;
    this absorbs that race before an immediate sessions-archive."
   ([client session-id] (wait-for-idle-status client session-id 5000))
   ([client session-id max-wait-ms]
-   (let [deadline (+ (System/nanoTime) (* 1000000 max-wait-ms))]
+   (let [start (nano-time)
+         left  #(- max-wait-ms (quot (- (nano-time) start) 1000000))]
      (loop []
-       (when (< (System/nanoTime) deadline)
-         (when-not (= "idle" (:status (sessions-retrieve client session-id)))
-           (Thread/sleep 250)
-           (recur)))))))
+       (when-not (= "idle" (:status (retrieve-within client session-id left)))
+         (when (pos? (left)) (pause! (min 250 (left))))
+         (when (pos? (left)) (recur)))))))
 
 (defn stream-until-end-turn
   "Port of claude-cookbooks managed_agents/utilities.py's
@@ -997,6 +1048,27 @@
       (outcome [_] (stream/outcome s))
       (response [_] (stream/response s)))))
 
+(defn- last-index
+  "Index of the last element of v that is pred, or nil."
+  [pred v]
+  (loop [i (dec (count v))]
+    (cond (neg? i) nil
+          (pred (nth v i)) i
+          :else (recur (dec i)))))
+
+(defn- settled-event?
+  "Idle, terminated or deleted: the session does nothing more by itself."
+  [ev]
+  (contains? #{"session.status_idle" "session.status_terminated" "session.deleted"}
+             (when (map? ev) (get ev "type"))))
+
+(defn- starts-work?
+  "A user event that a paused session answers with a new turn. An interrupt
+   does not start one."
+  [ev]
+  (let [t (when (map? ev) (get ev "type"))]
+    (and (string? t) (str/starts-with? t "user.") (not= t "user.interrupt"))))
+
 (defn resume-stream
   "Reconnect to a session without missing events — the docs' three steps:
    open a new stream, list the full event history to seed the seen ids,
@@ -1032,26 +1104,46 @@
 
 (defn await-resumed
   "`await-idle` for a `resume-stream` result, settling from the history
-   when the session is no longer working. When the history's last session
-   status event is a `session.status_idle`, `session.status_terminated` or
-   `session.deleted`, the stream is closed and `await-idle` runs over the
-   history from just after the previous status event up to that one, so the
-   event returns or throws exactly as it would have live (a
-   retries_exhausted idle throws turn-failed with the `session.error` before
-   it as :error; a termination throws session-terminated). That history
-   pass uses the default stop reasons: a paused requires_action is
-   returned, its `blocking-event-ids` still to answer. Otherwise the
-   session is working and this is `(await-idle stream opts)`.
+   when the session is no longer working.
+
+   Settled: the history's last session status event is a
+   `session.status_idle`, `session.status_terminated` or `session.deleted`,
+   and no user event that starts work (a message, a tool result, a
+   confirmation; not an interrupt) follows an idle. The stream is closed and
+   `await-idle` runs over that turn, the history from just after the
+   previous idle or termination up to this one, so the event returns or
+   throws exactly as it would have live (a retries_exhausted idle throws
+   turn-failed with the last `session.error` of the turn as :error, also
+   when the session was rescheduled in between; a termination throws
+   session-terminated). That pass uses the default stop reasons: a paused
+   requires_action is returned, its `blocking-event-ids` still to answer.
+
+   Otherwise the turn is in progress and this is `(await-idle stream opts)`,
+   where a `session.error` the history already has for this turn counts as if
+   the stream had brought it: a terminal one throws session-error at once.
+   :on-event is not called for the events of that part of the history.
 
      (await-resumed (resume-stream client sid) {:on-event prn})"
   ([resumed] (await-resumed resumed nil))
   ([{:keys [history stream]} opts]
    (let [history (vec history)
-         idxs    (into [] (keep-indexed (fn [i ev] (when (status-event? ev) i))) history)
-         last-i  (peek idxs)
-         settled #{"session.status_idle" "session.status_terminated" "session.deleted"}]
-     (if (and last-i (contains? settled (get-in history [last-i "type"])))
-       (let [from (if (> (count idxs) 1) (inc (nth idxs (- (count idxs) 2))) 0)]
-         (when (satisfies? stream/EventStream stream) (stream/close! stream))
-         (await-idle (subvec history from (inc last-i)) (select-keys opts [:on-event])))
-       (await-idle stream opts)))))
+         end-i   (last-index settled-event? history)
+         after   (subvec history (if end-i (inc end-i) 0))
+         settled (and end-i
+                      (not-any? status-event? after)
+                      (not (and (= "session.status_idle" (get-in history [end-i "type"]))
+                                (some starts-work? after))))
+         close!  #(when (satisfies? stream/EventStream stream) (stream/close! stream))]
+     (if settled
+       (let [previous (last-index settled-event? (subvec history 0 end-i))]
+         (close!)
+         (await-idle (subvec history (if previous (inc previous) 0) (inc end-i)) (select-keys opts [:on-event])))
+       (let [error (reduce (fn [last-error ev]
+                             (when-let [e (idle-failure ev last-error)]
+                               (close!)
+                               (throw e))
+                             (if (and (map? ev) (= "session.error" (get ev "type")))
+                               (get ev "error")
+                               last-error))
+                           nil after)]
+         (await-idle-after error stream opts))))))

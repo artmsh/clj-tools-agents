@@ -33,9 +33,10 @@ is shaped the way it is — not something a reader here can check.
 ;; => "Hello there!"
 ```
 
-`client` resolves credentials eagerly — explicit `:api-key`/`:auth-token` first,
-then `ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`, then Workload Identity
-Federation env vars (see Workload Identity Federation below), else it throws a catchable
+`client` resolves credentials eagerly — explicit options first, then
+`ANTHROPIC_API_KEY`/`ANTHROPIC_AUTH_TOKEN`, a selected profile, Workload
+Identity Federation env vars and the default profile (the table in Credential
+resolution below), else it throws a catchable
 `ex-info` **before any network request is attempted** (fail fast, matching the
 original builtin's contract). `messages-create`'s `request` map is passed
 through to JSON almost verbatim — `model`, `max_tokens`, `messages`, `system`,
@@ -77,7 +78,7 @@ Programmatic Tool Calling below.
 | `ANTHROPIC_PROFILE` / `ANTHROPIC_CONFIG_DIR` / `active_config` / `profile=` profiles (`CredentialsFile`: `user_oauth` refresh with write-back, externally rotated files, `oidc_federation` with disk cache) | `:profile` client opt; `tools.agents.anthropic.credentials`: `profile-source`, `profile-from-env`, `fallback-profile`, `config-dir`, `active-profile`; chain steps 3 and 5 of `client` | **Resolved, implemented** (#36). See Profiles below. `config=` (`InMemoryConfig`) is not ported. Verified against temp config dirs and a fake token endpoint only. |
 | `tools=[...]` / manual `tool_use`/`tool_result` handling | `"tools"` passes straight through `messages-create`; `tool-use?`/`tool-calls`/`add-tool-results`/`add-tool-result` add the response-side/reply-side ergonomics | **New.** See Tool calling below. |
 | `client.beta.messages.create(..., betas=[...])` (Programmatic Tool Calling and other beta features) | `:betas` client opt → comma-joined `anthropic-beta` header | **New.** See Credential resolution below and Programmatic Tool Calling below. |
-| `message._request_id` | `(request-id response)` | **Resolved.** The Python SDK hangs this off a hidden attribute on the response object; `messages-create`/`count-tokens` return a plain map, verbatim, per the data-transparency contract above — so the `request-id` response header is carried as Clojure metadata on that same map instead (out of the way of equality, printing, and JSON re-encoding) and `request-id` reads it back. Returns `nil` for a hand-built map or a response genuinely missing the header. For most logging/correlation purposes the response body's own `"id"` field (`msg_...`) needs no accessor and works just as well. |
+| `message._request_id` | `(request-id response)` | **Resolved.** The Python SDK hangs this off a hidden attribute on the response object; `messages-create`/`count-tokens` return a plain map, verbatim, per the data-transparency contract above — so the `request-id` response header is carried as Clojure metadata on that same map instead (out of the way of equality, printing, and JSON re-encoding) and `request-id` reads it back. Returns `nil` for a hand-built map or a response genuinely missing the header, and the first one when a proxy sent it twice. For most logging/correlation purposes the response body's own `"id"` field (`msg_...`) needs no accessor and works just as well. |
 
 ### Credential resolution & auth headers (confirmed from anthropic-sdk-python source)
 
@@ -87,11 +88,18 @@ Precedence, first match wins (anthropic-sdk-python v1.5.0 @ `eb21a435`,
 | step | source | result | status |
 |---|---|---|---|
 | 1 | explicit `:profile` or `:credential-source`, else `:api-key` → `:auth-token` | as given; any explicit credential disables env lookup | implemented (`:profile` #36) |
-| 2 | `ANTHROPIC_API_KEY` → `ANTHROPIC_AUTH_TOKEN` (empty = unset) | `x-api-key` / static Bearer | implemented |
+| 2 | `ANTHROPIC_API_KEY` → `ANTHROPIC_AUTH_TOKEN` | `x-api-key` / static Bearer | implemented |
 | 3 | explicit profile: `ANTHROPIC_PROFILE`, `ANTHROPIC_CONFIG_DIR` or a non-empty `active_config` pointer (`_chain.py:116-129`); errors propagate | refreshable `:credential-source` + profile `workspace_id` header + profile `base_url` | implemented (#36, `profile-from-env`) |
 | 4 | WIF env: `ANTHROPIC_FEDERATION_RULE_ID` + `ANTHROPIC_ORGANIZATION_ID` + `ANTHROPIC_IDENTITY_TOKEN_FILE` or `ANTHROPIC_IDENTITY_TOKEN` | refreshable `:credential-source` (jwt-bearer exchange) | implemented (#35) |
 | 5 | fallback on-disk profile: `configs/<active>.json` is a file (`_chain.py:138-153`, `_constants.py:193-205`); config errors swallowed | as step 3 | implemented (#36, `fallback-profile`) |
 | — | nothing matched | throws `missing-credentials` | implemented |
+
+A blank environment variable is unset, here and everywhere below. An explicit
+`:api-key` or `:auth-token` that is blank, or any credential with a line break
+or another character a header cannot carry, throws `invalid-credentials`
+without showing it: static ones at construction, a source's token at every
+attempt, before the request is sent. With both `:api-key` and `:auth-token`
+the key wins.
 
 Combining `:credential-source` or `:profile` with each other or with
 `:api-key`/`:auth-token` throws `invalid-credentials` (the SDK lets a static
@@ -118,6 +126,8 @@ static env credential shadows configured WIF: this library has no logger.
 - `:base-url` defaults to `https://api.anthropic.com` (also resolvable from
   `ANTHROPIC_BASE_URL`) — override it to point at a local mock server or a
   third-party Anthropic-compatible gateway (see `examples/anthropic/custom_gateway.clj`).
+  A blank one, or one with user information (`user:password@`), throws
+  `invalid-options`, without showing it.
 - `:betas` — a seq of beta-feature flag strings (e.g.
   `["advanced-tool-use-2025-11-20"]` for Programmatic Tool Calling), sent as
   a comma-joined `anthropic-beta` header. Analogous to the Python SDK's
@@ -126,7 +136,8 @@ static env credential shadows configured WIF: this library has no logger.
   resource namespace. **Combined, never clobbered:** an `:auth-token`
   client's own required `oauth-2025-04-20` flag is joined with any `:betas`
   you add (`"oauth-2025-04-20,advanced-tool-use-2025-11-20"`), not replaced
-  by it — see `examples/anthropic/ptc_demo.clj`.
+  by it — see `examples/anthropic/ptc_demo.clj`. An `anthropic-beta` in
+  `request!`'s `:headers` is joined the same way, and each flag is sent once.
 - `:max-retries` defaults to 2 (matching anthropic-sdk-python's and
   anthropic-sdk-typescript's shared `DEFAULT_MAX_RETRIES`), and must be a
   non-negative integer — `client` throws `{:type
@@ -180,17 +191,22 @@ Exchange (`_workload.py:249-364`):
   `oauth-2025-04-20` alone (`_constants.py:18-28`). No `user-agent`: the SDK
   sends `anthropic-python/<ver>`, this library sends none anywhere.
 - One POST with a 30 s timeout (`_constants.py:16`), through
-  `tools.agents.http/request!`, not the messages retry loop. A 401 from the
-  endpoint is retried once, re-reading the identity token, as the SDK's
+  `tools.agents.http/request!`, not the messages retry loop: a failed exchange
+  or refresh ends the call and is not retried under `:max-retries`. A 401 from
+  the endpoint is retried once, re-reading the identity token, as the SDK's
   cache does (`_cache.py:88-103`).
 - Response: `access_token` and `expires_in` (seconds; a numeric string is
   accepted, like Python's `int()`) are required; `token_type`, if present,
-  must be `bearer` in any case (`_workload.py:343-364`).
+  must be `bearer` in any case (`_workload.py:343-364`). With a lifetime of 0 or
+  less the token serves the request at hand and is not reused. A lifetime beyond
+  10^15 seconds counts as malformed.
 - Limits: assertion ≤ 16 KiB, rejected before any request; response ≤ 1 MiB
   (`_workload.py:49-50`).
-- `base-url` must be `https://`, or `http://localhost`, `http://127.0.0.1`
-  or `http://[::1]` (`_constants.py:116-132`); anything else throws
-  `invalid-credentials` at construction.
+- `base-url` must be `https://`, or `http://` to a host that is `localhost`,
+  in 127.0.0.0/8 or `[::1]`; the parsed host decides, while the SDK compares
+  the beginning of the text (`_constants.py:116-132`). Anything else, and a URL
+  with user information, throws `invalid-credentials` at construction, without
+  the URL in the message.
 
 Identity token: `:identity-token-file` is re-read and trimmed on **every**
 exchange (Kubernetes rotates it in place); a missing, unreadable, directory
@@ -198,13 +214,13 @@ or empty file throws `identity-token` (`_providers.py:736-781`).
 `:identity-token-fn` is called on every exchange.
 
 Env discovery (`workload-identity-from-env`, `_chain.py:29-73`) returns nil
-unless `ANTHROPIC_FEDERATION_RULE_ID` and `ANTHROPIC_ORGANIZATION_ID` are
-non-empty and `ANTHROPIC_IDENTITY_TOKEN_FILE` is non-empty or
-`ANTHROPIC_IDENTITY_TOKEN` is set (even empty). The file wins over the
-literal; the literal is re-read from the env on every exchange.
-`ANTHROPIC_SERVICE_ACCOUNT_ID` is sent when set (even empty, as in the SDK);
-an empty `ANTHROPIC_WORKSPACE_ID` counts as unset; `ANTHROPIC_SCOPE` is
-ignored. `{:getenv f}` injects the env. Base URL: `:base-url` opt >
+unless `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID` and one of
+`ANTHROPIC_IDENTITY_TOKEN_FILE` and `ANTHROPIC_IDENTITY_TOKEN` are set. The
+file wins over the literal; the literal is re-read from the env on every
+exchange. `ANTHROPIC_SERVICE_ACCOUNT_ID` and `ANTHROPIC_WORKSPACE_ID` are sent
+when set; `ANTHROPIC_SCOPE` is ignored. A blank variable is unset: the SDK
+takes an empty `ANTHROPIC_IDENTITY_TOKEN` as set, which hides the default
+profile behind an exchange that must fail, and sends an empty service account. `{:getenv f}` injects the env. Base URL: `:base-url` opt >
 `ANTHROPIC_BASE_URL` > default; `client` passes its own resolved base URL.
 
 Caching is `tools.agents.token/token-cache` with `:refresh-skew-ms` 120000,
@@ -215,10 +231,13 @@ still-valid token and backs off 5 s (`_cache.py:118-129,158-166`).
 request invalidates the token and re-exchanges once (README, Refreshable
 credentials).
 
-Errors never carry the assertion or an access token. `:body` keeps only
+Errors never carry the assertion or an access token. A 2xx reply that cannot
+be used is described with its length and never quoted (`:body` nil). For any
+other status `:body` keeps only
 `error`, `error_description` and `error_uri` from a JSON object, or the first
 256 chars of any other body (`_workload.py:58-73`); the assertion is also
-replaced wherever it appears (the SDK only truncates). A 401 message carries
+replaced wherever it appears (the SDK only truncates), and so are the refresh
+token and the old access token of a profile. A 401 message carries
 the SDK's federation-rule hint. The `request-id` response header is in
 `:request-id` and the message.
 
@@ -275,7 +294,7 @@ env-filled.
 On POSIX a symlink or any group/other permission bit is refused
 (`_providers.py:369-386`). `type`, if present, must be `oauth_token`.
 `expires_at` must be an integer (or numeric string); ISO 8601 is rejected
-(`_providers.py:59-71`).
+(`_providers.py:59-71`), and so is an `access_token` that no header can carry.
 
 `user_oauth` (`_providers.py:509-617`):
 
@@ -289,17 +308,23 @@ On POSIX a symlink or any group/other permission bit is refused
   `oidc-federation-2026-04-01` flag would route the grant to the jwt-bearer
   handler (`_constants.py:18-28`). No client secret, no `scope`.
 - Response: `access_token` required; `expires_in` defaults to 3600;
-  `refresh_token` replaces the stored one when present (rotation). Non-200
-  is an error.
+  `refresh_token` replaces the stored one when present (rotation); one that is
+  no usable string makes the reply an error and the file stays as it was.
+  Non-200 is an error. A refresh is posted once, also on a 401: the refresh
+  token may be used up by then.
 - Write-back (`_providers.py:447-487,608-615`): the existing file map with
   `version`, `type`, `access_token`, `expires_at` (seconds) and
   `refresh_token` updated, unknown fields kept. A temp file is created
   **0600** in the same directory (parent created 0700 if missing), written,
-  fsynced, then renamed over the target with `ATOMIC_MOVE`. On failure the
+  fsynced, then renamed over the target with `ATOMIC_MOVE`. An
+  interruption of the thread does not stop the write and is handed on
+  afterwards. On failure the
   temp file is removed, the original is untouched, and the call **throws**
   `profile`: the server may already have rotated the refresh token. No file
   lock (the SDK has none): two processes refreshing at once can invalidate
-  each other's refresh token.
+  each other's refresh token. A process killed during the write can leave the
+  temp file, `.<profile>.json.*.tmp` with mode 0600, beside the credentials
+  file; it holds tokens and may be deleted.
 
 `oidc_federation` (`_providers.py:634-680`): the Workload Identity Federation
 exchange above, with `credentials/<profile>.json` as a cross-process cache.
@@ -309,13 +334,15 @@ file is rewritten the same atomic way, but an I/O failure is ignored.
 401 and force (`_cache.py:76-103,177-185`): a 401 on an API request
 invalidates the token and arms a one-shot force flag, so the next fetch skips
 the disk freshness check instead of re-serving the revoked token; one retry
-follows. A 401 from the token endpoint itself is retried once with force.
+follows. A 401 from the token endpoint itself is retried once with force for
+`oidc_federation` only.
 Concurrent callers share one in-flight fetch (`tools.agents.token/token-cache`).
 
 Error timing follows the SDK: a bad name, a missing or malformed **config**
-or a cleartext base URL throws `profile` at `client` construction for steps
-1 and 3 and is swallowed at step 5 (`missing-credentials` if nothing else
-matches). **Credentials** file problems surface on the first request.
+or a cleartext `base_url` in it throws `profile` at `client` construction for
+steps 1 and 3 and is swallowed at step 5 (`missing-credentials` if nothing else
+matches). A cleartext base URL of the client itself (`:base-url` or
+`ANTHROPIC_BASE_URL`) throws `profile` at step 5 too. **Credentials** file problems surface on the first request.
 Errors carry the path, never file contents or tokens; the credentials
 file's JSON parse detail is dropped because it can quote the file.
 
@@ -412,19 +439,20 @@ for those functions' own failures) and `ex-data` `{:type <keyword> :status
 | 429 | `:tools.agents.anthropic.error/rate-limit` |
 | ≥500 | `:tools.agents.anthropic.error/internal-server` |
 | in-stream `error` event with `error.type` `overloaded_error` (`messages-stream` only; other `error.type`s map as in Streaming below) | `:tools.agents.anthropic.error/overloaded` |
-| other non-2xx (e.g. 413, 529) | `:tools.agents.anthropic.error/api-status` |
+| other non-2xx (e.g. 409, 413) | `:tools.agents.anthropic.error/api-status` |
 | no response at all (DNS/refused/TLS/timeout); a timeout adds `:timeout? true` | `:tools.agents.anthropic.error/api-connection` |
 | malformed request/response JSON | `:tools.agents.anthropic.error/json-encode` / `:tools.agents.anthropic.error/json-parse` |
-| empty or non-string message batch id (`tools.agents.anthropic.batches`) or model id (`models-retrieve`), before any request | `:tools.agents.anthropic.error/invalid-argument` |
+| an id that is no string or is `""`, `"."` or `".."` (every function that puts one in the path); two spellings of one field, or a namespaced keyword, in a resource body or query ([vaults](anthropic-vaults.md)). Before any request | `:tools.agents.anthropic.error/invalid-argument` |
 | missing credentials (client construction) | `:tools.agents.anthropic.error/missing-credentials` |
-| profile name invalid; config file missing, malformed or with a cleartext `base_url`; credentials file missing, malformed, a symlink or group/other accessible; refreshed credentials not written back; bad `identity_token` source. `ex-data` `{:type :path}` | `:tools.agents.anthropic.error/profile` |
-| `:credential-source` not a `TokenSource`, or combined with `:api-key`/`:auth-token`/`:profile`; bad `workload-identity-source` options, including a cleartext non-loopback base URL | `:tools.agents.anthropic.error/invalid-credentials` |
+| profile name invalid; config file missing, malformed or with a cleartext `base_url`; credentials file missing, malformed, without a usable `access_token`, a symlink or group/other accessible; refreshed credentials not written back; bad `identity_token` source. `ex-data` `{:type :path}` | `:tools.agents.anthropic.error/profile` |
+| a credential that is blank or that no header can carry; `:credential-source` not a `TokenSource`, or combined with `:api-key`/`:auth-token`/`:profile`; bad `workload-identity-source` options, including a cleartext non-loopback base URL | `:tools.agents.anthropic.error/invalid-credentials` |
 | WIF or profile refresh token endpoint unreachable, non-2xx, or oversized/malformed response; assertion over 16 KiB; `user_oauth` with `client_id` but no `refresh_token`; `oidc_federation` profile without `federation_rule_id`/`organization_id`. `ex-data` `{:type :status :body <redacted> :request-id}` | `:tools.agents.anthropic.error/token-exchange` |
 | WIF identity token file missing, unreadable, a directory or empty; `ANTHROPIC_IDENTITY_TOKEN` removed after discovery. `ex-data` `{:type :path}` | `:tools.agents.anthropic.error/identity-token` |
 | `:max-retries` is not a non-negative integer (client construction) | `:tools.agents.anthropic.error/invalid-max-retries` |
-| `:http` is not a fn, or `:json` not a `{:read :write}` codec map (client construction; `:option` in `ex-data`) | `:tools.agents.anthropic.error/invalid-options` |
+| `:http` is not a fn, `:json` not a `{:read :write}` codec map, `:base-url` blank, no string or with user information, or a timeout not positive or too large (client construction); a base URL no request can go to (at the call). `:option` in `ex-data` | `:tools.agents.anthropic.error/invalid-options` |
+| a request that cannot be built because of a method or a header that is no credential (its name in `:header`, never its value; a credential header is `invalid-credentials`). Not retried, nothing is sent | `:tools.agents.anthropic.error/invalid-request` |
 | `:stream true` requested on `messages-create` (use `messages-stream`) | `:tools.agents.anthropic.error/streaming-unsupported` |
-| stream event before `message_start`, or a delta/stop for an index with no block (`accumulate-event`) | `:tools.agents.anthropic.error/invalid-response` |
+| 2xx body that is JSON but no object where the function needs one (`request!` returns whatever was decoded unless it is given `:object? true`); a list page whose `data` is no list, or a repeated page cursor (`*-list-all`); stream events that break the protocol (`accumulate-event`, see Accumulating below) | `:tools.agents.anthropic.error/invalid-response` |
 | response has no `"content"` array | `:tools.agents.anthropic.error/invalid-response` |
 | no `"text"` blocks in `"content"` | `:tools.agents.anthropic.error/no-text-content` |
 | `"text"` content block has a non-string `"text"` value | `:tools.agents.anthropic.error/invalid-content-shape` |
@@ -838,7 +866,8 @@ is re-requested by the caller.
 retry policy (`request-with-retries!`: 408/409/429/5xx incl. 529, connection
 failures, `Retry-After`, `:max-retries`, `*sleep-fn*`), with headers rebuilt
 per attempt; a `:credential-source` client's first 401 invalidates the token
-and retries once outside `:max-retries`. The SDK also retries only the
+and retries once outside `:max-retries`. An error body is part of the opening exchange and
+has to arrive within `:timeout-ms`. The SDK also retries only the
 request, before its iterator starts. Nothing is retried once a 2xx body is
 being read.
 
@@ -878,15 +907,16 @@ the result is `=` to the non-streamed Message and
 |---|---|---|
 | `message_start` | the message, `content` a vector | same |
 | content/message event before `message_start` | throws `invalid-response` | same (`RuntimeError`); `ping`/unknown before it are ignored, since the SDK never passes them in |
-| `content_block_start` | block assoc'ed at `index` | the SDK appends and ignores `index` |
+| `content_block_start` | the block appended; an `index` that is not the next one (a gap, or a block already started) throws `invalid-response` | the SDK appends and ignores `index` |
+| delta or stop for a block not started, `content`, `usage`, `delta` or `content_block` of the wrong shape | throws `invalid-response` | untyped errors |
 | `text_delta` | appends `text` on a `text` block | same |
 | `citations_delta` | conjs `citation` onto `citations` (created when absent or null) on a `text` block | same |
 | `thinking_delta` | appends `thinking` on a `thinking` block | same |
 | `signature_delta` | sets `signature` on a `thinking` block | same |
 | `input_json_delta` | appends `partial_json` to a per-index buffer on `tool_use`/`server_tool_use` (`TRACKS_TOOL_INPUT`) | the SDK parses the buffer on every delta in jiter partial mode, so its `input` is a live snapshot |
 | `content_block_stop` | a tool block with a non-empty buffer gets `input` = the parsed buffer; an empty buffer keeps the start `input` (`{}`); invalid JSON throws `json-parse` with the buffer as `:body` | the SDK raises `ValueError` on invalid JSON at the delta; for a truncated `tool_use` it keeps the partial snapshot, here `input` stays `{}` |
-| `message_delta` | `stop_reason`/`stop_sequence`/`stop_details` overwritten; `container` when non-nil; `usage.output_tokens` overwritten; `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `server_tool_use`, `output_tokens_details` overwritten only when non-nil | same, except a `stop_details` absent on both sides stays absent instead of becoming `null` |
-| `message_stop` | marks complete | no flag in the SDK |
+| `message_delta` | `stop_reason`/`stop_sequence`/`stop_details` overwritten when present; `container` and the counts in `usage` (`output_tokens`, `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `server_tool_use`, `output_tokens_details`) when non-nil; what the event leaves out keeps its value | the SDK sets the three `stop_*` fields and `output_tokens` to `None` when the event leaves them out |
+| `message_stop` | marks complete; later events are ignored | no flag in the SDK |
 | `error` | throws, typed as above | unreachable in the SDK (its stream raises first) |
 | `ping`, unknown event or delta types | ignored | same |
 | `text` block stop with `output_format` | not implemented | the SDK sets `parsed_output` |
@@ -986,6 +1016,26 @@ bytes intact, malformed refresh responses writing nothing, credentials-file
 refusals (0644, symlink, bad JSON, ISO `expires_at`) without leaking
 tokens, and `oidc_federation` profiles with the 30 s disk cache and
 best-effort write-back.
+
+Shared helpers are in `test/tools/agents/anthropic/support.cljc`; these suites
+use an injected `:http` fn or temporary directories, most of them as tables:
+
+- `secrets_test.cljc` — no key, token or assertion in a message, `ex-data` or
+  cause, for credentials no header can carry, URLs with user information and
+  unusable token replies.
+- `token_faults_test.cljc` — sources that fail, refreshes and exchanges that
+  must not be repeated, lifetimes out of range.
+- `environment_test.cljc` — blank variables and options, base URLs.
+- `responses_test.cljc` — bodies that are no object, repeated and mixed-case
+  headers, ids, `request-id`.
+- `accumulate_test.cljc` — event sequences that break the protocol, and what a
+  `message_delta` leaves out.
+- `wire_test.cljc` — what one call sends, how often each status is tried, and
+  what stops a retry: a request that cannot be built, an interruption.
+- `simulation_test.cljc` — random cases against models of a streamed message, a
+  resumed session, the credential chain and token refreshes. The seeds are
+  fixed; `SIM_SEED` and `SIM_COUNT` change the first seed and the number of
+  cases per model, and a failure prints its seed and the shrunk case.
 
 `test/tools/agents/anthropic/stream_test.cljc` — `messages-stream` against
 the streaming mock servers on OS-assigned ports: request line, body

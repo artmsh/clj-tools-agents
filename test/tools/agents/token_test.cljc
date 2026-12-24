@@ -198,3 +198,22 @@
       (token/token! c)
       (reset! now 0)
       (is (= "t1" (token/token! c))))))
+
+(deftest a-token-already-expired-when-fetched-is-returned-once
+  (let [calls (atom 0)
+        c     (token/token-cache {:fetch! (counting-fetch calls (constantly 999)) :now-ms (constantly 1000)})]
+    (is (= ["t1" "t2" "t3"] (repeatedly 3 #(token/token! c))))))
+
+(deftest invalidate-during-a-fetch-leaves-its-waiters-alone
+  (let [calls (atom 0) started (promise) release (promise)
+        c     (token/token-cache {:fetch! (fn []
+                                            (let [n (swap! calls inc)]
+                                              (when (= n 1) (deliver started true) (deref release 10000 nil))
+                                              {:token (str "t" n) :expires-at nil}))})
+        futs  (doall (repeatedly 8 #(future (token/token! c))))]
+    (is (true? (deref started 10000 :timeout)))
+    (Thread/sleep 100) ; lets the others reach the wait; passes without it too
+    (token/invalidate! c "t0")
+    (deliver release true)
+    (is (= (repeat 8 "t1") (map #(deref % 10000 :timeout) futs)))
+    (is (= 1 @calls))))

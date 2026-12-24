@@ -65,7 +65,11 @@ contents=...)` puts the model in the **URL path**:
 exactly this reason — `request` never carries a `"model"` key. A bare model
 id like `"gemini-2.5-flash"` gets `"models/"` prepended automatically; a
 `model` already prefixed with `"models/"` or `"tunedModels/"` (e.g. a tuned
-model id) is used verbatim.
+model id) keeps its prefix. The rest is percent-encoded, so a `/`, `#` or `%` in
+it cannot address another endpoint. A name python-genai's `t_model` refuses
+(empty, or with `..`, `?` or `&`), a prefix or `.` alone, and a value that is no
+string throw `:tools.agents.gemini/invalid-request` before any I/O, in every
+function that takes a model.
 
 ## Design notes
 
@@ -84,10 +88,10 @@ model id) is used verbatim.
 | `HttpOptions(base_url=..., api_version=...)` | `:base-url` (default `https://generativelanguage.googleapis.com`), `:api-version` (default `"v1beta"`) | Kept as two separate client fields, joined at request time, rather than one pre-concatenated base-url string — see `client`'s docstring. |
 | `client.models.generate_content_stream(model=model, contents=..., config=request)` | `(generate-content-stream client model request)` | Same `{model}:streamGenerateContent?alt=sse` path. Returns a single-use reducible of chunk maps instead of a generator; `accumulate-stream` joins them (python-genai has no joiner). See Streaming below. |
 | tenacity-backed automatic retries, `_RETRY_ATTEMPTS = 5` | `:max-retries` client opt, default 4 | Implemented — see Retries below. |
-| `HttpOptions(timeout=ms)`, default `None` (no timeout at all: httpx `timeout=None`, `_api_client.py`) | `:timeout-ms` (default 600000) and `:connect-timeout-ms` (default 5000) client opts; nil disables either; `(assoc client :timeout-ms n)` per call | **Diverges on purpose:** python-genai has no default timeout, so a stalled server hangs it forever; this library uses openai-python's and anthropic-sdk-python's 600 s / 5 s for every client. `generate-content`/`count-tokens`: a deadline on the whole response; `generate-content-stream`: on the response headers only, the body is never timed. The SDK's `X-Server-Timeout` header (sent only for a user-set timeout) is not sent. A timeout is `:api-connection-error` with `:timeout? true`, retried like any transport failure. |
+| `HttpOptions(timeout=ms)`, default `None` (no timeout at all: httpx `timeout=None`, `_api_client.py`) | `:timeout-ms` (default 600000) and `:connect-timeout-ms` (default 5000) client opts; nil disables either; `(assoc client :timeout-ms n)` per call | **Diverges on purpose:** python-genai has no default timeout, so a stalled server hangs it forever; this library uses openai-python's and anthropic-sdk-python's 600 s / 5 s for every client. `generate-content`/`count-tokens`: a deadline on the whole response; `generate-content-stream`: on the response headers and on the body of a non-2xx answer; the body of a 2xx stream is never timed. The SDK's `X-Server-Timeout` header (sent only for a user-set timeout) is not sent. A timeout is `:api-connection-error` with `:timeout? true`, retried like any transport failure. |
 | *(no SDK equivalent)* | `:json` client opt | A `{:read :write}` codec for request bodies, responses, error bodies and stream chunks; its exceptions become `:json-parse-error`/`:json-encode-error` with the cause kept. See README, Bring your own HTTP client / JSON codec. |
 | `HttpOptions(httpx_client=...)` | `:http` client opt | A request fn with `tools.agents.http/request!`'s contract, used for every exchange, streaming included. See README, Bring your own HTTP client. |
-| `client.models.list(config={"page_size": n, "page_token": t})` / `client.models.get(model=...)` | `(models-list client params)` (+ `models-list-all`), `(models-get client model)` | `GET {api-version}/models` with `params` (`"pageSize"`, `"pageToken"`) as the query, verbatim; returns the page `{"models" [...] "nextPageToken" t}` verbatim. `models-list-all` is a lazy seq over every page (the SDK's `Pager`), following `nextPageToken` until it is absent or empty. Base models only: the SDK's `query_base=False` (`tunedModels` listing) is not ported. `GET {api-version}/models/{model}` normalizes `model` with the same `models/`/`tunedModels/` prefixing as `generate-content`, then path-encodes the rest (`tools.agents.http/encode-path-segment`). An empty or non-string model throws `:tools.agents.gemini/invalid-request` before any I/O. Same retries and error typing as `generate-content`. |
+| `client.models.list(config={"page_size": n, "page_token": t})` / `client.models.get(model=...)` | `(models-list client params)` (+ `models-list-all`), `(models-get client model)` | `GET {api-version}/models` with `params` (`"pageSize"`, `"pageToken"`) as the query, verbatim; returns the page `{"models" [...] "nextPageToken" t}` verbatim. `models-list-all` is a lazy seq over every page (the SDK's `Pager`), following `nextPageToken` until it is absent or empty, also past a page without models. A token that comes back after it was followed, and a page of another shape, throw `:tools.agents.gemini/json-parse-error`. Base models only: the SDK's `query_base=False` (`tunedModels` listing) is not ported. `GET {api-version}/models/{model}` normalizes `model` with the same `models/`/`tunedModels/` prefixing, encoding and refusals as `generate-content` (see above). Same retries and error typing as `generate-content`. |
 | `client.chats.create(...)` (multi-turn chat session object) | *(not implemented)* | A stateful wrapper over `generate_content` with local history bookkeeping; `add-user-message`/`add-model-message` below give the same history-building ergonomics without the stateful object. |
 | `client.files.*` / `.caches.*` / `.tunings.*` / `.batches.*` / `.live.*` (Live API) / embeddings / image & video generation | *(not implemented)* | Only `generateContent`/`streamGenerateContent`/`countTokens` and `models.list`/`models.get` are in scope for this port. `send-json!` is the shared transport (any method, `:query`, optional JSON body), so adding another resource is a small change. |
 | Vertex AI mode (`vertexai=True`, ADC/service-account credentials, `us-central1`-style locations) | *(not implemented)* | This library only targets the Gemini Developer API (API-key auth against `generativelanguage.googleapis.com`), not the separate Vertex AI code path python-genai also supports. |
@@ -95,7 +99,8 @@ model id) is used verbatim.
 ### Credential resolution & headers (confirmed from python-genai source)
 
 Precedence, first match wins: explicit `:api-key` → `GOOGLE_API_KEY` env var
-→ `GEMINI_API_KEY` env var → throw. An explicit `:credential-source` (a
+→ `GEMINI_API_KEY` env var → throw. A blank variable counts as unset; a blank
+`:api-key` or `:base-url` option is refused. An explicit `:credential-source` (a
 `tools.agents.token/TokenSource`, e.g. an OAuth access-token cache) replaces
 this chain: its token is fetched before every attempt and sent as
 `Authorization: Bearer <token>` **instead of** `x-goog-api-key`; combining it
@@ -108,7 +113,11 @@ once outside `:max-retries`. See README, Refreshable credentials.
 - `:base-url` defaults to `https://generativelanguage.googleapis.com` (also
   resolvable from `GOOGLE_GEMINI_BASE_URL` — this library's own env-var
   convention, matching how `tools.agents.openai` resolves `OPENAI_BASE_URL`;
-  python-genai itself has no base-url env var).
+  python-genai itself has no base-url env var). One with user information
+  (`https://user:password@host`) is refused.
+- A key or token that cannot be a header value (a line break at its end, for
+  example) throws `invalid-credentials`, for a key when the client is built, for
+  a token before each attempt. The message never shows it.
 - `:api-version` defaults to `"v1beta"` — python-genai's own default for the
   Gemini Developer API (Vertex AI mode defaults to `"v1"` instead; not
   relevant here, see the parity table's Vertex AI row).
@@ -141,11 +150,14 @@ Non-status error types:
 
 | Condition | `:type` |
 |---|---|
-| malformed request/response JSON | `:tools.agents.gemini/json-encode-error` / `:tools.agents.gemini/json-parse-error` |
+| malformed request/response JSON; a page (`models-list-all`) or chunk (`accumulate-chunk`) of another shape | `:tools.agents.gemini/json-encode-error` / `:tools.agents.gemini/json-parse-error` |
 | missing credentials (client construction or a hand-built client map) | `:tools.agents.gemini/missing-credentials` |
-| `:credential-source` not a `TokenSource`, or combined with `:api-key` | `:tools.agents.gemini/invalid-credentials` |
-| `:http` is not a fn, or `:json` not a `{:read :write}` codec map (client construction; `:option` in `ex-data`) | `:tools.agents.gemini/invalid-options` |
-| empty or non-string model name (`models-get`, before any I/O) | `:tools.agents.gemini/invalid-request` |
+| `:credential-source` not a `TokenSource`, or combined with `:api-key`; a key or token that is blank or cannot be sent in a header | `:tools.agents.gemini/invalid-credentials` |
+| `:http` is not a fn, `:json` not a `{:read :write}` codec map, `:base-url` blank, with user information or no URL, a timeout that is not nil or a positive number, `:max-retries` NaN, infinite or beyond a long (`:option` in `ex-data`) | `:tools.agents.gemini/invalid-options` |
+| a model name that cannot be part of the path (every function that takes one) | `:tools.agents.gemini/invalid-request` |
+
+None of these is retried, and all are thrown before any I/O, except the parse
+error.
 
 Unlike the two siblings, `output-text` never throws — see the next section.
 
@@ -194,7 +206,11 @@ initial call, so 4 *retries*).
 - **401.** Retried once, immediately and outside `:max-retries`, only for a
   `:credential-source` client; a static key's 401 is never retried.
 - **What is not retried.** Any other 4xx; a malformed JSON body on an
-  otherwise-successful 2xx; this library's own typed errors.
+  otherwise-successful 2xx; this library's own typed errors; an interruption,
+  which propagates as `InterruptedException`.
+- **`:max-retries`.** A negative number counts as 0, a fraction is truncated,
+  and anything but a number is the default. NaN, an infinity or a number beyond
+  a long throws `invalid-options`, also when `assoc`ed onto the client.
 - **How long it waits.** `tenacity.wait_exponential_jitter(initial=1.0,
   max=60.0, exp_base=2, jitter=1)`'s documented formula: `delay = min(max,
   initial * exp_base^n + random.uniform(0, jitter))`, where `n` is
@@ -313,7 +329,7 @@ behind its streamed `response.resolve()`:
 
 An error chunk passed to `accumulate-chunk` throws the same typed ex-info as
 the stream does, so a fixture reduced without the transport cannot swallow
-it.
+it. A chunk that is no JSON object throws `json-parse-error`.
 
 ### JSON: a small hand-rolled codec, not a dependency
 
@@ -389,12 +405,6 @@ Every mock server binds port `0` and the tests read the OS-assigned port back.
 The tests that deliberately start *no* server (missing credentials and the
 connection-failure tests) dial `tools.agents.test-support/closed-port`: a port
 bound to `0`, read, and closed.
-
-A couple of client-construction tests read the real environment (they assert
-the behavior that applies when `GOOGLE_API_KEY`/`GEMINI_API_KEY` are unset),
-so run the suite in a shell where those are not exported.
-`resolve-credentials` takes an injected `getenv-fn` precisely so the
-precedence rules themselves can be tested without touching the environment.
 
 ### Running the tests
 

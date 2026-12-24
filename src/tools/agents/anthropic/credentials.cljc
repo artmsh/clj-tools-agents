@@ -52,12 +52,12 @@
    No assertion, access token or refresh token ever appears in an error
    message or ex-data.
 
-   Depends on tools.agents.http and tools.agents.json only, never on
-   tools.agents.anthropic (which requires this namespace)."
+   Never depends on tools.agents.anthropic (which requires this namespace)."
   (:require [clojure.string :as str]
             [tools.agents.http :as http]
             [tools.agents.json :as json]
-            [tools.agents.token :as token])
+            [tools.agents.token :as token]
+            [tools.agents.validate :as validate])
   (:import [java.nio.file CopyOption FileSystems Files LinkOption OpenOption
             StandardCopyOption StandardOpenOption]
            [java.nio.file.attribute FileAttribute PosixFilePermission PosixFilePermissions]
@@ -166,27 +166,31 @@
                     :body       body
                     :request-id request-id}))))
 
+(defn- unusable-reply!
+  "A 2xx answer of the token endpoint that gives no token. It may hold one
+   all the same, so the error says what is wrong and how long the reply was,
+   and never quotes it, not even in part."
+  [problem status request-id ^bytes bs]
+  (exchange-error! (str problem " (status " status ", " (alength bs) " bytes).")
+                   {:status status :request-id request-id}))
+
 ;; ---------------------------------------------------------------------------
 ;; Base URL (_constants.py:116-132 _require_https)
 ;; ---------------------------------------------------------------------------
 
-(defn- https-or-loopback? [url]
-  (let [lowered (str/lower-case (str url))]
-    (or (str/starts-with? lowered "https://")
-        (str/starts-with? lowered "http://localhost")
-        (str/starts-with? lowered "http://127.0.0.1")
-        (str/starts-with? lowered "http://[::1]"))))
-
-(defn- cleartext-message [field url]
-  (str field " must use https (got " (pr-str url) "); the token-exchange "
-       "endpoint carries secret material and cannot be used over cleartext HTTP."))
+(defn- insecure-url-message
+  "nil when a secret may be sent to url: https, or http to a loopback host
+   (localhost, 127.0.0.0/8 or ::1, by the PARSED host), and no user
+   information in it. Else the message for field. The URL is not shown, it
+   may hold a password."
+  [field url]
+  (when-let [problem (validate/secure-url-problem url)]
+    (str field " " problem "; the token-exchange endpoint carries secret material.")))
 
 (defn- require-https!
-  "The token POST carries the assertion, so only https:// or a loopback
-   http:// URL is accepted."
+  "The token POST carries the assertion, see insecure-url-message."
   [url]
-  (when-not (https-or-loopback? url)
-    (invalid-options! (cleartext-message "base-url" url))))
+  (some-> (insecure-url-message "base-url" url) invalid-options!))
 
 (defn- strip-trailing-slashes [s]
   (str/replace s #"/+$" ""))
@@ -230,14 +234,20 @@
 ;; The exchange (_workload.py:249-364 WorkloadIdentityCredentials.__call__)
 ;; ---------------------------------------------------------------------------
 
+(def ^:private max-seconds
+  "No expiry is further away than this (about 30 million years), and in
+   milliseconds, added to the clock, it still fits a long."
+  1000000000000000)
+
 (defn- parse-expires-in
-  "Python's int(x) on a JSON number or numeric string; nil when unparseable."
+  "Python's int(x) on a JSON number or numeric string; nil when unparseable
+   or out of range."
   [v]
-  (cond
-    (integer? v) (long v)
-    (and (number? v) (not (ratio? v))) (long v)
-    (string? v) (try (Long/parseLong (str/trim v)) (catch Exception _ nil))
-    :else nil))
+  (let [n (cond
+            (string? v) (parse-long (str/trim v))
+            (number? v) v)]
+    (when (and n (<= (- max-seconds) n max-seconds))
+      (long n))))
 
 (defn- json-type-name [v]
   (cond (vector? v) "list" (string? v) "str" (number? v) "number"
@@ -294,6 +304,7 @@
                             :as         :bytes
                             :timeout-ms timeout-ms})
                   (catch Exception e
+                    (when-let [stop (http/interruption e)] (throw stop))
                     ;; The class name only: a transport message never
                     ;; carries the body, but a custom http-fn's might.
                     (exchange-error! (str "failed to reach token endpoint " url ": "
@@ -324,26 +335,22 @@
                                 (when hint (str " " hint)))
                            {:status status :body redacted :request-id request-id})))
       (when (:invalid parsed)
-        (let [redacted (redact-body text secrets)]
-          (exchange-error! (str "token endpoint returned non-JSON response (status " status "): "
-                                (pr-str redacted))
-                           {:status status :body redacted :request-id request-id})))
+        (unusable-reply! "token endpoint returned non-JSON response" status request-id bs))
       (let [data (:ok parsed)]
         (when-not (map? data)
-          (exchange-error! (str "token endpoint returned a JSON " (json-type-name data) " (status " status
-                                "); expected an object.")
-                           {:status status :request-id request-id}))
+          (unusable-reply! (str "token endpoint returned a JSON " (json-type-name data) ", expected an object")
+                           status request-id bs))
         (let [token-type (get data "token_type")]
           (when (and (some? token-type) (not= "bearer" (str/lower-case (str token-type))))
-            (exchange-error! (str "token endpoint returned unsupported token_type "
-                                  (pr-str (scrub (str token-type) secrets)) " (expected 'Bearer').")
-                             {:status status :body (redact-body data secrets) :request-id request-id})))
+            (unusable-reply! "token endpoint returned unsupported token_type (expected 'Bearer')"
+                             status request-id bs)))
         (let [tok        (get data "access_token")
               expires-in (parse-expires-in (get data "expires_in"))]
-          (when-not (and (string? tok) (seq tok) (some? expires-in))
-            (exchange-error! "token endpoint response missing required fields (access_token / expires_in)."
-                             {:status status :body (redact-body data (conj secrets tok))
-                              :request-id request-id}))
+          (when-not (and (contains? data "access_token") (some? expires-in))
+            (unusable-reply! "token endpoint response missing required fields (access_token / expires_in)"
+                             status request-id bs))
+          (when-let [problem (validate/credential-problem tok)]
+            (unusable-reply! (str "token endpoint returned an access_token that " problem) status request-id bs))
           {:token tok :expires-at (+ (now-ms) (* 1000 expires-in))})))))
 
 ;; ---------------------------------------------------------------------------
@@ -351,6 +358,12 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- non-blank-string? [x] (and (string? x) (not (str/blank? x))))
+
+(defn- non-blank
+  "s when it is a String with text in it, else nil: a blank environment
+   variable is unset."
+  [s]
+  (when (non-blank-string? s) s))
 
 (defn workload-identity-source
   "A tools.agents.token/token-cache TokenSource whose fetch! runs a
@@ -425,14 +438,14 @@
    nil when WIF is not configured (_chain.py:29-73
    _build_federation_result).
 
-   Configured means ANTHROPIC_FEDERATION_RULE_ID and
-   ANTHROPIC_ORGANIZATION_ID are non-empty AND either
-   ANTHROPIC_IDENTITY_TOKEN_FILE is non-empty or ANTHROPIC_IDENTITY_TOKEN is
-   set (even empty). The file wins over the literal. The literal is read
-   through getenv on every exchange, so a rotated value is picked up.
-   Optional: ANTHROPIC_SERVICE_ACCOUNT_ID (sent when set, even empty, as in
-   the SDK), ANTHROPIC_WORKSPACE_ID (empty means unset), ANTHROPIC_SCOPE
-   (ignored, see workload-identity-source).
+   Configured means ANTHROPIC_FEDERATION_RULE_ID,
+   ANTHROPIC_ORGANIZATION_ID and either ANTHROPIC_IDENTITY_TOKEN_FILE or
+   ANTHROPIC_IDENTITY_TOKEN are set; a blank variable is unset (the SDK
+   takes an empty ANTHROPIC_IDENTITY_TOKEN as set). The file wins over the
+   literal. The literal is read through getenv on every exchange, so a
+   rotated value is picked up. Optional: ANTHROPIC_SERVICE_ACCOUNT_ID,
+   ANTHROPIC_WORKSPACE_ID, ANTHROPIC_SCOPE (ignored, see
+   workload-identity-source).
 
    opts (all optional):
      :getenv    (fn [name] value-or-nil), default System/getenv. Tests pass
@@ -447,25 +460,23 @@
    client's chain checks those first."
   ([] (workload-identity-from-env {}))
   ([{:keys [getenv base-url] :or {getenv #(System/getenv ^String %)} :as opts}]
-   (let [rule-id    (getenv env-federation-rule-id)
-         org-id     (getenv env-organization-id)
-         token-file (getenv env-identity-token-file)
-         token-file (when (seq token-file) token-file)
-         literal?   (some? (getenv env-identity-token))]
-     (when (and (seq rule-id) (seq org-id) (or token-file literal?))
+   (let [env        #(non-blank (getenv %))
+         rule-id    (env env-federation-rule-id)
+         org-id     (env env-organization-id)
+         token-file (env env-identity-token-file)]
+     (when (and rule-id org-id (or token-file (env env-identity-token)))
        (workload-identity-source
         (merge (select-keys opts [:http-fn :timeout-ms :refresh-skew-ms :now-ms])
                {:federation-rule-id rule-id
                 :organization-id    org-id
-                :service-account-id (getenv env-service-account-id)
-                :workspace-id       (let [w (getenv env-workspace-id)] (when (seq w) w))
-                :base-url           (or base-url (let [b (getenv env-base-url)] (when (seq b) b))
-                                        default-base-url)}
+                :service-account-id (env env-service-account-id)
+                :workspace-id       (env env-workspace-id)
+                :base-url           (or base-url (env env-base-url) default-base-url)}
                (if token-file
                  {:identity-token-file token-file}
                  {:identity-token-fn
                   (fn []
-                    (or (getenv env-identity-token)
+                    (or (env env-identity-token)
                         (identity-token-error!
                          (str env-identity-token " is not set; the workload-identity chain selected "
                               "this provider at construction time but the env var is no longer present.")
@@ -533,8 +544,6 @@
            (and (coll? v) (empty? v))
            (and (number? v) (zero? v)))))
 
-(defn- non-empty [s] (when (and (string? s) (seq s)) s))
-
 (defn- default-getenv [k] (System/getenv ^String k))
 (defn- default-home [] (System/getProperty "user.home"))
 (defn- default-now-ms [] (System/currentTimeMillis))
@@ -563,10 +572,10 @@
   ([] (config-dir {}))
   ([{:keys [getenv home] :or {getenv default-getenv}}]
    (let [home (str (or home (default-home)))]
-     (if-let [env (non-empty (getenv env-config-dir))]
+     (if-let [env (non-blank (getenv env-config-dir))]
        env
        (if (windows?)
-         (str (java.io.File. (str (or (non-empty (getenv "APPDATA"))
+         (str (java.io.File. (str (or (non-blank (getenv "APPDATA"))
                                       (java.io.File. (java.io.File. home "AppData") "Roaming")))
                              "Anthropic"))
          (str (java.io.File. (java.io.File. home ".config") "anthropic")))))))
@@ -593,7 +602,7 @@
   "Trimmed <config-dir>/active_config; nil when missing, unreadable or empty
    (_constants.py:88-95)."
   [dir]
-  (try (non-empty (str/trim (slurp (java.io.File. (str dir) "active_config") :encoding "UTF-8")))
+  (try (non-blank (str/trim (slurp (java.io.File. (str dir) "active_config") :encoding "UTF-8")))
        (catch Exception _ nil)))
 
 (defn active-profile
@@ -605,7 +614,7 @@
    directory."
   ([] (active-profile {}))
   ([{:keys [getenv] :or {getenv default-getenv} :as opts}]
-   (if-let [env (non-empty (getenv env-profile))]
+   (if-let [env (non-blank (getenv env-profile))]
      (validate-profile-name! env env-profile)
      (if-let [pointer (read-active-config-pointer (or (:config-dir opts) (config-dir opts)))]
        (validate-profile-name! pointer "active_config pointer file")
@@ -642,7 +651,7 @@
    credentials_path are never env-filled."
   [config getenv]
   (let [fill   (fn [m k env-var]
-                 (if-let [v (and (not (truthy? (get m k))) (non-empty (getenv env-var)))]
+                 (if-let [v (and (not (truthy? (get m k))) (non-blank (getenv env-var)))]
                    (assoc m k v)
                    m))
         config (-> config
@@ -656,7 +665,7 @@
                                 (fill "federation_rule_id" env-federation-rule-id)
                                 (fill "service_account_id" env-service-account-id)
                                 (fill "scope" env-scope))
-                       file (non-empty (getenv env-identity-token-file))]
+                       file (non-blank (getenv env-identity-token-file))]
                    (if (and (not (truthy? (get auth "identity_token"))) file)
                      (assoc auth "identity_token" {"source" "file" "path" file})
                      auth))
@@ -738,10 +747,27 @@
                         f))
       (let [actual (get parsed "type")]
         (when (and (some? actual) (not= actual credentials-file-type))
-          (profile-error! (str "credentials file has type " (pr-str (str actual)) "; expected "
+          ;; The value is not shown: a token pasted into the wrong field.
+          (profile-error! (str "Credentials file at " f " has an unexpected 'type'; expected "
                                (pr-str credentials-file-type) " for authentication.type " (pr-str auth-type))
                           f)))
       parsed)))
+
+(defn- uninterrupted
+  "(f), channel I/O, run to its end: an interruption would close the channel,
+   so f runs on a daemon thread of its own. Interruptions of the caller while
+   it waits, or from before, are handed on to it afterwards."
+  [f]
+  (let [result (promise)
+        _      (doto (Thread. (fn [] (deliver result (try {:value (f)} (catch Throwable e {:error e})))))
+                 (.setDaemon true)
+                 (.start))
+        before (Thread/interrupted)]
+    (loop [meanwhile false]
+      (if-let [{:keys [value error]} (try @result (catch InterruptedException _ nil))]
+        (do (when (or before meanwhile) (.interrupt (Thread/currentThread)))
+            (if error (throw error) value))
+        (recur true)))))
 
 (defn- write-credentials!
   "Atomic replace of the credentials file (_providers.py:447-487): parent
@@ -749,8 +775,9 @@
    0600 in the SAME directory (no window at a wider mode), written and
    fsynced, then renamed over the target with ATOMIC_MOVE. On any failure
    the temp file is deleted and the original is untouched. Throws the
-   underlying IOException. Not done: the SDK's best-effort fsync of the
-   parent directory (no portable JVM API)."
+   underlying IOException. An interruption does not stop it: the server has
+   already replaced the refresh token this file still holds. Not done: the
+   SDK's best-effort fsync of the parent directory (no portable JVM API)."
   [^java.io.File f data]
   (let [bs     (.getBytes ^String ((:write json-codec) data) "UTF-8")
         p      (.toAbsolutePath (.toPath f))
@@ -763,15 +790,27 @@
     (Files/createDirectories parent (attrs "rwx------"))
     (let [tmp (Files/createTempFile parent (str "." (.getFileName p) ".") ".tmp" (attrs "rw-------"))]
       (try
-        (with-open [ch (FileChannel/open tmp (into-array OpenOption [StandardOpenOption/WRITE]))]
-          (let [buf (java.nio.ByteBuffer/wrap bs)]
-            (while (.hasRemaining buf) (.write ch buf)))
-          (.force ch true))
+        (uninterrupted
+         #(with-open [ch (FileChannel/open tmp (into-array OpenOption [StandardOpenOption/WRITE
+                                                                       StandardOpenOption/TRUNCATE_EXISTING]))]
+            (let [buf (java.nio.ByteBuffer/wrap bs)]
+              (while (.hasRemaining buf) (.write ch buf)))
+            (.force ch true)))
         (Files/move tmp p (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE
                                                   StandardCopyOption/REPLACE_EXISTING]))
         (catch Throwable e
           (try (Files/deleteIfExists tmp) (catch Exception _ nil))
           (throw e))))))
+
+(defn- stored-access-token!
+  "The file's access_token, or a profile error saying what is wrong with it."
+  [creds f]
+  (let [access (get creds "access_token")]
+    (when-not (truthy? access)
+      (profile-error! (str "Credentials file at " f " is missing 'access_token'.") f))
+    (when-let [problem (validate/credential-problem access)]
+      (profile-error! (str "Credentials file at " f " has an 'access_token' that " problem ".") f))
+    access))
 
 (defn- coerce-expires-at
   "_providers.py:59-71: nil stays nil (no expiry); otherwise Python int()
@@ -779,8 +818,8 @@
   [v ^java.io.File f]
   (when (some? v)
     (or (when-not (boolean? v) (parse-expires-in v))
-        (profile-error! (str "credentials file at " f " has invalid 'expires_at' " (pr-str v)
-                             "; expected an integer Unix timestamp in seconds. ISO8601 is not parsed.")
+        (profile-error! (str "Credentials file at " f " has an invalid 'expires_at' (a JSON " (json-type-name v)
+                             "); expected an integer Unix timestamp in seconds. ISO8601 is not parsed.")
                         f))))
 
 ;; ---------------------------------------------------------------------------
@@ -790,10 +829,10 @@
 (defn- refresh-access-token!
   "One refresh_token POST. Returns {:token :expires-at-s :refresh-token}
    where :refresh-token is the rotated one when the response carries it,
-   else the one sent."
-  [{:keys [base-url refresh-token client-id http-fn timeout-ms now-ms]}]
+   else the one sent. old-access-token is only scrubbed from errors."
+  [{:keys [base-url refresh-token old-access-token client-id http-fn timeout-ms now-ms]}]
   (let [url     (str base-url token-endpoint)
-        secrets [refresh-token]
+        secrets [refresh-token old-access-token]
         resp    (try
                   (http-fn {:method     :post
                             :url        url
@@ -805,6 +844,7 @@
                             :as         :bytes
                             :timeout-ms timeout-ms})
                   (catch Exception e
+                    (when-let [stop (http/interruption e)] (throw stop))
                     (exchange-error! (str "user_oauth refresh failed to reach token endpoint " url ": "
                                           (.getName (class e))
                                           (when-let [m (ex-message e)] (str ": " (scrub m secrets)))))))
@@ -824,27 +864,28 @@
           (exchange-error! (str "user_oauth refresh failed (HTTP " status "): " (pr-str redacted))
                            {:status status :body redacted :request-id request-id})))
       (when (:invalid parsed)
-        (exchange-error! (str "user_oauth refresh returned a non-JSON response (status " status ").")
-                         {:status status :request-id request-id}))
+        (unusable-reply! "user_oauth refresh returned a non-JSON response" status request-id bs))
       (let [data (:ok parsed)]
         (when-not (map? data)
-          (exchange-error! (str "user_oauth refresh returned a JSON " (json-type-name data) " (status " status
-                                "); expected an object.")
-                           {:status status :request-id request-id}))
+          (unusable-reply! (str "user_oauth refresh returned a JSON " (json-type-name data) ", expected an object")
+                           status request-id bs))
         (let [access (get data "access_token")
               raw-in (get data "expires_in" default-refresh-expires-in)
               exp-in (when-not (boolean? raw-in) (parse-expires-in raw-in))]
-          (when-not (and (string? access) (seq access))
-            (exchange-error! "user_oauth refresh response missing 'access_token'"
-                             {:status status :request-id request-id}))
+          (when-not (contains? data "access_token")
+            (unusable-reply! "user_oauth refresh response missing 'access_token'" status request-id bs))
+          (when-let [problem (validate/credential-problem access)]
+            (unusable-reply! (str "user_oauth refresh returned an access_token that " problem) status request-id bs))
           (when-not exp-in
-            (exchange-error! (str "user_oauth refresh response has invalid 'expires_in' "
-                                  (scrub (pr-str raw-in) (conj secrets access))
-                                  "; expected an integer number of seconds.")
-                             {:status status :request-id request-id}))
-          {:token         access
-           :expires-at-s  (+ (quot (now-ms) 1000) exp-in)
-           :refresh-token (let [r (get data "refresh_token")] (if (truthy? r) r refresh-token))})))))
+            (unusable-reply! "user_oauth refresh response has invalid 'expires_in', expected an integer number of seconds"
+                             status request-id bs))
+          (let [rotated (get data "refresh_token")]
+            (when (and (truthy? rotated) (not (non-blank-string? rotated)))
+              (unusable-reply! "user_oauth refresh returned a refresh_token that is no usable string"
+                               status request-id bs))
+            {:token         access
+             :expires-at-s  (+ (quot (now-ms) 1000) exp-in)
+             :refresh-token (if (truthy? rotated) rotated refresh-token)}))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Token fetchers, one per authentication.type (_providers.py:494-733)
@@ -861,22 +902,20 @@
   (let [f         credentials-file
         auth      (get config "authentication")
         creds     (read-credentials! f profile auth-type-user-oauth)
-        access    (get creds "access_token")
+        access    (stored-access-token! creds f)
         client-id (get auth "client_id")]
-    (when-not (truthy? access)
-      (profile-error! (str "Credentials file at " f " is missing 'access_token'.") f))
     (if-not (truthy? client-id)
       {:token access :expires-at (some-> (coerce-expires-at (get creds "expires_at") f) (* 1000))}
       (let [refresh (get creds "refresh_token")]
-        (when-not (truthy? refresh)
+        (when-not (non-blank-string? refresh)
           (exchange-error! (str "credentials file for profile " (pr-str profile) " (authentication.type "
                                 (pr-str auth-type-user-oauth) " with client_id) must include 'refresh_token': " f)))
         (let [exp (coerce-expires-at (get creds "expires_at") f)]
           (if (and (not force?) exp (< (now-ms) (* 1000 exp)))
             {:token access :expires-at (* 1000 exp)}
             (let [{:keys [token expires-at-s refresh-token]}
-                  (refresh-access-token! {:base-url base-url :refresh-token (str refresh)
-                                          :client-id client-id :http-fn http-fn
+                  (refresh-access-token! {:base-url base-url :refresh-token refresh
+                                          :old-access-token access :client-id client-id :http-fn http-fn
                                           :timeout-ms timeout-ms :now-ms now-ms})]
               (try
                 (write-credentials! f (assoc creds
@@ -911,11 +950,11 @@
                      (profile-error! (str "identity_token source " (pr-str source)
                                           " is not supported; only 'file' is implemented")
                                      config-file))
-                   (or (non-empty (get it "path"))
+                   (or (non-blank (get it "path"))
                        (profile-error! (str "identity_token source 'file' requires a non-empty path; profile "
                                             (pr-str profile) " at " config-file ".")
                                        config-file)))
-                 (or (non-empty (getenv env-identity-token-file))
+                 (or (non-blank (getenv env-identity-token-file))
                      (profile-error! (str "No identity token file path given. Set authentication.identity_token "
                                           "in " config-file " or the " env-identity-token-file
                                           " environment variable.")
@@ -934,13 +973,14 @@
   [{:keys [credentials-file profile delegate base-url http-fn timeout-ms now-ms] :as ctx} force?]
   (let [f      credentials-file
         d      (or @delegate (reset! delegate (federation-delegate ctx)))
-        cached (when (.exists ^java.io.File f)
+        ;; Not .exists, which follows a symlink: a dangling one is refused too.
+        cached (when (Files/exists (.toPath ^java.io.File f) no-follow)
                  (read-credentials! f profile auth-type-oidc-federation))
-        hit    (when (and cached (not force?))
-                 (let [access (get cached "access_token")
+        hit    (when (and cached (not force?) (truthy? (get cached "access_token")))
+                 (let [access (stored-access-token! cached f)
                        exp    (let [v (get cached "expires_at")] (when-not (boolean? v) (parse-expires-in v)))]
-                   (when (and (truthy? access) exp (< (now-ms) (- (* 1000 exp) federation-disk-margin-ms)))
-                     {:token (str access) :expires-at (* 1000 exp)})))]
+                   (when (and exp (< (now-ms) (- (* 1000 exp) federation-disk-margin-ms)))
+                     {:token access :expires-at (* 1000 exp)})))]
     (or hit
         (let [{:keys [token expires-at] :as result}
               (exchange-token! {:assertion          ((:provider d))
@@ -970,30 +1010,40 @@
    TokenCache's force flag: invalidate! of the token last fetched arms a
    one-shot force? so the next fetch bypasses the disk freshness check
    instead of re-serving a revoked token. The flag is cleared only after a
-   successful fetch. A token-endpoint 401 is retried once with force? true."
-  [fetch refresh-skew-ms now-ms]
-  (let [force? (atom false)
-        last   (atom nil)
+   successful fetch; when that fetch read the file while the very token it
+   returns was invalidated, it runs again, forced. With retry-401? a
+   token-endpoint 401 is retried once with force? true; not for a refresh
+   grant, whose refresh token may be used up by the first POST."
+  [fetch retry-401? refresh-skew-ms now-ms]
+  (let [state  (atom {:force? false :last nil})
+        fetch* (fn [force?]
+                 (try
+                   (fetch force?)
+                   (catch clojure.lang.ExceptionInfo e
+                     (let [{:keys [type status]} (ex-data e)]
+                       (if (and retry-401?
+                                (= type :tools.agents.anthropic.error/token-exchange)
+                                (= status 401))
+                         (fetch true)
+                         (throw e))))))
         cache  (token/token-cache
                 {:fetch!          (fn []
-                                    (let [result (try
-                                                   (fetch @force?)
-                                                   (catch clojure.lang.ExceptionInfo e
-                                                     (let [{:keys [type status]} (ex-data e)]
-                                                       (if (and (= type :tools.agents.anthropic.error/token-exchange)
-                                                                (= status 401))
-                                                         (fetch true)
-                                                         (throw e)))))]
-                                      (reset! force? false)
-                                      (reset! last (:token result))
-                                      result))
+                                    (loop []
+                                      (let [{:keys [force?]} @state
+                                            {:keys [token] :as result} (fetch* force?)
+                                            after (swap! state (fn [now]
+                                                                 (if (and (:force? now) (not force?) (= token (:last now)))
+                                                                   now
+                                                                   {:force? false :last token})))]
+                                        (if (:force? after) (recur) result))))
                  :refresh-skew-ms refresh-skew-ms
                  :now-ms          now-ms})]
     (reify token/TokenSource
       (-token [_] (token/token! cache))
       (-invalidate [_ used-token]
-        (when (or (nil? used-token) (= used-token @last))
-          (reset! force? true))
+        (swap! state (fn [now]
+                       (cond-> now
+                         (or (nil? used-token) (= used-token (:last now))) (assoc :force? true))))
         (token/invalidate! cache used-token)))))
 
 ;; ---------------------------------------------------------------------------
@@ -1051,16 +1101,15 @@
          config-file (profile-file dir "configs" profile)
          bound       (when (some? base-url)
                        (let [b (strip-trailing-slashes (str base-url))]
-                         (when-not (https-or-loopback? b)
-                           (profile-error! (cleartext-message (str config-file ": base_url") b) config-file))
+                         (some-> (insecure-url-message "the client's base URL" b) (profile-error! config-file))
                          b))
          config      (load-config! config-file profile getenv)
          auth        (get config "authentication")
          cfg-base    (when (truthy? (get config "base_url"))
                        (strip-trailing-slashes (str (get config "base_url"))))
          token-base  (or cfg-base bound default-base-url)
-         _           (when-not (https-or-loopback? token-base)
-                       (profile-error! (cleartext-message (str config-file ": base_url") token-base) config-file))
+         _           (some-> (insecure-url-message (str config-file ": base_url") token-base)
+                             (profile-error! config-file))
          override    (get auth "credentials_path")
          creds-file  (if (truthy? override)
                        (java.io.File. ^String (expand-user (str override) home))
@@ -1085,7 +1134,7 @@
                                                 (pr-str auth-type-user-oauth) ".")
                                            config-file))))
          workspace   (get config "workspace_id")]
-     {:credential-source  (forcing-source fetch refresh-skew-ms now-ms)
+     {:credential-source  (forcing-source fetch (= auth-type-oidc-federation (get auth "type")) refresh-skew-ms now-ms)
       :profile            profile
       :credential-headers (if (and (not= auth-type-oidc-federation (get auth "type")) (truthy? workspace))
                             {"anthropic-workspace-id" (str workspace)}
@@ -1105,8 +1154,8 @@
   ([{:keys [getenv] :or {getenv default-getenv} :as opts}]
    (let [opts (-> opts (dissoc :profile :config-dir) (assoc :getenv getenv))
          dir  (config-dir opts)]
-     (when (or (non-empty (getenv env-profile))
-               (non-empty (getenv env-config-dir))
+     (when (or (non-blank (getenv env-profile))
+               (non-blank (getenv env-config-dir))
                (read-active-config-pointer dir))
        (profile-source (assoc opts :config-dir dir))))))
 
@@ -1126,8 +1175,8 @@
          dir  (config-dir opts)]
      (when (try (.isFile (profile-file dir "configs" (active-profile (assoc opts :config-dir dir))))
                 (catch Exception _ false))
-       (when (and (some? base-url) (not (https-or-loopback? (strip-trailing-slashes (str base-url)))))
-         (profile-error! (cleartext-message "base-url" base-url)))
+       (when (some? base-url)
+         (some-> (insecure-url-message "base-url" (strip-trailing-slashes (str base-url))) profile-error!))
        (try
          (profile-source (assoc opts :config-dir dir))
          (catch clojure.lang.ExceptionInfo e

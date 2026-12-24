@@ -104,10 +104,16 @@
   [n s]
   (str/join (repeat n s)))
 
+(defn- text
+  "v as text to show: a response may hold any JSON value where a String is
+   expected, and showing it must not throw."
+  [v]
+  (if (string? v) v (str v)))
+
 (defn- group-digits
   "1234567 -> \"1,234,567\". Hand-rolled — see ns docstring's constraint 2."
   [n]
-  (let [s (str (long n))
+  (let [s (str (bigint n))
         neg? (str/starts-with? s "-")
         digits (if neg? (subs s 1) s)
         len (count digits)
@@ -278,10 +284,13 @@
    passthrough (same posture as tool-calls' :input) — port of parse_response."
   [response]
   {:role (get response "role" "unknown")
-   :content (mapv parse-content-block (or (get response "content") []))
+   :content (let [content (get response "content")]
+              (cond (sequential? content) (mapv parse-content-block content)
+                    (nil? content)        []
+                    :else                 [(parse-content-block content)]))
    :model (get response "model")
    :stop-reason (get response "stop_reason")
-   :usage (or (get response "usage") {})})
+   :usage (let [usage (get response "usage")] (if (map? usage) usage {}))})
 
 ;; ---------------------------------------------------------------------------
 ;; Per-content-type rendering — one function per type, mirroring the Python
@@ -298,15 +307,14 @@
   ;; ((str v) for a non-string value) rather than throwing: coerce instead
   ;; of crashing. Without this, (seq 42) threw an untyped
   ;; IllegalArgumentException straight through render-message/show-response.
-  (let [raw (get data "text")
-        text (if (string? raw) raw (when (some? raw) (str raw)))]
-    (when (seq text)
+  (let [shown (text (get data "text"))]
+    (when (seq shown)
       (node (colorize color? :cyan "Text")
-            (text-nodes color? :white (truncate text 1000))))))
+            (text-nodes color? :white (truncate shown 1000))))))
 
 (defn- render-tool-use [{:keys [data]} color?]
-  (let [tool-name (get data "name" "unknown")
-        tool-id (get data "id")
+  (let [tool-name (text (or (get data "name") "unknown"))
+        tool-id (text (get data "id"))
         tool-input (get data "input")
         caller (get data "caller")]
     (node (str (colorize color? :yellow "Tool Use:") " " (colorize color? :bold-yellow tool-name))
@@ -324,10 +332,10 @@
                    (text-nodes (format-json tool-input))))])))
 
 (defn- render-server-tool-use [{:keys [data]} color?]
-  (let [tool-id (get data "id")
+  (let [tool-id (text (get data "id"))
         tool-input (get data "input")
         caller (get data "caller")
-        code (when (map? tool-input) (get tool-input "code"))]
+        code (when (map? tool-input) (text (get tool-input "code")))]
     (node (colorize color? :yellow "Server Tool Use")
           [(when (seq tool-id)
              (node (str (colorize color? :dim-white "ID:") " " tool-id)))
@@ -345,7 +353,7 @@
              :else nil)])))
 
 (defn- render-tool-result [{:keys [data]} color?]
-  (let [tool-id (get data "tool_use_id")
+  (let [tool-id (text (get data "tool_use_id"))
         is-error (get data "is_error" false)
         result-content (get data "content")
         status (if is-error (colorize color? :red "Error") (colorize color? :green "Success"))
@@ -357,7 +365,7 @@
           (vector? result-content)
           (keep (fn [item]
                   (if (and (map? item) (= (get item "type") "text"))
-                    (when (seq (get item "text")) (output-node (get item "text")))
+                    (when (seq (text (get item "text"))) (output-node (get item "text")))
                     (output-node item)))
                 result-content)
 
@@ -380,9 +388,9 @@
       ;; `or` correctly falls through nil to the default (0 is truthy in
       ;; Clojure, so a genuine 0 exit code still passes through unchanged).
       (let [return-code (or (get nested "return_code") 0)
-            stdout (get nested "stdout" "")
-            stderr (get nested "stderr" "")
-            status (if (zero? return-code)
+            stdout (text (get nested "stdout"))
+            stderr (text (get nested "stderr"))
+            status (if (and (number? return-code) (zero? return-code))
                      (colorize color? :green (str "Success (exit " return-code ")"))
                      (colorize color? :red (str "Error (exit " return-code ")")))]
         (node (str (colorize color? :yellow "Code Execution Result:") " " status)
@@ -413,15 +421,11 @@
 
 (defn- usage-suffix [usage color?]
   (when (seq usage)
-    ;; `(or (get usage k) 0)`, NOT `(get usage k 0)` -- same null-vs-absent
-    ;; gap as render-code-execution-result's return_code above: a present
-    ;; "input_tokens"/"output_tokens" key holding JSON null decodes to
-    ;; Clojure nil, and get's default only fires when the key is absent, so
-    ;; (+ nil out) crashed every render-message/show-response/capture! call
-    ;; with an untyped NullPointerException.
-    (let [in (or (get usage "input_tokens") 0)
-          out (or (get usage "output_tokens") 0)
-          total (+ in out)]
+    ;; A count that is null or no number is shown as 0.
+    (let [tokens #(let [n (get usage %)] (if (number? n) n 0))
+          in (tokens "input_tokens")
+          out (tokens "output_tokens")
+          total (+' in out)]
       (str " | " (colorize color? :magenta "tokens:") " "
            (colorize color? :cyan (group-digits in)) " in, "
            (colorize color? :green (group-digits out)) " out, "
