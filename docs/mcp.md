@@ -394,8 +394,8 @@ verbatim, so raw maps, `$ref`/composition schemas and boolean schemas compose
 with builders. Trailing opts merge verbatim **over** generated fields; use
 wire keys such as `"enum"`, `"default"`, `"minimum"`, `"maximum"`, `"title"`,
 `"description"` and `"x-*"`. There is no key translation and no other
-validation. For a typed enum, use `(schema/string {"enum" ["error"
-"success"]})`.
+validation. For a typed enum, use
+`(schema/string {"enum" ["error" "success"]})`.
 
 Required fields are explicit: omitted or nil means no `"required"` field;
 `[]` means an empty one. Defaults do not imply optionality. For object opts
