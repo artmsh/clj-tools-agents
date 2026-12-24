@@ -562,8 +562,12 @@
 ;; ---------------------------------------------------------------------------
 
 (defn- api-url
-  "path must start with \"/\", e.g. \"/v1/messages\"."
-  [base-url path]
+  "path must start with \"/\", e.g. \"/v1/messages\": \"@host/x\" after a base URL
+   without a path would send the credential to another host."
+  [caller-name base-url path]
+  (when-not (and (string? path) (str/starts-with? path "/"))
+    (throw (ex-info (str caller-name ": :path must be a String that begins with \"/\"")
+                    {:type :tools.agents.anthropic.error/invalid-request :status nil :body nil})))
   (if (str/ends-with? base-url "/")
     (str base-url (subs path 1))
     (str base-url path)))
@@ -634,15 +638,21 @@
                            ":auth-token — build it via tools.agents.anthropic/client")
                       {:type :tools.agents.anthropic.error/missing-credentials}))))))
 
+(defn- absolute-http-url? [url]
+  (boolean (try (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))
+                (catch IllegalArgumentException _ nil))))
+
 (defn- cannot-send!
   "Throw this client's error for a request tools.agents.http could not build
    (its :tools.agents.http/invalid-request, data its ex-data): the caller
    has to change something, so it is never retried. Names the header or
-   option, never its value."
-  [caller-name msg {:keys [problem header option]}]
+   option, never its value. The base URL is blamed for a bad URL only when it
+   is none by itself; else it is the path."
+  [caller-name base-url msg {:keys [problem header option]}]
   (let [[type more] (cond
-                      option           [:tools.agents.anthropic.error/invalid-options {:option option}]
-                      (= :url problem) [:tools.agents.anthropic.error/invalid-options {:option :base-url}]
+                      option [:tools.agents.anthropic.error/invalid-options {:option option}]
+                      (and (= :url problem) (not (absolute-http-url? base-url)))
+                      [:tools.agents.anthropic.error/invalid-options {:option :base-url}]
                       (and header (contains? #{"x-api-key" "authorization"} (str/lower-case (str header))))
                       [:tools.agents.anthropic.error/invalid-credentials {:header header}]
                       :else            [:tools.agents.anthropic.error/invalid-request (when header {:header header})])]
@@ -679,7 +689,7 @@
           (throw e)
 
           (= :tools.agents.http/invalid-request type)
-          (cannot-send! caller-name (ex-message e) data)
+          (cannot-send! caller-name (:base-url client) (ex-message e) data)
 
           (http/interruption e)
           (throw (http/interruption e))
@@ -726,7 +736,9 @@
    caller-name prefixes every error message, e.g.
    \"tools.agents.anthropic.batches/batches-list\". opts:
      :method   :get | :post | :delete ..., default :post
-     :path     API path starting with \"/\", appended to client's :base-url
+     :path     API path, appended to client's :base-url. One that does not
+               begin with \"/\" throws
+               :tools.agents.anthropic.error/invalid-request before any I/O
      :query    optional query-params map (tools.agents.http/encode-params)
      :body     optional request map, JSON-encoded ONCE before the retry loop;
                nil sends no body
@@ -754,7 +766,7 @@
    `content-type: application/json` is sent on bodyless requests too, as
    anthropic-sdk-python's default_headers do."
   [client caller-name {:keys [method path query body headers as object?] :or {method :post as :json} :as opts}]
-  (let [url        (api-url (check-base-url! caller-name (:base-url client)) path)
+  (let [url        (api-url caller-name (check-base-url! caller-name (:base-url client)) path)
         retries    (check-max-retries! caller-name (:max-retries client))
         codec      (client-codec client)
         body-str   (when (some? body) ((:write codec) body))
@@ -1020,7 +1032,7 @@
    `stream-complete?` on the accumulated message."
   [client request]
   (let [caller-name "tools.agents.anthropic/messages-stream"
-        url         (api-url (check-base-url! caller-name (:base-url client)) "/v1/messages")
+        url         (api-url caller-name (check-base-url! caller-name (:base-url client)) "/v1/messages")
         retries     (check-max-retries! caller-name (:max-retries client))
         codec       (client-codec client)
         body-str    ((:write codec) (-> (if (contains? request :stream) (dissoc request :stream) request)
