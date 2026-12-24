@@ -114,9 +114,7 @@ The fn has exactly `request!`'s contract:
   header names, and throws only when no response arrives (the client types
   that as its connection error and retries it);
 - for `:as :stream` the body is a `java.io.InputStream`; a String or byte[]
-  body is accepted and wrapped;
-- what it writes into its own exceptions is its responsibility: the client
-  keeps them as the cause of its connection error, so leave credentials out.
+  body is accepted and wrapped.
 
 What your fn writes into its own exceptions is your fn's responsibility: the
 client repeats their message and attaches them as the cause, so do not put
