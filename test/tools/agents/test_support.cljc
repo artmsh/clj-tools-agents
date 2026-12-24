@@ -9,9 +9,18 @@
    Everything the suites assert above this leaf is identical handler logic
    and identical assertions on both runtimes."
   (:require [clojure.string :as str]
+            [clojure.test :as t]
             [tools.agents.json :as json]
             [tools.agents.token :as token]
             #?@(:bb [[org.httpkit.server :as hk]] :clj [])))
+
+(defn skipped-live-test
+  "Say on stdout that the running test, which talks to a real provider, is
+   skipped, and what it needs. clojure.test prints no message of a passing
+   assertion; the one here keeps the test from counting as empty."
+  [needs]
+  (println "SKIPPED" (str (symbol (first t/*testing-vars*)) ":") needs)
+  (t/is true))
 
 (defn- chunk-bytes ^bytes [chunk]
   (if (bytes? chunk) chunk (.getBytes (str chunk) "UTF-8")))

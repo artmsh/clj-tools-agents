@@ -87,6 +87,8 @@
     (fs/create-sym-link (fs/path (stubs) tool) (or (fs/which tool) (throw (ex-info (str "no " tool) {})))))
   (stub! "java")
   (let [tests ["[ ! -e early-exit ] || exit 0"
+               "for a; do case $a in *test-*) suite=${a##*test-} ;; esac; done"
+               "[ ! -e \"red-${0##*/}-$suite\" ] || { echo 'FAIL in (a-test)'; exit 1; }"
                "[ ! -e red-test ] || { echo 'FAIL in (a-test)'; exit 1; }"
                "[ ! -e no-tests ] || { echo 'Ran 0 tests containing 0 assertions.'; exit 0; }"
                "echo 'Ran 3 tests containing 4 assertions.'"]]
@@ -216,6 +218,15 @@
     (git "checkout" "-q" "main")
     (refused "has no script/check.sh" "merge" "-q" "--ff-only" "bare")))
 
+(deftest a-failing-suite-does-not-keep-the-others-from-running
+  (doseq [[file failed] {"red-clojure-core" "JVM core" "red-bb-core" "Babashka core" "red-bb-anthropic" "Babashka anthropic"}]
+    (spit-in file "")
+    (let [{:keys [exit out]} (run (repo) "bash" "script/check.sh" "test")]
+      (is (= 1 exit))
+      (is (= [(str "FAILED " failed " (exit 1)")] (re-seq #"(?m)^FAILED .*\)" out)))
+      (is (= 3 (count (re-seq #"(?m)^Ran 3 tests" out))) out))
+    (fs/delete (fs/path (repo) file))))
+
 (deftest a-missing-tool-refuses
   (branch! "work" "green")
   (fs/delete (fs/path (stubs) "clj-kondo"))
@@ -254,6 +265,20 @@
           (is (not (fs/exists? loose)) (str args))
           (is (= before (head)))))))
   (is (= 1 (runs))))
+
+(deftest main-may-go-back-to-a-failing-commit-inside-a-merged-branch ; documented (R95)
+  (git "checkout" "-q" "-b" "work" "main")
+  (commit! "red-test")
+  (git "rm" "-q" "red-test")
+  (commit! "repaired")
+  (git "checkout" "-q" "main")
+  (refused "FAILED test" "reset" "-q" "--hard" "work~1")
+  (tidy!)
+  (git "merge" "-q" "--no-ff" "--no-edit" "work")
+  (let [n (runs)]
+    (git "reset" "-q" "--hard" "work~1")
+    (is (= (head "work~1") (head)))
+    (is (= n (runs)))))
 
 (deftest what-would-leave-main-unchecked-is-refused
   (branch! "work" "red-test")
@@ -346,14 +371,20 @@
   (let [dir    (fs/path *tmp* "suite")
         file   (fs/path dir "test/tools/agents/x_test.clj")
         runner "test/tools/agents/test_runner.clj"
+        suite  #(run dir real-bb "-cp" "test" "-m" "tools.agents.test-runner" %)
         core   (fn [& forms]
                  (spit (str file) (str "(ns tools.agents.x-test (:require [clojure.test :as t :refer [deftest is]]))\n"
                                        (str/join "\n" forms)))
-                 (run dir real-bb "-cp" "test" "-m" "tools.agents.test-runner" "core"))]
+                 (suite "core"))]
     (fs/create-dirs (fs/parent file))
     (fs/copy (fs/path here runner) (fs/path dir runner))
     (is (zero? (:exit (core "(deftest a (is true))"))))
     (is (= 1 (:exit (core "(deftest a (is false))"))))
+    (testing "a suite without files, and a file without tests"
+      (doseq [[says {:keys [exit out]}] {"no test files in suite gemini" (suite "gemini")
+                                         "no tests in tools.agents.x-test" (core "(defn a [])")}]
+        (is (= 1 exit) says)
+        (is (str/includes? out says) out)))
     (doseq [[says & forms] [["only 1 of 2 tests ran" "(deftest a (is true))" "(deftest b (is false))" "(defn test-ns-hook [] (a))"]
                             ["only 0 of 1 tests ran" "(t/use-fixtures :once (fn [_run]))" "(deftest a (is false))"]
                             ["changes clojure.test" "(defmethod t/report :fail [_])" "(deftest a (is false))"]

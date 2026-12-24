@@ -11,7 +11,7 @@
             [tools.agents.stream :as stream]
             [examples.openai.agents-sandbox-task :as ex-task]
             [examples.openai.agents-self-hosted :as ex-self-hosted]
-            [tools.agents.test-support :refer [closed-port start-server! start-abort-server! rotating-token-cache]]))
+            [tools.agents.test-support :refer [closed-port start-server! start-abort-server! rotating-token-cache skipped-live-test]]))
 
 (defn- base-url [port] (str "http://127.0.0.1:" port "/v1"))
 
@@ -1650,7 +1650,7 @@
           ;; best-effort cleanup when a step before delete threw
           (try (agents/agents-delete client id) (catch Exception _ nil))
           (throw e))))
-    (is true "skipped: set OPENAI_AGENTS_LIVE=1 and OPENAI_API_KEY")))
+    (skipped-live-test "set OPENAI_AGENTS_LIVE=1 and OPENAI_API_KEY")))
 
 ;; ---------------------------------------------------------------------------
 ;; REAL-API probe P1 (#19): artifacts and environment files. Same gate and
@@ -1728,7 +1728,7 @@
                 (is (= :tools.agents.openai/not-found-error (:type (ex-data e))))))))
         (finally
           (when session-id (live-cleanup-session! client session-id)))))
-    (is true "skipped: set OPENAI_AGENTS_LIVE=1 and OPENAI_API_KEY")))
+    (skipped-live-test "set OPENAI_AGENTS_LIVE=1 and OPENAI_API_KEY")))
 
 ;; ---------------------------------------------------------------------------
 ;; :credential-source (#34) — inherited from the openai client
@@ -1786,7 +1786,7 @@
             (is (str/includes? (str text) "OK") (str text))))
         (finally
           (when @session-id (live-cleanup-session! client @session-id)))))
-    (is true "skipped: set OPENAI_AGENTS_LIVE=1 and OPENAI_API_KEY")))
+    (skipped-live-test "set OPENAI_AGENTS_LIVE=1 and OPENAI_API_KEY")))
 
 ;; ---------------------------------------------------------------------------
 ;; callable :api-key (#37) — inherited from the openai client, streaming open
@@ -1874,7 +1874,7 @@
         (catch Exception e
           (try (agents/vaults-delete client id) (catch Exception _ nil))
           (throw e))))
-    (is true "skipped: set OPENAI_AGENTS_LIVE=1 and OPENAI_API_KEY")))
+    (skipped-live-test "set OPENAI_AGENTS_LIVE=1 and OPENAI_API_KEY")))
 
 ;; ---------------------------------------------------------------------------
 ;; REAL-API environment template CRUD round trip (#49). Same gate; creates
@@ -1907,4 +1907,4 @@
         (catch Exception e
           (try (agents/environments-templates-delete client id) (catch Exception _ nil))
           (throw e))))
-    (is true "skipped: set OPENAI_AGENTS_LIVE=1 and OPENAI_API_KEY")))
+    (skipped-live-test "set OPENAI_AGENTS_LIVE=1 and OPENAI_API_KEY")))

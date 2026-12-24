@@ -7,7 +7,7 @@
             [clojure.string :as str]
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.batches :as b]
-            [tools.agents.test-support :refer [start-server! rotating-token-cache]]))
+            [tools.agents.test-support :refer [start-server! rotating-token-cache skipped-live-test]]))
 
 (def ^:private route "/v1/messages/batches")
 
@@ -320,4 +320,4 @@
             (is (every? #(contains? % "result") (b/batches-results client id)))
             (is (= {"id" id "type" "message_batch_deleted"} (b/batches-delete client id))))
           (is true (str "skipped delete: batch " id " still " (get final "processing_status"))))))
-    (is true "skipped: set ANTHROPIC_LIVE=1 and ANTHROPIC_API_KEY")))
+    (skipped-live-test "set ANTHROPIC_LIVE=1 and ANTHROPIC_API_KEY")))
