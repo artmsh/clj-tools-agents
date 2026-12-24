@@ -541,6 +541,13 @@
                                (.getName (class body)))
                           {:type :tools.agents.http/invalid-response}))))
 
+(defn- on-daemon!
+  "Runs f on a thread of its own: nothing else ends a read or a close that the
+   server, or the stream of an injected fn, never answers. A daemon, unlike the
+   threads of `future`, so it cannot delay the end of the process."
+  [f]
+  (doto (Thread. ^Runnable f) (.setDaemon true) (.start)))
+
 (defn error-body
   "The body of a response to an `:as :stream` request that will not be
    streamed, a non-2xx one for example, as a UTF-8 String. Closes the body.
@@ -551,30 +558,32 @@
    `timeout-ms` counts from now (default `default-timeout-ms`; nil: no limit).
    When the time is up the body is closed, which ends the connection, and
    HttpTimeoutException is thrown, as for the headers. An interruption closes
-   it too and propagates."
+   it too and propagates. The caller never waits longer than that for a close
+   that blocks: the close runs on another thread."
   (^String [response] (error-body response default-timeout-ms))
   (^String [{:keys [body] :as response} timeout-ms]
    (let [in       (stream-body body)
          deadline (if-let [d (find (meta response) ::deadline-ms)]
                     (val d)
                     (some-> timeout-ms long (+ (monotonic-ms))))
+         within   (fn [p late] (if deadline (deref p (max 1 (- deadline (monotonic-ms))) late) @p))
          result   (promise)
-         ;; A thread of its own: nothing else ends a read that the server, or
-         ;; the stream of an injected fn, never answers. A daemon, unlike the
-         ;; threads of `future`, so it cannot delay the end of the process.
-         _        (doto (Thread. (fn [] (deliver result (try {:bytes (.readAllBytes in)}
-                                                             (catch Throwable e {:error e})))))
-                    (.setDaemon true)
-                    (.start))
-         {:keys [bytes error]}
-         (try
-           (if deadline
-             (deref result (max 1 (- deadline (monotonic-ms))) {:error (java.net.http.HttpTimeoutException. "request timed out")})
-             @result)
-           (finally
-             (.close in)))]
-     (when error (throw error))
-     (String. ^bytes bytes "UTF-8"))))
+         closed   (promise)
+         close!   (fn [] (try (.close in) (catch Exception _ nil)) (deliver closed true))
+         late     {:error (java.net.http.HttpTimeoutException. "request timed out")}]
+     (on-daemon! (fn []
+                   (deliver result (try {:bytes (.readAllBytes in)} (catch Throwable e {:error e})))
+                   (close!)))
+     (let [{:keys [bytes error] :as outcome}
+           (try (within result late)
+                ;; An interruption. The reader still reads, so the body is
+                ;; closed from outside, here and below.
+                (catch Throwable e (on-daemon! close!) (throw e)))]
+       (if (identical? late outcome)
+         (on-daemon! close!)
+         (within closed nil))
+       (when error (throw error))
+       (String. ^bytes bytes "UTF-8")))))
 
 (defn request-fn?
   "True when x can serve as a client's `:http` option: a function or var
