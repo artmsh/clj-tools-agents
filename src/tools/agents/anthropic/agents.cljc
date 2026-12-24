@@ -69,7 +69,6 @@
   (:require [clojure.string :as str]
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.nested :as nested]
-            [tools.agents.http :as http]
             [tools.agents.stream :as stream]))
 
 (def beta
@@ -750,7 +749,7 @@
   ([client session-id params]
    (let [fn-name "sessions-events-stream"
          label   (caller fn-name)
-         codec   (a/client-codec client)]
+         codec   (a/client-codec client label)]
      (stream/open-event-stream
       {:request       {:method  :get
                        :path    (str (events-path fn-name session-id) "/stream")
@@ -931,7 +930,7 @@
    thrown. When nothing is left from the start, one attempt is made with the
    client's own timeout."
   [client session-id left]
-  (let [send!    (or (:http client) http/request!)
+  (let [send!    (a/client-http client (caller "wait-for-idle-status"))
         sleep-fn a/*sleep-fn*
         limited? (pos? (left))
         cut?     (volatile! false) ; the limit, not the client, set the last attempt's timeout

@@ -70,11 +70,33 @@
   "The JSON codec `client` uses for its wire traffic: the built-in one, or
    the client's injected :json bound to this namespace's error contract
    (tools.agents.json/wrap-codec). A map {:read :write :read-jsonl
-   :key->str}; tools.agents.anthropic.batches decodes results with it."
-  [client]
-  (if-let [j (:json client)]
-    (json/wrap-codec j json-opts)
-    json-codec))
+   :key->str}; tools.agents.anthropic.batches decodes results with it. A :json
+   that is no codec throws :tools.agents.anthropic.error/invalid-options, as
+   client does, because a client may be changed with assoc."
+  ([client] (client-codec client "tools.agents.anthropic"))
+  ([client caller-name]
+   (if (contains? client :json)
+     (let [j (:json client)]
+       (when-not (json/codec-map? j)
+         (throw (ex-info (str caller-name ": :json must be a map {:read (fn [s]) :write (fn [v])}")
+                         {:type :tools.agents.anthropic.error/invalid-options :option :json})))
+       (json/wrap-codec j json-opts))
+     json-codec)))
+
+(defn client-http
+  "The request fn `client` sends with: its injected :http, or
+   tools.agents.http/request!. An :http that is no request fn throws
+   :tools.agents.anthropic.error/invalid-options, see client-codec. Public for
+   sibling namespaces."
+  [client caller-name]
+  (if (contains? client :http)
+    (let [f (:http client)]
+      (when-not (http/request-fn? f)
+        (throw (ex-info (str caller-name ": :http must be a request fn with tools.agents.http/request!'s "
+                             "contract, got: " (pr-str (type f)))
+                        {:type :tools.agents.anthropic.error/invalid-options :option :http})))
+      f)
+    http/request!))
 
 (defn json-key->str
   "Coerce a map key (string/keyword/symbol) to its wire string form, verbatim
@@ -357,23 +379,14 @@
                        (:base-url opts)
                        (when-not (str/blank? env-url) env-url))
          _           (when (some? explicit) (check-base-url! "tools.agents.anthropic/client" explicit))
-         http-opt    (:http opts)
-         _           (when (and (contains? opts :http) (not (http/request-fn? http-opt)))
-                       (throw (ex-info (str "tools.agents.anthropic/client: :http must be a request fn "
-                                            "with tools.agents.http/request!'s contract, got: "
-                                            (pr-str (type http-opt)))
-                                       {:type :tools.agents.anthropic.error/invalid-options :option :http})))
-         _           (when (and (contains? opts :json) (not (json/codec-map? (:json opts))))
-                       (throw (ex-info (str "tools.agents.anthropic/client: :json must be a map "
-                                            "{:read (fn [s]) :write (fn [v])}, got: " (pr-str (:json opts)))
-                                       {:type :tools.agents.anthropic.error/invalid-options :option :json})))
+         http-fn     (client-http opts "tools.agents.anthropic/client")
+         _           (client-codec opts "tools.agents.anthropic/client")
          _           (doseq [k [:timeout-ms :connect-timeout-ms]
                              :when (and (contains? opts k) (not (http/timeout-option? (get opts k))))]
                        (throw (ex-info (str "tools.agents.anthropic/client: " k " must be nil or a positive "
                                             "number of milliseconds, got: " (pr-str (get opts k)))
                                        {:type :tools.agents.anthropic.error/invalid-options :option k})))
-         creds       (resolve-client-credentials opts getenv (or explicit default-base-url)
-                                                 (or http-opt http/request!))
+         creds       (resolve-client-credentials opts getenv (or explicit default-base-url) http-fn)
          ;; kwarg > ANTHROPIC_BASE_URL > profile base_url > default (_client.py:231-240,260-274)
          base-url    (or explicit (:profile-base-url creds) default-base-url)
          creds       (dissoc creds :profile-base-url)
@@ -384,7 +397,7 @@
                      (http/timeout-opts opts)
                      creds)
         (seq (:betas opts)) (assoc :betas (vec (:betas opts)))
-        http-opt            (assoc :http http-opt)
+        (:http opts)        (assoc :http http-fn)
         (:json opts)        (assoc :json (:json opts)))))))
 
 ;; ---------------------------------------------------------------------------
@@ -674,7 +687,7 @@
   [client caller-name req]
   (try
     (let [{:keys [timeout-ms] :as req} (http/with-timeouts req client req)
-          {:keys [status] :as resp}    ((or (:http client) http/request!) req)]
+          {:keys [status] :as resp}    ((client-http client caller-name) req)]
       (if (and (= :stream (:as req)) (not (and status (<= 200 status 299))))
         (assoc resp :body (http/error-body resp timeout-ms))
         resp))
@@ -764,7 +777,8 @@
   [client caller-name {:keys [method path query body headers as object?] :or {method :post as :json} :as opts}]
   (let [url        (api-url caller-name (check-base-url! caller-name (:base-url client)) path)
         retries    (check-max-retries! caller-name (:max-retries client))
-        codec      (client-codec client)
+        codec      (client-codec client caller-name)
+        _          (client-http client caller-name) ; before a token is fetched
         body-str   (when (some? body) ((:write codec) body))
         src        (:credential-source client)
         used-token (volatile! nil)]
@@ -1030,7 +1044,8 @@
   (let [caller-name "tools.agents.anthropic/messages-stream"
         url         (api-url caller-name (check-base-url! caller-name (:base-url client)) "/v1/messages")
         retries     (check-max-retries! caller-name (:max-retries client))
-        codec       (client-codec client)
+        codec       (client-codec client caller-name)
+        _           (client-http client caller-name) ; before a token is fetched
         body-str    ((:write codec) (-> (if (contains? request :stream) (dissoc request :stream) request)
                                     (assoc "stream" true)))
         src         (:credential-source client)
