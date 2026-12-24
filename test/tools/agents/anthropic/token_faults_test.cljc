@@ -122,6 +122,22 @@
       (is (str/includes? (ex-message e) "[REDACTED]"))
       (is (not-any? #(leaks? e %) ["OLDACCESSSECRET" "REFRESHSECRET"]) (pr-str body)))))
 
+(deftest secret-across-the-cut-shows-no-part-of-itself ; ANT-46
+  ;; A long reply that is no object is cut after 256 characters.
+  (doseq [[kind secret] [["user_oauth" "OLDACCESSSECRET"] ["user_oauth" "REFRESHSECRET"]
+                         ["oidc_federation" "ASSERTIONSECRET"] ["workload identity" "ASSERTIONSECRET"]]
+          :let [[make] (sources kind)]
+          status [302 400 401 500]
+          before (range 0 (+ 2 (count secret))) ; characters of the secret before the cut
+          :let [text (str (str/join (repeat (- 256 before) ".")) secret (str/join (repeat 300 "-")))]
+          body   [text (a/write-json text)]]
+    (let [e (thrown #(token/token! (make (constantly (json-reply status body)))))]
+      (when-not (and (= [:tools.agents.anthropic.error/token-exchange status] ((juxt :type :status) (ex-data e)))
+                     (str/includes? (get (ex-data e) :body) " more chars>")
+                     (not (leaks? e (subs secret 0 3))))
+        (is false (str kind " " status ", " before " characters of " secret " before the cut: " (ex-message e))))))
+  (is true "no case showed a part"))
+
 ;; ---------------------------------------------------------------------------
 ;; The credentials file as a source of tokens
 ;; ---------------------------------------------------------------------------

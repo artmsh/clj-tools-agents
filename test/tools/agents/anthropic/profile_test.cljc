@@ -7,6 +7,7 @@
             [clojure.string :as str]
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.credentials :as creds]
+            [tools.agents.temp-files :refer [temp-dir]]
             [tools.agents.token :as token]
             [tools.agents.test-support :refer [start-server!]])
   (:import [java.io File]
@@ -19,9 +20,6 @@
 
 (def ^:private refresh-secret "rt-SECRET-refresh-token-0123456789")
 (def ^:private access-secret "at-SECRET-disk-access-token-0123456789")
-
-(defn- temp-dir ^File [prefix]
-  (.toFile (Files/createTempDirectory prefix (make-array FileAttribute 0))))
 
 (defn- chmod! [f perms]
   (Files/setPosixFilePermissions (.toPath (File. (str f))) (PosixFilePermissions/fromString perms)))

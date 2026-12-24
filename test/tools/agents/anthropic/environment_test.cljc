@@ -5,7 +5,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.credentials :as creds]
-            [tools.agents.anthropic.support :refer [err-type expired-creds json-reply leaks? oauth-config recorder temp-dir thrown write-profile!]]
+            [tools.agents.anthropic.support :refer [err-type expired-creds json-reply leaks? oauth-config recorder thrown write-profile!]]
+            [tools.agents.temp-files :refer [temp-dir]]
             [tools.agents.token :as token]))
 
 (defn- client-in
