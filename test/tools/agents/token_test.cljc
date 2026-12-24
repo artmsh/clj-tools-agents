@@ -142,3 +142,59 @@
   (is (= :tools.agents.token/invalid-options
          (:type (ex-data (try (token/token-cache {:fetch! (fn []) :refresh-skew-ms -1})
                               (catch Exception e e)))))))
+
+(deftest a-waiter-does-not-see-the-interruption-of-the-fetcher
+  ;; as it is, and as a fetch! that sends a request may wrap it
+  (doseq [wrap [identity #(ex-info "token exchange failed" {:type ::exchange} (java.io.IOException. ^Throwable %))]]
+    (let [calls    (atom 0)
+          fetching (promise)
+          c        (token/token-cache
+                    {:fetch! (fn []
+                               (if (= 1 (swap! calls inc))
+                                 (do (deliver fetching true)
+                                     (try (Thread/sleep 60000) (catch InterruptedException e (throw (wrap e)))))
+                                 {:token "ok" :expires-at nil}))})
+          got      (promise)
+          fetcher  (Thread. (fn [] (deliver got (try (token/token! c) (catch Throwable e e)))))]
+      (.start fetcher)
+      (is (true? (deref fetching 10000 :timeout)))
+      (let [waiters (doall (repeatedly 4 #(future (try (token/token! c) (catch Throwable e e)))))]
+        (Thread/sleep 200)
+        (.interrupt fetcher)
+        (is (instance? Throwable (deref got 10000 :timeout)) "the fetcher itself is interrupted")
+        (is (= (repeat 4 "ok") (map #(deref % 10000 :timeout) waiters)))
+        (is (= 2 @calls) "one of the waiters fetches, for all of them")))))
+
+(deftest a-fetch-that-asks-its-own-source-is-refused
+  (let [source (promise)
+        calls  (atom 0)
+        c      (token/token-cache {:fetch! (fn []
+                                             (if (= 1 (swap! calls inc))
+                                               {:token (token/token! @source) :expires-at nil}
+                                               {:token "ok" :expires-at nil}))})
+        _      (deliver source c)
+        result (promise)
+        t      (Thread. (fn [] (deliver result (try (token/token! c) (catch Throwable e e)))))]
+    (.start t)
+    (is (= :tools.agents.token/recursive-fetch (:type (ex-data (deref result 3000 :timeout)))))
+    (.interrupt t)
+    (.join t 10000)
+    (is (= "ok" (token/token! c)) "the next call fetches again")))
+
+(deftest a-clock-behind-the-time-of-the-fetch-makes-the-token-stale
+  (let [now   (atom 1000000)
+        calls (atom 0)
+        c     (token/token-cache {:fetch! (counting-fetch calls (fn [_] (+ @now 100000))) :now-ms #(deref now)})]
+    (is (= "t1" (token/token! c)))
+    (reset! now 999999)
+    (is (= "t2" (token/token! c)) "how much of its life is left cannot be known")
+    (is (= "t2" (token/token! c)) "fetched at the new time, so fresh")
+    (reset! now 1000000)
+    (is (= "t2" (token/token! c)))
+    (is (= 2 @calls)))
+  (testing "a token that never expires does not depend on the clock"
+    (let [now (atom 1000) calls (atom 0)
+          c   (token/token-cache {:fetch! (counting-fetch calls (constantly nil)) :now-ms #(deref now)})]
+      (token/token! c)
+      (reset! now 0)
+      (is (= "t1" (token/token! c))))))
