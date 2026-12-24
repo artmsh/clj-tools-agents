@@ -143,7 +143,7 @@
   (doseq [url  ["https://USR:PWSECRET@x.example" "http://USR:PWSECRET@localhost" "http://localhost@evil.example"]
           opts [{:api-key "k"} {:auth-token "t"} {:credential-source (source "t")}]]
     (let [e (thrown #(a/client (assoc opts :base-url url)))]
-      (is (= :tools.agents.anthropic.error/invalid-credentials (err-type e)) (pr-str url opts))
+      (is (= [:tools.agents.anthropic.error/invalid-options :base-url] ((juxt :type :option) (ex-data e))) (pr-str url opts))
       (is (not (leaks? e "PWSECRET"))))))
 
 ;; ---------------------------------------------------------------------------
