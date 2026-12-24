@@ -16,7 +16,8 @@
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.agents :as ma]
             [tools.agents.anthropic.credentials :as creds]
-            [tools.agents.anthropic.support :refer [err-type everything json-reply temp-dir]]
+            [tools.agents.anthropic.support :refer [err-type everything json-reply]]
+            [tools.agents.temp-files :refer [delete-tree! temp-dir]]
             [tools.agents.token :as token])
   (:import [java.io File]
            [java.nio.file Files LinkOption]
@@ -387,10 +388,6 @@
     (spit f (if (string? content) content (a/write-json content)))
     (chmod! f "rw-------")))
 
-(defn- delete-all! [f]
-  (run! delete-all! (.listFiles (file f)))
-  (.delete (file f)))
-
 ;; ---------------------------------------------------------------------------
 ;; 3. The credential chain
 ;; ---------------------------------------------------------------------------
@@ -523,7 +520,7 @@
     (try
       (let [want (chain-model ops), got (chain-result ops root)]
         (when (not= want got) {:kind [:chain (take 2 want) (take 2 got)] :want want :got got}))
-      (finally (delete-all! root)))))
+      (finally (delete-tree! root)))))
 
 (deftest credential-chain-simulation (simulate generate-chain check-chain 250))
 
@@ -718,6 +715,6 @@
                               (if problem (reduced {:problem (assoc problem :at op)}) w)))
                           {:kind kind :disk disk :cache nil :force false :locked false :last nil :src (source)}
                           ops)))
-      (finally (lock! false) (delete-all! dir)))))
+      (finally (delete-tree! dir)))))
 
 (deftest token-refresh-simulation (simulate generate-refresh check-refresh 200))

@@ -7,6 +7,7 @@
             [tools.agents.openai.agents :as agents]
             [tools.agents.openai.files :as files]
             [tools.agents.openai.images :as images]
+            [tools.agents.temp-files :refer [temp-dir]]
             [tools.agents.test-support :refer [recording-http start-server!]]))
 
 (def ^:private uploads
@@ -25,28 +26,23 @@
         e (try (f c file) nil (catch Exception e e))]
     {:type (:type (ex-data e)) :message (str (ex-message e)) :requests (count @calls)}))
 
-(defn- temp-dir ^java.io.File []
-  (.toFile (java.nio.file.Files/createTempDirectory "openai-uploads" (make-array java.nio.file.attribute.FileAttribute 0))))
-
 (deftest a-local-file-that-cannot-be-read-is-invalid-request
   (let [dir        (temp-dir)
         unreadable (java.io.File. dir "unreadable")]
-    (try
-      (spit unreadable "x")
-      (.setReadable unreadable false false)
-      (doseq [[what ^java.io.File file] (cond-> {"a missing file" (java.io.File. dir "missing")
-                                                 "a directory"    dir
-                                                 "a missing directory" (java.io.File. "/nonexistent/dir/a.jsonl")}
-                                          ;; root reads everything
-                                          (not (.canRead unreadable)) (assoc "an unreadable file" unreadable))
-              [as value] {"File" file "Path" (.toPath file)}
-              [fname f]  uploads]
-        (testing (str fname " with " what " as a " as)
-          (let [{:keys [type message requests]} (attempt f value)]
-            (is (= :tools.agents.openai/invalid-request type))
-            (is (zero? requests))
-            (is (str/starts-with? message (str "tools.agents.openai." fname ": "))))))
-      (finally (.delete unreadable) (.delete dir)))))
+    (spit unreadable "x")
+    (.setReadable unreadable false false)
+    (doseq [[what ^java.io.File file] (cond-> {"a missing file" (java.io.File. dir "missing")
+                                               "a directory"    dir
+                                               "a missing directory" (java.io.File. "/nonexistent/dir/a.jsonl")}
+                                        ;; root reads everything
+                                        (not (.canRead unreadable)) (assoc "an unreadable file" unreadable))
+            [as value] {"File" file "Path" (.toPath file)}
+            [fname f]  uploads]
+      (testing (str fname " with " what " as a " as)
+        (let [{:keys [type message requests]} (attempt f value)]
+          (is (= :tools.agents.openai/invalid-request type))
+          (is (zero? requests))
+          (is (str/starts-with? message (str "tools.agents.openai." fname ": "))))))))
 
 (deftest files-create-needs-a-purpose
   (let [file {:content (.getBytes "{}") :filename "a.jsonl"}]
@@ -69,4 +65,4 @@
         (f (oai/client {:api-key "k" :base-url (str "http://127.0.0.1:" port "/v1") :max-retries 0}) empty))
       (is (= (count uploads) (count @seen)))
       (is (every? #(= (str (alength ^bytes (:body-bytes %))) (get (:headers %) "content-length")) @seen))
-      (finally (stop!) (.delete empty) (.delete dir)))))
+      (finally (stop!)))))

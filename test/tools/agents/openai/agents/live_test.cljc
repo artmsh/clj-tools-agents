@@ -11,6 +11,7 @@
             [tools.agents.stream :as stream]
             [examples.openai.agents-sandbox-task :as ex-task]
             [examples.openai.agents-self-hosted :as ex-self-hosted]
+            [tools.agents.temp-files :refer [temp-file]]
             [tools.agents.test-support :refer [closed-port start-server! start-abort-server! rotating-token-cache]]))
 
 (defn- base-url [port] (str "http://127.0.0.1:" port "/v1"))
@@ -947,7 +948,7 @@
         {:keys [port stop!]} (start-server! 0 "/v1/agents/environments/ccarenv_1/files"
                                 (fn [req] (swap! captured conj req)
                                   {:status 200 :body (canned-env-file "/workspace/in.bin" 5)}))
-        tmp (java.io.File/createTempFile "clj-tools-agents-env-file" ".bin")]
+        tmp (temp-file "clj-tools-agents-env-file" ".bin")]
     (try
       (java.nio.file.Files/write (.toPath tmp) ^bytes non-utf8-bytes
                                  ^"[Ljava.nio.file.OpenOption;" (into-array java.nio.file.OpenOption []))
@@ -975,7 +976,7 @@
             (is (java.util.Arrays/equals ^bytes non-utf8-bytes (decode-b64 (get (body req) "data")))))
           (is (= {"type" "file_id" "path" "/workspace/in.pdf" "file_id" "file-abc"} (body as-file-id))
               "no \"data\" key is added")))
-      (finally (stop!) (.delete tmp)))))
+      (finally (stop!)))))
 
 (deftest environments-files-create-rejects-unsupported-data-before-network
   ;; Nothing listens on the closed port: an attempted request would be a connection error.
