@@ -19,7 +19,8 @@
    STRICT both ways (RFC 8259): what is no JSON is refused and never guessed
    at, and nothing but JSON is written. Arrays and objects may be nested 1,000
    levels deep (`max-depth`), on every thread of both runtimes: neither
-   direction recurses, so the size of the stack does not matter.
+   direction recurses, so the size of the stack does not matter. A number that
+   is read may have 4,300 digits (`max-digits`).
 
    ERROR CONTRACT. Every failure is an ex-info whose message starts with
    `<prefix>/write-json: `, `<prefix>/read-json: ` or `<prefix>/read-jsonl: `
@@ -232,7 +233,17 @@
         (recur (.end m))
         [(str out) (.end m)]))))
 
+(def max-digits
+  "How many digits a number may have to be read, those after the point and in
+   the exponent included, on both runtimes. Python's limit for an integer. A
+   number that is written has none."
+  4300)
+
 (defn- parse-number [fail ^String integer rest-of-it i]
+  ;; Before anything reads them: BigInteger takes quadratic time.
+  (when (and (< max-digits (+ (count integer) (count rest-of-it)))
+             (< max-digits (count (str/replace (str integer rest-of-it) #"[-+.eE]" ""))))
+    (fail (str "a number of more than " max-digits " digits at position " i)))
   (if (= "" rest-of-it)
     (if (< (count integer) 19)
       (Long/parseLong integer)
@@ -312,12 +323,12 @@
 (defn read-json
   "Decode a JSON string into a Clojure value: objects become maps with STRING
    keys, arrays become vectors, numbers stay numbers (integers stay
-   integers, of any size; one with a fraction or an exponent is a double).
+   integers; one with a fraction or an exponent is a double).
 
    Strict RFC 8259: s holds one value and white space, nothing else. Throws a
    typed parse ex-info on anything else, on a number beyond the range of a
-   double and on nesting deeper than `max-depth` — never returns a partial
-   result."
+   double or of more than `max-digits` digits, and on nesting deeper than
+   `max-depth` — never returns a partial result."
   ([s] (read-json default-opts s))
   ([{:keys [prefix parse-type]} s]
    (let [fail (fn [msg] (throw (ex-info (str prefix "/read-json: " msg) {:type parse-type})))]

@@ -28,14 +28,15 @@
 (defn- key-name [k] (if (or (keyword? k) (symbol? k)) (name k) k))
 
 (defn- distinct-names
-  "m, unless two of its keys have the same name: one of them would be lost."
-  [m]
-  (let [names (map key-name (keys m))]
-    (when-not (= (count m) (count (set names)))
+  "pairs, a map or a sequence of [key value], unless two keys have the same
+   name: one of them would be lost."
+  [pairs]
+  (let [names (map (fn [[k]] (key-name k)) pairs)]
+    (when-not (= (count names) (count (set names)))
       (let [property (some (fn [[n times]] (when (< 1 times) n)) (frequencies names))]
         (throw (ex-info (str "tools.agents.schema: two properties have the name " (pr-str property))
                         {:type ::duplicate-property :property property}))))
-    m))
+    pairs))
 
 (defn- with-opts [schema opts] (distinct-names (merge schema opts)))
 
@@ -71,7 +72,8 @@
   ([items opts] (with-opts (array items) opts)))
 
 (defn object
-  "An object schema. No args emits an empty properties map. Child schemas
+  "An object schema. No args emits an empty properties map. properties is a
+   map of name to schema, or a sequence of [name schema] pairs. Child schemas
    pass through verbatim; property/required names are encoded with name.
    Omitted or nil required emits no required field; [] emits an empty one.
    For opts without required, use (object properties nil opts). Opts may

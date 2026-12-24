@@ -134,6 +134,8 @@ Decisions made where the documents, the code and the vendors' SDKs disagreed. Mi
 | R115 | MCP: a `:log!` value JSON cannot hold is the tool's own failure on stdio, and a 500 with -32603 over HTTP, where notifications are written with the response. Accepted limit. |
 | R116 | nil as `:http` or `:json` put on a client with `assoc` means the built-in one, in all four clients; in the options of the constructor it is `invalid-options`. |
 | R118 | MCP: an encoded header value is strictly the Base64 of UTF-8 text, else `invalid-base64` and 400; missing padding is accepted. |
+| R120 | A JSON number of more than 4,300 digits, those of fraction and exponent included, is a parse error in linear time, and the message does not quote it. Written numbers have no limit. |
+| R121 | `schema/object` takes a sequence of `[name schema]` pairs as well as a map; two of one name are refused (R109). |
 
 ## Open
 
