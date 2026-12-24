@@ -64,10 +64,11 @@ small hand-written codec in `tools.agents.json` (`src/tools/agents/json.cljc`):
   newline, which MCP's stdio framing depends on; a surrogate without its other
   half is escaped too.
 - `read-json` decodes objects into maps with **string** keys, arrays into
-  vectors, and keeps integers as integers, of any size. It accepts one value
-  and white space, nothing else: text after the value, numbers JSON does not
-  have (`010`, `1.`, `NaN`) or a double cannot hold (`1e400`), and raw control
-  characters in strings are parse errors. Of two equal keys the last counts.
+  vectors, and keeps integers as integers. It accepts one value and white
+  space, nothing else: text after the value, numbers JSON does not have
+  (`010`, `1.`, `NaN`), numbers a double cannot hold (`1e400`), integers of more
+  than 4,300 digits (Python's limit too) and raw control characters in strings
+  are parse errors. Of two equal keys the last counts.
 - Arrays and objects may be nested **1,000 levels** deep, for reading and
   writing, on every thread of both runtimes. One more is a typed error, not a
   `StackOverflowError`.
@@ -183,10 +184,11 @@ has none, and the gemini client uses the same values:
 
 Both are client options on `anthropic/client`, `openai/client` (every openai
 resource namespace and openai.agents), `gemini/client`, `typesafe/client`,
-`mcp.http/connect!` and fusion provider specs. nil disables either; anything
-else but a positive number up to 1e15 is refused with the client's
-`invalid-options`. Override per call with `(assoc client :timeout-ms n)`; `anthropic/request!` and
-`openai/request!` also take both keys per request.
+`mcp.http/connect!` and fusion provider specs. nil disables either. A
+number above 1e15, such as `Long/MAX_VALUE`, is cut to 1e15; zero, a negative
+number, NaN, an infinity and what is no number are refused with the client's
+`invalid-options`. Override per call with `(assoc client :timeout-ms n)`;
+`anthropic/request!` and `openai/request!` also take both keys per request.
 
 The body of a 2xx stream is never timed, so a long SSE stream or an MCP
 `subscriptions/listen` is not cut; bound a stalled stream with

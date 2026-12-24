@@ -81,7 +81,7 @@
         (is (= "/v1beta/models/gemini-2.5-flash" (:path r2)))
         (is (= "/v1beta/tunedModels/my-tuned" (:path r3)))
         ;; httpkit reports the raw path, the JDK server the decoded one
-        (is (contains? #{"/v1beta/models/a%2Fb%23c%20d" "/v1beta/models/a/b#c d"} (:path r4)))
+        (is (contains? #{"/v1beta/models/a/b%23c%20d" "/v1beta/models/a/b#c d"} (:path r4)))
         (is (nil? (:query r4)))))))
 
 (deftest get-404-is-typed-and-empty-model-throws-before-io
@@ -95,7 +95,7 @@
         (is (str/includes? (:body (ex-data e)) "NOT_FOUND"))
         (is (str/starts-with? (ex-message e) "tools.agents.gemini/models-get: HTTP 404")))
       (reset! captured [])
-      (doseq [m ["" nil 42 "models/" "tunedModels/"]]
+      (doseq [m ["" nil 42 "models/" "tunedModels/" "a//b" "a/./b" "a/"]]
         (let [e (ex-of #(g/models-get client m))]
           (is (= :tools.agents.gemini/invalid-request (:type (ex-data e))))
           (is (str/starts-with? (ex-message e) "tools.agents.gemini/models-get: "))))

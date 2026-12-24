@@ -23,7 +23,7 @@
    anthropic-sdk-python: `httpx.Timeout(timeout=600, connect=5.0)`):
    `default-connect-timeout-ms` 5 s and `default-timeout-ms` 600 s. A request
    map key that is ABSENT gets the default; an explicit nil disables that
-   timeout. Semantics, identical on both runtimes:
+   timeout; one above 1e15 ms is cut to that. Semantics, identical on both runtimes:
 
      :connect-timeout-ms  java.net.http HttpClient connectTimeout (a
                           HttpConnectTimeoutException). Per HttpClient, so
@@ -263,40 +263,51 @@
   "Default `:connect-timeout-ms`: 5 s, the same SDKs' `connect=5.0`."
   5000)
 
+(def ^:private max-timeout-ms
+  "About 31,000 years: the JDK cannot add much more to a point in time."
+  1000000000000000)
+
 (defn timeout-option?
   "True for a valid `:timeout-ms` / `:connect-timeout-ms` value: nil
-   (disabled) or a positive number of milliseconds (truncated to a long), at
-   most 1e15, about 31,000 years: the JDK cannot add much more to a point in
-   time. NaN and the infinities are no timeouts."
+   (disabled) or a positive number of milliseconds (truncated to a long). One
+   above 1e15, such as Long/MAX_VALUE for \"no limit\", is cut to 1e15 where it
+   is used. NaN and the infinities are no timeouts."
   [x]
-  (or (nil? x) (and (number? x) (pos? x) (<= x 1e15))))
+  (or (nil? x)
+      (and (number? x) (pos? x) (not (and (float? x) (Double/isInfinite (double x)))))))
+
+(defn- cut-timeout
+  "x, or the longest timeout for a valid one above it. What is no timeout stays
+   as it is, for `check-timeouts!` to refuse."
+  [x]
+  (if (and (some? x) (timeout-option? x) (> x max-timeout-ms)) max-timeout-ms x))
 
 (defn- check-timeouts! [caller opts]
   (doseq [k     [:timeout-ms :connect-timeout-ms]
           :let  [v (get opts k)]
           :when (not (timeout-option? v))]
-    (throw (ex-info (str "tools.agents.http/" caller ": " k " must be nil or a positive number of milliseconds up to 1e15, got: " (pr-str v))
+    (throw (ex-info (str "tools.agents.http/" caller ": " k " must be nil or a positive number of milliseconds, got: " (pr-str v))
                     {:type :tools.agents.http/invalid-request :option k}))))
 
 (defn timeout-opts
   "The two timeout keys resolved from an options map: a key present in `opts`
-   keeps its value (nil disables), an absent key gets the default. Clients
-   merge this into their record at construction."
+   keeps its value (nil disables; above 1e15 it is cut to that), an absent key
+   gets the default. Clients merge this into their record at construction."
   [opts]
-  {:timeout-ms         (if (contains? opts :timeout-ms) (:timeout-ms opts) default-timeout-ms)
-   :connect-timeout-ms (if (contains? opts :connect-timeout-ms) (:connect-timeout-ms opts) default-connect-timeout-ms)})
+  {:timeout-ms         (cut-timeout (if (contains? opts :timeout-ms) (:timeout-ms opts) default-timeout-ms))
+   :connect-timeout-ms (cut-timeout (if (contains? opts :connect-timeout-ms) (:connect-timeout-ms opts) default-connect-timeout-ms))})
 
 (defn with-timeouts
   "req with :timeout-ms and :connect-timeout-ms set from `overrides` when it
    has the key (a per-request override, nil included), else from `client`,
    else the defaults. Every client passes both keys on every request map, so
-   an injected `:http` fn sees the effective values."
+   an injected `:http` fn sees the effective values, cut to 1e15."
   ([req client] (with-timeouts req client nil))
   ([req client overrides]
    (let [pick (fn [k default]
-                (cond (contains? overrides k) (get overrides k)
-                      (and client (contains? client k)) (get client k)
-                      :else default))]
+                (cut-timeout (cond (contains? overrides k) (get overrides k)
+                                   (and client (contains? client k)) (get client k)
+                                   :else default)))]
      (assoc req
             :timeout-ms (pick :timeout-ms default-timeout-ms)
             :connect-timeout-ms (pick :connect-timeout-ms default-connect-timeout-ms)))))
@@ -576,7 +587,7 @@
    (let [in       (stream-body body)
          deadline (if-let [d (find (meta response) ::deadline-ms)]
                     (val d)
-                    (some-> timeout-ms long (+ (monotonic-ms))))
+                    (some-> timeout-ms cut-timeout long (+ (monotonic-ms))))
          within   (fn [p late] (if deadline (deref p (max 1 (- deadline (monotonic-ms))) late) @p))
          result   (promise)
          closed   (promise)

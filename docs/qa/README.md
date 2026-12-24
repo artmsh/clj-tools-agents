@@ -40,7 +40,7 @@ Decisions made where the documents, the code and the vendors' SDKs disagreed. Mi
 | R9 | No message, `ex-data` or attached cause contains a key, token or vault secret. A credential that cannot be a header value is `invalid-credentials` before any request, checked at each attempt for a source. |
 | R10 | Loopback means the parsed host is localhost, in 127.0.0.0/8 or ::1. A URL with userinfo is refused where a credential would go to it, and the refusal does not print it. |
 | R11 | The request loop does not retry a failed token exchange or refresh: one exchange per attempt, two for a 401; a refresh token is posted once. |
-| R12 | An id or name in a path is refused when it is empty, no string, `.` or `..`; everything else is percent-encoded. |
+| R12 | An id or name in a path is refused when it is empty, no string, `.` or `..`; everything else is percent-encoded. For Gemini model names see R122. |
 | R13 | A 2xx body that is JSON of the wrong shape gives `invalid-response` or the client's nearest type. `request!` returns whatever was decoded. |
 | R14 | An environment variable set to the empty string is unset. |
 | R15 | Anthropic: `:api-key` with `:auth-token` is allowed and the key wins. |
@@ -135,6 +135,10 @@ Decisions made where the documents, the code and the vendors' SDKs disagreed. Mi
 | R116 | nil as `:http` or `:json` put on a client with `assoc` means the built-in one, in all four clients; in the options of the constructor it is `invalid-options`. |
 | R117 | A `user_oauth` refresh counts as ended only when it ended with a token: a caller that saw one running which then failed gets its error, never the token it wanted replaced. |
 | R118 | MCP: an encoded header value is strictly the Base64 of UTF-8 text, else `invalid-base64` and 400; missing padding is accepted. |
+| R120 | A JSON integer of more than 4,300 digits is a parse error at once, as in Python, and the message does not quote it. A number with a fraction or an exponent has no limit, since reading it is linear, and neither has a written number. |
+| R121 | `schema/object` takes a sequence of `[name schema]` pairs as well as a map; two of one name are refused (R109). |
+| R122 | A `/` in a Gemini model name goes out as it is, as in python-genai, so that a gateway that routes on provider/model works. Each segment between slashes is percent-encoded; an empty one, `.` and `..` are refused. |
+| R123 | A finite timeout above 1e15 ms, such as `Long/MAX_VALUE`, is cut to 1e15 in every client and in `http/request!`. NaN, infinities, zero, negatives and what is no number are refused. |
 | R124 | The Anthropic `refresh_token` grant takes any 2xx answer with a usable token, as the exchange does (R85), so that a 201 with a rotated token does not lose the login. |
 
 ## Open
