@@ -8,43 +8,13 @@
             [tools.agents.anthropic.agents :as ma]
             [tools.agents.anthropic.batches :as batches]
             [tools.agents.anthropic.credentials :as creds]
+            [tools.agents.anthropic.support :refer [ch default-source err-type expired-creds leaks? oauth-config profile-dir
+                                                    recorder source thrown]]
             [tools.agents.token :as token]))
-
-(defn- ch [n] (str (char n)))
-
-(defn- thrown [f] (try (f) nil (catch Exception e e)))
-
-(defn- err-type [e] (:type (ex-data e)))
-
-(defn- everything
-  "All the text an exception and its causes would show."
-  [e]
-  (str/join "\n" (for [e (take-while some? (iterate ex-cause e))]
-                   (str e " " (pr-str (ex-data e))))))
-
-(defn- leaks? [e secret] (str/includes? (everything e) secret))
-
-(defn- recorder
-  "[http-fn requests]: http-fn records every request and answers like the
-   JDK's client: a header value it cannot build is an exception quoting it."
-  [respond]
-  (let [requests (atom [])]
-    [(fn [req]
-       (doseq [v (vals (:headers req)) :when (some #(< (int %) 32) (str v))]
-         (throw (IllegalArgumentException. (str "invalid header value: \"" v "\""))))
-       (swap! requests conj req)
-       (respond req))
-     requests]))
 
 (def ^:private message-json "{\"id\":\"msg_1\",\"type\":\"message\",\"content\":[]}")
 
 (defn- ok [_] {:status 200 :headers {} :body message-json})
-
-(defn- source [& tokens]
-  (let [left (atom tokens)]
-    (reify token/TokenSource
-      (-token [_] (let [t (first @left)] (when (next @left) (swap! left next)) t))
-      (-invalidate [_ _] false))))
 
 (def ^:private operations
   {"messages-create" #(a/messages-create % {"model" "m"})
@@ -135,31 +105,10 @@
 (defn- token-reply [_]
   {:status 200 :headers {} :body "{\"access_token\":\"at-1\",\"token_type\":\"Bearer\",\"expires_in\":600}"})
 
-(defn- temp-dir ^java.io.File []
-  (.toFile (java.nio.file.Files/createTempDirectory "secrets" (make-array java.nio.file.attribute.FileAttribute 0))))
-
-(defn- profile-dir
-  "A config directory whose default profile is config, with credentials file
-   creds (a map, written 0600)."
-  [config credentials]
-  (let [dir (temp-dir)]
-    (doseq [[sub m] {"configs" config "credentials" credentials} :when m]
-      (let [f (java.io.File. (java.io.File. dir ^String sub) "default.json")]
-        (.mkdirs (.getParentFile f))
-        (spit f (a/write-json m))
-        (java.nio.file.Files/setPosixFilePermissions
-         (.toPath f) (java.nio.file.attribute.PosixFilePermissions/fromString "rw-------"))))
-    dir))
-
-(def ^:private oauth-config {"version" "1.0" "authentication" {"type" "user_oauth" "client_id" "c"}})
-
-(def ^:private expired-creds
-  {"type" "oauth_token" "access_token" "OLDACCESSSECRET" "refresh_token" "REFRESHSECRET" "expires_at" 1})
-
 (defn- profile-token
   "One token from the default profile below dir."
   [dir http]
-  (token/token! (:credential-source (creds/profile-source {:config-dir dir :home (str dir) :getenv {} :http-fn http}))))
+  (token/token! (default-source dir http)))
 
 (deftest token-exchange-goes-to-https-or-real-loopback-only
   (doseq [url refused-urls]
@@ -250,7 +199,6 @@
     [v (mapv #(cond (= 'client %) client (path-id-args %) "id_1" :else {}) arglist) i]))
 
 (deftest no-path-id-may-name-another-resource
-  (is batches/batches-retrieve)
   (let [[http requests] (recorder ok)
         positions (id-positions (a/client {:api-key "k" :http http :base-url "https://x.example"}))]
     (is (<= 38 (count positions)))
