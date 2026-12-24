@@ -187,3 +187,11 @@
   (testing "a wrong argument reaches the function, which answers with its own error"
     (is (= :tools.agents.anthropic.error/invalid-content-block
            (:type (ex-data (try (a/content-blocks 42) (catch Exception e e))))))))
+
+(deftest error-type-knows-every-type-the-library-throws
+  (let [source (apply str (map slurp ["src/tools/agents/anthropic.cljc" "src/tools/agents/anthropic/agents.cljc"
+                                      "src/tools/agents/anthropic/batches.cljc" "src/tools/agents/anthropic/credentials.cljc"]))
+        types  (set (map #(keyword "tools.agents.anthropic.error" (second %))
+                         (re-seq #":type\s+:tools\.agents\.anthropic\.error/([a-z-]+)" source)))]
+    (is (< 15 (count types)))
+    (doseq [t types] (is (s/valid? ::spec/error-type t) t))))

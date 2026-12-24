@@ -7,7 +7,10 @@
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.agents :as ma]
             [tools.agents.anthropic.batches :as batches]
-            [tools.agents.anthropic.support :refer [err-type json-reply recorder thrown]]))
+            [tools.agents.anthropic.credentials :as creds]
+            [tools.agents.anthropic.support :refer [default-source err-type expired-creds json-reply leaks? oauth-config
+                                                    profile-dir recorder thrown]]
+            [tools.agents.token :as token]))
 
 (defn- run
   "(call client) over a transport that answers with replies in order, the last
@@ -167,3 +170,61 @@
         (is (= :tools.agents.anthropic.error/bad-request
                (err-type (thrown #(doseq [item value] (swap! seen conj (or (get item "id") (:id item))))))))
         (is (= ["i1" "i2"] @seen))))))
+
+;; ---------------------------------------------------------------------------
+;; Requests that cannot be built, answers that do not end, interruption
+;; ---------------------------------------------------------------------------
+
+(deftest request-that-cannot-be-built-is-the-callers-error-and-sent-once ; R74
+  (doseq [[what opts req expected]
+          [["a base URL with a space" {:base-url "http://127.0.0.1:1/a b"} {} [:invalid-options :base-url nil]]
+           ["a base URL without a scheme" {:base-url "127.0.0.1"} {} [:invalid-options :base-url nil]]
+           ["a header value" {} {:headers {"x-mine" "SECRET\n"}} [:invalid-request nil "x-mine"]]
+           ["a header name" {} {:headers {"x mine" "SECRET"}} [:invalid-request nil "x mine"]]
+           ["a header the JDK sets itself" {} {:headers {"host" "SECRET"}} [:invalid-request nil "host"]]
+           ["a credential header" {} {:headers {"X-Api-Key" "SECRET\n"}} [:invalid-credentials nil "X-Api-Key"]]
+           ["the other credential header" {} {:headers {"authorization" "SECRET\n"}} [:invalid-credentials nil "authorization"]]
+           ["a method" {} {:method "GE T"} [:invalid-request nil nil]]
+           ["a timeout of the request" {} {:timeout-ms ##Inf} [:invalid-options :timeout-ms nil]]]]
+    (testing what
+      (let [slept (atom 0)
+            e     (binding [a/*sleep-fn* (fn [_] (swap! slept inc))]
+                    ;; The built-in transport: it fails before it connects.
+                    (thrown #(a/request! (a/client (merge {:api-key "k" :base-url "http://127.0.0.1:1"} opts)) "t"
+                                         (merge {:path "/v1/x"} req))))
+            [type & more] expected]
+        (is (= (into [(keyword "tools.agents.anthropic.error" (name type))] more) ((juxt :type :option :header) (ex-data e))))
+        (is (str/starts-with? (str (ex-message e)) "t: "))
+        (is (= 0 @slept) "not retried")
+        (is (not (leaks? e "SECRET")))))))
+
+(deftest error-body-of-a-stream-has-to-end-in-time ; R75
+  (let [writer (java.io.PipedOutputStream.)
+        reader (java.io.PipedInputStream. writer)
+        client (a/client {:api-key "k" :max-retries 0 :timeout-ms 100
+                          :http (constantly {:status 400 :headers {} :body reader})})
+        e      (deref (future (thrown #(a/messages-stream client {}))) 10000 nil)]
+    (is (= [:tools.agents.anthropic.error/api-connection true] ((juxt :type :timeout?) (ex-data e))))
+    (.close writer)))
+
+(deftest interruption-reaches-the-caller-and-nothing-is-sent-again ; R24
+  (doseq [[what opts] {"a request" {:api-key "k"}
+                       "a token exchange" {:credential-source nil}}
+          [op call] message-calls]
+    (testing (str what " " op)
+      (let [[http requests] (recorder (fn [_] (throw (InterruptedException. "stop"))))
+            opts (cond-> opts
+                   (contains? opts :credential-source)
+                   (assoc :credential-source (creds/workload-identity-source
+                                              {:federation-rule-id "r" :organization-id "o" :http-fn http
+                                               :identity-token-fn (constantly "jwt")})))]
+        (is (instance? InterruptedException
+                       (try (call (a/client (assoc opts :http http))) nil
+                            (catch Exception e e)
+                            (finally (Thread/interrupted)))))
+        (is (= 1 (count @requests)))))))
+
+(deftest interrupted-refresh-of-a-profile ; R24
+  (let [dir (profile-dir oauth-config expired-creds)
+        src (default-source dir (fn [_] (throw (InterruptedException. "stop"))))]
+    (is (instance? InterruptedException (try (token/token! src) nil (catch Exception e e) (finally (Thread/interrupted)))))))
