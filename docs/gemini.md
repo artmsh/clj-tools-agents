@@ -65,11 +65,13 @@ contents=...)` puts the model in the **URL path**:
 exactly this reason — `request` never carries a `"model"` key. A bare model
 id like `"gemini-2.5-flash"` gets `"models/"` prepended automatically; a
 `model` already prefixed with `"models/"` or `"tunedModels/"` (e.g. a tuned
-model id) keeps its prefix. The rest is percent-encoded, so a `/`, `#` or `%` in
-it cannot address another endpoint. A name python-genai's `t_model` refuses
-(empty, or with `..`, `?` or `&`), a prefix or `.` alone, and a value that is no
-string throw `:tools.agents.gemini/invalid-request` before any I/O, in every
-function that takes a model.
+model id) keeps its prefix. A `/` in the rest stays, as in python-genai, so
+that a gateway that routes on `provider/model` works; what is between slashes
+is percent-encoded, so a `#` or `%` in it cannot address another endpoint. A
+name python-genai's `t_model` refuses (empty, or with `..`, `?` or `&`), a
+prefix alone, an empty or `.` segment, and a value that is no string throw
+`:tools.agents.gemini/invalid-request` before any I/O, in every function that
+takes a model.
 
 ## Design notes
 

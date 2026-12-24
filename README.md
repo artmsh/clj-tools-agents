@@ -184,10 +184,11 @@ has none, and the gemini client uses the same values:
 
 Both are client options on `anthropic/client`, `openai/client` (every openai
 resource namespace and openai.agents), `gemini/client`, `typesafe/client`,
-`mcp.http/connect!` and fusion provider specs. nil disables either; anything
-else but a positive number up to 1e15 is refused with the client's
-`invalid-options`. Override per call with `(assoc client :timeout-ms n)`; `anthropic/request!` and
-`openai/request!` also take both keys per request.
+`mcp.http/connect!` and fusion provider specs. nil disables either. A
+number above 1e15, such as `Long/MAX_VALUE`, is cut to 1e15; zero, a negative
+number, NaN, an infinity and what is no number are refused with the client's
+`invalid-options`. Override per call with `(assoc client :timeout-ms n)`;
+`anthropic/request!` and `openai/request!` also take both keys per request.
 
 The body of a 2xx stream is never timed, so a long SSE stream or an MCP
 `subscriptions/listen` is not cut; bound a stalled stream with
