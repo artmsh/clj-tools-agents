@@ -11,7 +11,7 @@
 # about half a minute, so they run here, while git holds the lock on main: a move is judged by the act of
 # moving, and nobody has to know a second command. A pass is recorded under the tree, the checks
 # and the versions of the tools, and is not repeated.
-# <git dir>/gate holds passed/, the last 20 logs, and lock (one run at a time).
+# <git dir>/gate holds passed/, the last 20 logs, lock (one run at a time) and last-deleted (see below).
 #
 # main's present checks judge, and the new ones as well when they differ, so that a branch cannot get in by
 # dropping a check. A check is therefore retired, or loosened for code that needs it, in two moves of main:
@@ -133,7 +133,7 @@ case ${1:-} in
 esac
 
 new='' deleted=''
-while read -r _ value ref; do
+while read -r from value ref; do
   case $ref in
     "$main")
       case $value in
@@ -144,6 +144,12 @@ while read -r _ value ref; do
     refs/heads/[Mm][Aa][Ii][Nn])
       say "REFUSED: on a disk that ignores case, $ref is main's file"
       exit 1 ;;
+    refs/heads/*)
+      # git branch -M BRANCH main deletes BRANCH before it asks for main, so the refusal has to say what it was.
+      case $value$from in *[!0]*) case $value in *[!0]*) ;; *)
+        common=$(git rev-parse --path-format=absolute --git-common-dir) && mkdir -p "$common/gate" &&
+          echo "$from ${ref#refs/heads/}" >"$common/gate/last-deleted" ;;
+      esac ;; esac ;;
   esac
 done
 parent=$(ps -o args= -p "$PPID" 2>/dev/null)
@@ -152,6 +158,13 @@ parent=$(ps -o args= -p "$PPID" 2>/dev/null)
 if [ -n "$deleted" ]; then
   case $parent in *pack-refs*) ;; *)
     say "REFUSED: main is not deleted or renamed, and no branch is renamed onto it: what comes back under the name is not checked"
+    common=$(git rev-parse --path-format=absolute --git-common-dir)
+    if read -r was name 2>/dev/null <"$common/gate/last-deleted" && ! git rev-parse -q --verify "refs/heads/$name" >/dev/null; then
+      say "if this was a rename, git has already deleted its branch; put it back with"
+      say "  git branch $name $was"
+    fi
+    left=$common/logs/refs/.tmp-renamed-log
+    [ ! -e "$left" ] || say "git left a file that stops the next rename; remove it with: rm -f '$left'"
     exit 1 ;;
   esac
 fi

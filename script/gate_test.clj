@@ -250,9 +250,11 @@
       (refused "main is not deleted" "branch" "-D" "main")
       (refused "main is not deleted" "update-ref" "-d" "refs/heads/main" (head))
       (refused "main is not deleted" "branch" "-m" "main" "other")
-      (refused "main is not deleted" "branch" "-M" "work" "main")
-      ;; git deletes the branch before it tries to replace main
-      (when-not (zero? (:exit (git* "rev-parse" "-q" "--verify" "refs/heads/work"))) (git "branch" "work" work))
+      (testing "a rename onto main: git deletes the branch first, and the refusal says how to undo that"
+        (let [out (refused "main is not deleted" "branch" "-M" "work" "main")]
+          (when-let [[_ command] (re-find #"gate:   git (branch work \S+)" out)] (apply git (str/split command #" ")))
+          (when-let [[_ file] (re-find #"rm -f '(.*)'" out)] (fs/delete file))
+          (is (= work (head "work")))))
       (git* "update-ref" "-d" "refs/heads/other")))
   (let [{:keys [exit out]} (git* "symbolic-ref" "refs/heads/main" "refs/heads/work")]
     ;; git before 2.46 calls no hook for a symbolic ref
