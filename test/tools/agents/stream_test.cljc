@@ -311,3 +311,19 @@
         (reduce f [] s)
         (stream/close! s)
         (is (= outcome (stream/outcome s)))))))
+
+(deftest the-timeout-bounds-the-body-of-a-non-2xx-answer
+  (let [{:keys [port stop! closed]} (start-stall-server! {:mode :body :status 500})
+        slow (start-stall-server! {:mode :trickle :status 500 :chunks (repeat 200 "x") :delay-ms 100})]
+    (try
+      (doseq [[what port] {"a stalled body" port "a slow body" (:port slow)}]
+        (testing what
+          (let [result (future (try (stream/open-event-stream
+                                     {:request  {:method :post :url (url port "/s") :body "{}" :timeout-ms 700}
+                                      :on-error (fn [_] (throw (ex-info "HTTP 500" {:type ::status})))})
+                                    (catch Throwable e e)))
+                r      (deref result 10000 :still-waiting)]
+            (is (instance? java.net.http.HttpTimeoutException r) (pr-str r)))))
+      (Thread/sleep 300)
+      (is (= 1 @closed) "the connection is closed, not left to the server")
+      (finally (stop!) ((:stop! slow))))))
