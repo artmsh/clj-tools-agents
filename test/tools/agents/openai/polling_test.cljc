@@ -195,6 +195,14 @@
             (is (= :tools.agents.openai/invalid-response (:type data)))
             (is (= 1 (count requests)))))))))
 
+(deftest a-turn-list-whose-data-is-no-array-is-invalid-response
+  (doseq [data [{"a" 1} "s" 42 true nil]
+          page [{"data" data} {"data" data "has_more" true} {"data" data "has_more" true "last_id" "x"}]]
+    (testing (pr-str page)
+      (let [{:keys [data requests]} (poll-pages {} page)]
+        (is (= :tools.agents.openai/invalid-response (:type data)))
+        (is (= 1 (count requests)))))))
+
 (deftest a-turn-that-has-not-settled-keeps-the-poll-going
   (let [done {"id" "t" "status" "completed"}
         {:keys [value sleeps]} (poll-pages {:timeout-ms 9000} {"data" []} {"data" (subagent-turns 0 2)} {"data" [{"id" "t" "status" "queued"}]}
