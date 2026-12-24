@@ -469,7 +469,6 @@
   [pages]
   (let [{:keys [http calls]} (recording-http
                               (fn [req]
-                                (when (< 20 (count (get-in req [:query "seen"] ""))) (throw (Error. "endless")))
                                 {:status 200 :headers {} :body (get pages (get-in req [:query "pageToken"]))}))
         limited (fn [req] (if (< 20 (count @calls)) (throw (Error. "asks for ever")) (http req)))]
     [(try (mapv #(get % "name") (g/models-list-all (fake-client limited)))

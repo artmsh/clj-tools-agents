@@ -314,11 +314,6 @@
 (def ^:private retry-max-delay-ms 60000)     ;; tenacity's max=60.0s
 (def ^:private retry-jitter-ms 1000)         ;; tenacity's jitter=1 (seconds)
 
-(defn- pow2 [n]
-  ;; n is always small (retries-taken, bounded by max-retries), so a plain
-  ;; loop beats Math/pow's float round-trip.
-  (loop [i 0 v 1] (if (>= i n) v (recur (inc i) (* v 2)))))
-
 (defn retry-delay-ms
   "How long to wait before attempt number (retries-taken + 1), in ms —
    python-genai's tenacity `wait_exponential_jitter(initial=1.0, max=60.0,
@@ -327,7 +322,9 @@
    1.0); the 1-arity uses clojure.core/rand."
   ([retries-taken] (retry-delay-ms retries-taken rand))
   ([retries-taken rand-fn]
-   (let [exp    (* retry-initial-delay-ms (pow2 retries-taken))
+   (let [;; Doubling stops at the maximum: 2^54 seconds are too many ms for a long.
+         exp    (loop [i 0 v retry-initial-delay-ms]
+                  (if (or (>= i retries-taken) (>= v retry-max-delay-ms)) v (recur (inc i) (* v 2))))
          jitter (long (* retry-jitter-ms (rand-fn)))]
      (min retry-max-delay-ms (+ exp jitter)))))
 
