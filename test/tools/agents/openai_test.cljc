@@ -369,6 +369,21 @@
     (doseq [[v ms] {"5" 5000 "+5" 5000 "-5" -5000 "5." 5000 ".5" 500 "1.5e1" 15000 "0.0001" 0}]
       (is (= ms (oai/parse-retry-after-ms {"retry-after" v} t0)) v))))
 
+(deftest a-wait-of-more-than-64-characters-is-ignored-and-costs-no-time
+  ;; R105. The wait is read outside every timeout.
+  (let [digits #(apply str (repeat % "0"))]
+    (doseq [[h factor] {"retry-after" 1000 "retry-after-ms" 1}]
+      (testing h
+        (is (= (* 5 factor) (oai/parse-retry-after-ms {h (str "5." (digits 62))} t0)) "64 characters")
+        (is (nil? (oai/parse-retry-after-ms {h (str "5." (digits 63))} t0)) "65 characters")
+        (is (nil? (oai/parse-retry-after-ms {h (str "5" (digits 400))} t0)) "a huge number is no veto either")
+        (doseq [text [(str (digits 8000) "x") (str "1." (digits 8000) "x") (str (digits 60000) "x") (str (digits 60000) ".")
+                      (str "1e" (digits 60000) "x") (apply str (repeat 30000 "a, ")) (str "1" (apply str (repeat 60000 " ")) "x")]]
+          (let [start (System/nanoTime)]
+            (is (nil? (oai/parse-retry-after-ms {h text} t0)))
+            (is (< (quot (- (System/nanoTime) start) 1000000) 1000) (str (count text) " characters"))))))
+    (is (= 9000 (oai/parse-retry-after-ms {"retry-after-ms" (digits 65) "retry-after" "9"} t0)) "passed over for the next source")))
+
 (deftest retry-delay-ms-exponential-backoff-capped
   ;; rand-fn 0.0 => jitter factor exactly 1.0, so this is the raw curve:
   ;; 0.5s, 1s, 2s, 4s, 8s, then capped at MAX_RETRY_DELAY = 8s.
@@ -754,6 +769,39 @@
     (is (= [[0 "c0" "f" "{}"] [1000000000 "c9" "g" "{}"]]
            (calls (tc 1000000000 "c9" "g" "{") (tc 0 "c0" "f" "{}") (tc 1000000000 nil nil "}")))
         "nothing is allocated by the size of an index")))
+
+(deftest a-chat-chunk-with-a-part-of-the-wrong-type-is-invalid-response
+  ;; R107.
+  (let [good    (chunk [(ch {"role" "assistant" "content" "a" "tool_calls" [{"index" 0 "id" "c" "function" {"name" "f" "arguments" "{"}}]}
+                            "logprobs" {"content" [{"token" "a"}]})])
+        call    #(chunk [(ch {"tool_calls" [%]})])
+        refused {"choices"                    (map #(assoc (chunk []) "choices" %) [{"index" 0} "x" 5 true])
+                 "a choice"                   (map #(chunk [%]) [nil 5 "x" [] true])
+                 "the index of a choice"      (map #(chunk [(ch {} "index" %)]) ["0" -1 1.5 {} true])
+                 "delta"                      (map #(chunk [(ch %)]) [5 "x" [] true])
+                 "finish_reason"              (map #(chunk [(ch {} "finish_reason" %)]) [5 {} ["stop"] true])
+                 "logprobs"                   (map #(chunk [(ch {} "logprobs" %)]) [5 "x" [] true {"content" 5} {"refusal" {"a" 1}} {"content" "x"}])
+                 "role, content and refusal"  (for [k ["role" "content" "refusal"], v [5 {} ["x"] true]] (chunk [(ch {k v})]))
+                 "tool_calls"                 (map #(chunk [(ch {"tool_calls" %})]) [5 "x" {"index" 0} true])
+                 "a tool call"                (map call [nil 5 "x" []])
+                 "the index of a call"        (map #(call {"index" % "id" "d"}) ["0" -1 0.5 {}])
+                 "id, type and function"      (for [k ["id" "type" "function"], v [5 [] true]] (call {"index" 0 k v}))
+                 "name and arguments"         (for [k ["name" "arguments"], v [5 {} [] true]] (call {"index" 0 "function" {k v}}))
+                 "a custom call"              (map #(call {"index" 0 "custom" %}) [5 [] {"input" 5} {"name" {}}])
+                 "function_call"              (map #(chunk [(ch {"function_call" %})]) [5 "x" {"arguments" 5}])}]
+    (doseq [[what chunks] refused, bad chunks, [where before] {"first" [] "later" [good]}]
+      (testing (str what ", " where ": " (pr-str (get bad "choices")))
+        (let [e (try (oai/accumulate-chat-completion-stream (conj before bad)) nil (catch Exception e e))]
+          (is (= {:type :tools.agents.openai/invalid-response :status nil :body nil} (ex-data e)))
+          (is (str/starts-with? (str (ex-message e)) "tools.agents.openai/accumulate-chat-completion-chunk: ")))))
+    (testing "null is no value, and what the SDK does not know keeps its first value"
+      (is (= "ab" (oai/completion-text (oai/accumulate-chat-completion-stream
+                                        [good (chunk nil) (chunk [(ch nil)]) (chunk [(ch {"content" nil "tool_calls" nil "x" 1})])
+                                         (chunk [(ch {"content" "b" "x" "y"} "logprobs" {"content" nil})])])))))
+    (testing "numbers of any size add up"
+      (is (= (inc (bigint Long/MAX_VALUE))
+             (get-in (oai/accumulate-chat-completion-stream [(chunk [(ch {"n" Long/MAX_VALUE})]) (chunk [(ch {"n" 1})])])
+                     ["choices" 0 "message" "n"]))))))
 
 (deftest accumulate-chat-choices-by-index-logprobs-and-usage
   (let [lp (fn [& toks] {"content" (mapv (fn [t] {"token" t "logprob" -0.1}) toks) "refusal" nil})
