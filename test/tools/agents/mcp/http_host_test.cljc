@@ -58,13 +58,16 @@
         gate (promise)
         srv (server/server {:name "s" :tools [{:name "wait" :handler (fn [_ _] (swap! running inc) (deref gate 60000 "gave up"))}]})]
     (with-server [s (http/serve! srv nil)]
-      (let [calls (mapv (fn [_] (let [p (promise)]
+      (let [wait-for (fn [k] (loop [left 1000] (when (and (pos? left) (< @running k)) (Thread/sleep 10) (recur (dec left)))))
+            calls (mapv (fn [i] (let [p (promise)]
+                                  ;; macOS refuses connections when 128 wait to be accepted
+                                  (wait-for (- i 40))
                                   (doto (Thread. (fn [] (deliver p (try (text-of (post (:port s) (call-message "wait")))
                                                                         (catch Exception e (class e))))))
                                     (.setDaemon true) (.start))
                                   p))
                         (range n))]
-        (loop [left 1000] (when (and (pos? left) (< @running at-once)) (Thread/sleep 10) (recur (dec left))))
+        (wait-for at-once)
         (Thread/sleep 300)
         (is (= at-once @running))
         (deliver gate "opened")
