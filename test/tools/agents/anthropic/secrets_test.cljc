@@ -196,3 +196,35 @@
     (let [e (thrown #(a/client (assoc opts :base-url url)))]
       (is (= :tools.agents.anthropic.error/invalid-credentials (err-type e)) (pr-str url opts))
       (is (not (leaks? e "PWSECRET"))))))
+
+;; ---------------------------------------------------------------------------
+;; A 2xx token reply that cannot be used
+;; ---------------------------------------------------------------------------
+
+(def ^:private unusable-replies
+  {"cut short"             "{\"access_token\":\"ATSECRET\",\"expires_in\":60"
+   "form encoded"          "access_token=ATSECRET&expires_in=60"
+   "a JSON string"         "\"ATSECRET\""
+   "an array"              "[\"ATSECRET\"]"
+   "no expires_in value"   "{\"access_token\":\"ATSECRET\",\"expires_in\":\"ATSECRET\"}"
+   "token in error fields" "{\"error\":\"ATSECRET\",\"error_description\":\"ATSECRET\"}"
+   "not a string"          "{\"access_token\":{\"v\":\"ATSECRET\"},\"expires_in\":60}"
+   "control character"     "{\"access_token\":\"ATSECRET\\n\",\"expires_in\":60}"
+   "blank"                 "{\"access_token\":\"  \",\"expires_in\":60}"})
+
+(deftest unusable-token-reply-is-described-but-never-quoted
+  (doseq [[what body] (assoc unusable-replies "token_type" "{\"access_token\":\"x\",\"expires_in\":60,\"token_type\":\"ATSECRET\"}")]
+    (testing (str "jwt-bearer: " what)
+      (let [e (thrown #(creds/exchange-token!
+                        (assoc exchange-opts :http-fn (constantly {:status 200 :headers {"request-id" "req_1"} :body body}))))]
+        (is (= [:tools.agents.anthropic.error/token-exchange 200 nil "req_1"]
+               ((juxt :type :status :body :request-id) (ex-data e))))
+        (is (str/includes? (str (ex-message e)) (str (count body) " bytes")))
+        (is (not (leaks? e "ATSECRET"))))))
+  (doseq [[what body] unusable-replies]
+    (testing (str "refresh: " what)
+      (let [e (thrown #(profile-token (profile-dir oauth-config expired-creds)
+                                      (constantly {:status 200 :headers {} :body body})))]
+        (is (= [:tools.agents.anthropic.error/token-exchange 200] ((juxt :type :status) (ex-data e))))
+        (is (str/includes? (str (ex-message e)) (str (count body) " bytes")))
+        (is (not (leaks? e "ATSECRET")))))))
