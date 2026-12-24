@@ -194,6 +194,14 @@
         (is (= ::json/parse-error (first (outcome #((:read c) "1")))))
         (is (= ::json/encode-error (first (outcome #((:write c) 1)))))))))
 
+(deftest an-encoding-error-names-the-class-not-the-value
+  (doseq [v [#{"SECRET"} (java.util.HashMap. {"api_key" "SECRET"}) {["SECRET"] 1} {"tool" (java.util.ArrayList. ["SECRET"])}
+             (with-meta #{1} {:type "SECRET"})]]
+    (let [e (thrown #(json/write-json v))]
+      (is (= ::json/encode-error (:type (ex-data e))))
+      (is (not (str/includes? (str (ex-message e) (ex-data e)) "SECRET"))))
+    (is (str/starts-with? (str (ex-message (thrown #(json/write-json #{1})))) "tools.agents.json/write-json: unsupported value: clojure.lang."))))
+
 ;; ---------------------------------------------------------------------------
 ;; JSON Lines
 ;; ---------------------------------------------------------------------------
