@@ -463,3 +463,40 @@
     (doseq [[what f] entry-points]
       (is (= [:tools.agents.gemini/invalid-options 0 0]
              (refused (assoc (g/client {:api-key "k"}) :max-retries n) f)) (str what (pr-str n))))))
+
+(defn- listing
+  "models-list-all over pages, a map of pageToken -> body String."
+  [pages]
+  (let [{:keys [http calls]} (recording-http
+                              (fn [req]
+                                (when (< 20 (count (get-in req [:query "seen"] ""))) (throw (Error. "endless")))
+                                {:status 200 :headers {} :body (get pages (get-in req [:query "pageToken"]))}))
+        limited (fn [req] (if (< 20 (count @calls)) (throw (Error. "asks for ever")) (http req)))]
+    [(try (mapv #(get % "name") (g/models-list-all (fake-client limited)))
+          (catch Throwable e (or (:type (ex-data e)) (ex-message e))))
+     (count @calls)]))
+
+(deftest models-list-all-follows-every-token-once
+  (is (= [["a" "b"] 4]
+         (listing {nil "{\"nextPageToken\":\"1\"}"
+                   "1" "{\"models\":[{\"name\":\"a\"}],\"nextPageToken\":\"2\"}"
+                   "2" "{\"models\":[],\"nextPageToken\":\"3\"}"
+                   "3" "{\"models\":[{\"name\":\"b\"}]}"}))
+      "an empty page with a token is not the end")
+  (testing "a token that comes back"
+    (is (= [:tools.agents.gemini/json-parse-error 2]
+           (listing {nil "{\"nextPageToken\":\"1\"}" "1" "{\"models\":[{\"name\":\"a\"}],\"nextPageToken\":\"1\"}"})))
+    (is (= [:tools.agents.gemini/json-parse-error 3]
+           (listing {nil "{\"nextPageToken\":\"1\"}" "1" "{\"nextPageToken\":\"2\"}" "2" "{\"nextPageToken\":\"1\"}"})))
+    (testing "also the one the caller began with"
+      (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{\"models\":[{}],\"nextPageToken\":\"t\"}"}))]
+        (doseq [params [{"pageToken" "t"} {:pageToken "t"}]]
+          (reset! calls [])
+          (is (= :tools.agents.gemini/json-parse-error
+                 (:type (ex-data (thrown #(dorun (take 9 (g/models-list-all (fake-client http) params))))))))
+          (is (= 1 (count @calls)))))))
+  (testing "a page of another shape"
+    (doseq [body ["[]" "42" "null" "\"x\"" "{\"models\":5}" "{\"models\":{\"a\":1}}" "{\"models\":[5]}" "{\"models\":[],\"nextPageToken\":5}"]]
+      (is (= [:tools.agents.gemini/json-parse-error 1] (listing {nil body})) body)))
+  (testing "no page has a model"
+    (is (= [[] 1] (listing {nil "{}"})) "protobuf leaves an empty list out")))
