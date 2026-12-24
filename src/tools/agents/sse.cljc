@@ -66,7 +66,7 @@
                  (unreduced (rf result (apply str ps)))))))
         ([result ^String chunk]
          (let [n    (count chunk)
-               skip (if (and @cr? (pos? n) (= \newline (.charAt chunk 0))) 1 0)]
+               skip (if (and @cr? (pos? n) (= \newline (get chunk 0))) 1 0)]
            (when (pos? n) (vreset! cr? false))
            (loop [result result
                   i      skip
@@ -79,7 +79,7 @@
                    result)
 
                :else
-               (let [c (.charAt chunk i)]
+               (let [c (get chunk i)] ; not .charAt: a Java call takes microseconds on Babashka before 1.13
                  (case c
                    \newline
                    (recur (flush! result (subs chunk start i)) (inc i) (inc i))
@@ -89,7 +89,7 @@
                          nxt  (inc i)]
                      (cond
                        (= nxt n)                        (do (vreset! cr? true) res)
-                       (= \newline (.charAt chunk nxt)) (recur res (inc nxt) (inc nxt))
+                       (= \newline (get chunk nxt)) (recur res (inc nxt) (inc nxt))
                        :else                            (recur res nxt nxt)))
 
                    (recur result (inc i) start)))))))))))
