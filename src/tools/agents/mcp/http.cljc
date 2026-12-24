@@ -57,15 +57,11 @@
            {:type :tools.agents.mcp.error/invalid-base64} cause))
 
 (defn- strict-utf8
-  "The text of UTF-8 bytes. A decoder of its own, since `String.` puts a
-   replacement character for what is no UTF-8."
+  "The text of UTF-8 bytes. `String.` puts a replacement character for what is
+   no UTF-8, and so gives other bytes back."
   [^bytes bs]
-  (try
-    (str (.decode (doto (.newDecoder java.nio.charset.StandardCharsets/UTF_8)
-                    (.onMalformedInput java.nio.charset.CodingErrorAction/REPORT)
-                    (.onUnmappableCharacter java.nio.charset.CodingErrorAction/REPORT))
-                  (java.nio.ByteBuffer/wrap bs)))
-    (catch java.nio.charset.CharacterCodingException e (throw (not-base64-text e)))))
+  (let [s (String. bs "UTF-8")]
+    (if (java.util.Arrays/equals bs (.getBytes s "UTF-8")) s (throw (not-base64-text nil)))))
 
 (defn bytes->utf8
   "Inverse of `utf8-bytes`. Bytes that are no UTF-8, overlong forms and
@@ -1037,8 +1033,9 @@
    not exist, hence the reflection): 200 platform threads at most."
   ^java.util.concurrent.ExecutorService []
   (if (cheap-threads?)
-    (.invoke (.getMethod java.util.concurrent.Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
-             nil (object-array 0))
+    #?(:bb  (java.util.concurrent.Executors/newVirtualThreadPerTaskExecutor)
+       :clj (.invoke (.getMethod java.util.concurrent.Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
+                     nil (object-array 0)))
     (doto (java.util.concurrent.ThreadPoolExecutor.
            200 200 60 java.util.concurrent.TimeUnit/SECONDS
            (java.util.concurrent.LinkedBlockingQueue.)
