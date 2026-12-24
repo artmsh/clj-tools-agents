@@ -446,9 +446,9 @@ Non-status error types:
 | while reducing a stream: the connection fails mid-body | `:tools.agents.openai/api-connection-error` |
 | request rejected before any I/O (bad `:as`; files/images: missing/unsupported file or required field; a model, file, batch, agent, session or other id that is empty, `.`, `..` or no String — the SDK's `ValueError`; batches: a request that is no map or has a bad `custom_id` in `batch-input-jsonl`, named by its position, no result file id in `batches-results`), or one that cannot be built: a header (`:header` is its name; the value is not shown), the path, the method or the content type of a part. Never retried | `:tools.agents.openai/invalid-request` |
 | `files-wait-for-processing` gave up after `:max-wait-ms` (the SDK's `RuntimeError`; not an HTTP timeout; never retried) | `:tools.agents.openai/wait-timeout` |
-| a resource function got JSON that is no object (with `:status`, `:body`, `:headers`); response has no `"output"` / `"choices"` array, or an empty `"choices"`; a batch result line without a string `custom_id`, or a repeated one; malformed base64 in an embedding or image; a file, batch or turn list of the wrong shape; a negative, fractional or, for a chat tool call, missing index in a stream | `:tools.agents.openai/invalid-response` |
+| a resource function got JSON that is no object (with `:status`, `:body`, `:headers`); response has no `"output"` / `"choices"` array, or an empty `"choices"`; a batch result line without a string `custom_id`, or a repeated one; malformed base64 in an embedding or image; a file, batch or turn list of the wrong shape; a negative, fractional or, for a chat tool call, missing index in a stream; a chat chunk with a part of the wrong type | `:tools.agents.openai/invalid-response` |
 | structurally wrong content (non-array `"content"`, non-string `"text"`, non-string non-null `"content"`) | `:tools.agents.openai/invalid-content-shape` |
-| webhook: bad timestamp format, timestamp outside tolerance, or no matching signature (`InvalidWebhookSignatureError`) | `:tools.agents.openai/invalid-webhook-signature-error` |
+| webhook: bad timestamp format (more than 64 characters included), timestamp outside tolerance, or no matching signature (`InvalidWebhookSignatureError`) | `:tools.agents.openai/invalid-webhook-signature-error` |
 | webhook: `webhook-id` / `webhook-timestamp` / `webhook-signature` header absent (`:header` in ex-data) | `:tools.agents.openai/missing-webhook-header` |
 | webhook: no `:secret`, no client `:webhook-secret` and no `OPENAI_WEBHOOK_SECRET`, or each of them blank | `:tools.agents.openai/missing-webhook-secret` |
 | webhook: `whsec_` secret is not valid base64 or holds no key bytes (the secret is not shown) | `:tools.agents.openai/invalid-webhook-secret` |
@@ -529,7 +529,8 @@ first, then `retry-after` as (possibly fractional) seconds, then `retry-after`
 as an HTTP-date. A value that is no plain decimal number (`5d`, `0x1p3`, `NaN`,
 `inf`) or a date past the year 9999 is passed over for the next source; no
 value makes it throw or hides the status error. A number too large for a long is
-a wait above two minutes. Only the RFC-1123 date spelling is handled; the obsolete
+a wait above two minutes. A value of more than 64 characters is not read at all.
+Only the RFC-1123 date spelling is handled; the obsolete
 RFC-850 and asctime forms that Python's `email.utils.parsedate_tz` also
 accepts parse to `nil` here and fall back to exponential backoff. Date
 arithmetic is a hand-rolled `days-from-civil` rather than `java.time`, so it
@@ -627,7 +628,10 @@ and Chat Completions streaming-events references, and openai-python @
   `:tools.agents.openai/invalid-response`); a truthy `finish_reason` replaces; `logprobs`
   `content`/`refusal` arrays append; `usage` and `system_fingerprint` follow
   the latest chunk, so the `include_usage` chunk (empty `choices`, sent last)
-  sets `usage`. Chunks whose `object` is not `chat.completion.chunk` (Azure's
+  sets `usage`. `choices` that is no array, or a part of a choice with the
+  wrong type (a `delta` that is no object, a `content` that is no string, a
+  negative `index`), throws `:tools.agents.openai/invalid-response`; null counts
+  as absent. Chunks whose `object` is not `chat.completion.chunk` (Azure's
   async content filter) are skipped, as in the SDK.
 - **Truncation.** A stream cut off at an event boundary reduces normally.
   Responses has no end marker on the wire besides its terminal event, so
