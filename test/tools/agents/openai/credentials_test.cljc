@@ -436,12 +436,12 @@
 (deftest unusable-options-are-refused-when-the-source-is-built
   (let [base {:identity-provider-id "i" :service-account-id "s"
               :provider {:token-type :jwt :get-token (constantly "t")}}]
-    (doseq [bad [{:token-exchange-url "https://user:pw-SECRET@auth.fake/oauth/token"}
+    (doseq [bad [{:token-exchange-url "https://usr-SECRET:pw-SECRET@auth.fake/oauth/token"}
                  {:refresh-buffer-seconds ##Inf} {:refresh-buffer-seconds 1e30} {:refresh-buffer-seconds ##NaN}]]
       (testing (pr-str bad)
         (let [e (thrown #(creds/workload-identity-source (merge base bad)))]
           (is (= :tools.agents.openai/invalid-credentials (:type (ex-data e))))
-          (is (leak-free? e "pw-SECRET" "user")))))))
+          (is (leak-free? e "SECRET")))))))
 
 (deftest construction-validates-and-never-fetches
   (let [never {:token-type :jwt :get-token #(throw (ex-info "must not be called" {}))}
