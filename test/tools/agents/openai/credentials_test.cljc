@@ -265,6 +265,37 @@
             (is (str/includes? (ex-message e) (str "status " status)))
             (is (= 1 @hits) (str status " not retried"))))))))
 
+(deftest an-exchange-that-redirects-is-refused-and-not-followed
+  (doseq [status [301 302 303 307 308]]
+    (testing (str status)
+      (let [paths (atom [])]
+        (with-server
+          (fn [{:keys [path]}]
+            (swap! paths conj path)
+            (if (= "/oauth/token" path)
+              (merge (exchange-ok "oai-access-SECRET" 3600) {:status status :headers {"location" "/elsewhere"}})
+              (exchange-ok "oai-access-SECRET" 3600)))
+          (fn [port]
+            (let [e (thrown #(token/token! (source port)))]
+              (is (= {:type :tools.agents.openai/token-exchange-error :status status} (ex-data e)))
+              (is (leak-free? e "oai-access-SECRET" "subject-jwt-SECRET"))
+              (is (= ["/oauth/token"] @paths)))))))))
+
+(deftest a-token-that-has-expired-on-arrival-is-refused-and-not-cached
+  (doseq [expires-in [-1 0 -3600 -0.5]]
+    (testing (str expires-in)
+      (let [answers (atom [expires-in expires-in 3600])]
+        (with-server
+          (fn [_] (let [n (first @answers)] (swap! answers rest) (exchange-ok "oai-access-SECRET" n)))
+          (fn [port]
+            (let [src (source port)]
+              (dotimes [_ 2]
+                (let [e (thrown #(token/token! src))]
+                  (is (= :tools.agents.openai/token-exchange-error (:type (ex-data e))))
+                  (is (leak-free? e "oai-access-SECRET" "subject-jwt-SECRET"))))
+              (is (= "oai-access-SECRET" (token/token! src)))
+              (is (= [] @answers)))))))))
+
 (deftest exchange-malformed-2xx-does-not-leak
   (doseq [[body why] [["{\"access_token\":\"oai-LEAKED\"}" "missing expires_in"]
                       ["{\"access_token\":\"oai-LEAKED\",\"expires_in\":\"3600\"}" "string expires_in"]
