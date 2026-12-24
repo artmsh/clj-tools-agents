@@ -4,7 +4,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [clojure.string :as str]
             [tools.agents.http :as http]
-            [tools.agents.test-support :refer [start-server! start-stall-server!]]))
+            [tools.agents.test-support :refer [start-abort-server! start-server! start-stall-server!]]))
 
 (defn- url [port path] (str "http://127.0.0.1:" port path))
 
@@ -18,6 +18,8 @@
                        c)]
         (.write out b 0 (alength b))))
     (.toByteArray out)))
+
+(defn- thrown [f] (try (f) nil (catch Throwable e e)))
 
 (defn- all-bytes ^bytes []
   (byte-array (map unchecked-byte (range 256))))
@@ -322,14 +324,48 @@
   (is (= :tools.agents.http/invalid-response
          (:type (ex-data (try (http/stream-body 42) nil (catch Exception e e)))))))
 
+(deftest error-body-reads-within-what-is-left-of-the-timeout
+  (testing "an answer that comes in time, or from an injected request fn"
+    (let [{:keys [port stop!]} (start-server! 0 "/e" (fn [_] {:status 500 :body "ö boom"}))]
+      (try
+        (doseq [timeout [{} {:timeout-ms nil} {:timeout-ms 60000}]]
+          (is (= "ö boom" (http/error-body (http/request! (merge {:method :get :url (url port "/e") :as :stream} timeout))))))
+        (finally (stop!))))
+    (is (= ["abc" "abc" "" "abc"]
+           (map #(http/error-body {:status 500 :body %} 60000) ["abc" (.getBytes "abc" "UTF-8") nil (http/stream-body "abc")])))
+    (is (= "abc" (http/error-body {:body "abc"} nil))))
+  (testing "a body that stalls: the time of the request counts, not that of the call"
+    (let [{:keys [port stop!]} (start-stall-server! {:mode :body :status 500})]
+      (try
+        (let [resp   (http/request! {:method :get :url (url port "/") :as :stream :timeout-ms 500})
+              result (future (try (http/error-body resp nil) (catch Throwable e e)))]
+          (is (instance? java.net.http.HttpTimeoutException (deref result 10000 :still-waiting))))
+        (testing "an injected fn"
+          (let [resp   (with-meta (http/request! {:method :get :url (url port "/") :as :stream}) nil)
+                result (future (try (http/error-body resp 100) (catch Throwable e e)))]
+            (is (instance? java.net.http.HttpTimeoutException (deref result 10000 :still-waiting)))))
+        (testing "an interruption"
+          (let [resp   (http/request! {:method :get :url (url port "/") :as :stream})
+                result (promise)
+                t      (Thread. (fn [] (deliver result (try (http/error-body resp) (catch Throwable e e)))))]
+            (.start t)
+            (Thread/sleep 100)
+            (.interrupt t)
+            (is (instance? InterruptedException (deref result 10000 :still-waiting)))))
+        (finally (stop!)))))
+  (testing "a body that is cut off is an IOException"
+    (let [{:keys [port stop!]} (start-abort-server! 0 {:status 500 :chunks ["part"]})]
+      (try
+        (is (instance? java.io.IOException
+                       (thrown #(http/error-body (http/request! {:method :get :url (url port "/") :as :stream})))))
+        (finally (stop!))))))
+
 (deftest request-fn?-accepts-fns-and-vars-only
   (is (http/request-fn? http/request!))
   (is (http/request-fn? #'http/request!))
   (is (http/request-fn? (fn [_])))
   (doseq [x [nil "s" :k 'sym {} [] #{}]]
     (is (not (http/request-fn? x)) (pr-str x))))
-
-(defn- thrown [f] (try (f) nil (catch Throwable e e)))
 
 (deftest a-request-that-cannot-be-built-is-typed-and-shows-no-value
   (doseq [[req problem header]

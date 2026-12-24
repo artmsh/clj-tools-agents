@@ -30,10 +30,12 @@
    reduce then returns the accumulated result normally instead of throwing,
    and `(outcome s)` is `:cancelled`. No event reaches `:done?`, `:decode`
    or the reducing fn after `close!`, also none that was already read, and
-   the outcome is `:cancelled` whatever would have come next. `close!` before the reduce starts
-   makes the reduce return `init` untouched. There is no read-idle timeout:
-   a client's `:timeout-ms` bounds only the wait for the response headers
-   (inside `:open!`), never the body, so a stalled server blocks the read
+   the outcome is `:cancelled` whatever would have come next. `close!`
+   before the reduce starts makes the reduce return `init` untouched. There
+   is no read-idle timeout:
+   a client's `:timeout-ms` bounds only what happens inside `:open!`, the
+   wait for the response headers and the body of a non-2xx answer, never the
+   body of the stream, so a stalled server blocks the read
    until someone calls `close!` (e.g. from a watchdog thread).
 
    TRUNCATION IS THE CALLER'S CONCERN. A stream that hits EOF without a
@@ -68,27 +70,21 @@
 
 (defn- two-xx? [status] (and status (<= 200 status 299)))
 
-(defn- slurp-and-close
-  "The body of a non-2xx streamed response as a UTF-8 String, closing it."
-  [^java.io.InputStream in]
-  (when in
-    (with-open [in in]
-      (String. (.readAllBytes in) "UTF-8"))))
-
 (defn- attempt-fn
   "One exchange: send with `:as :stream`. A 2xx response is returned with
-   its body still an unread InputStream. Any other status has its body
-   slurped to a String and closed, and is returned as
+   its body still an unread InputStream. Any other status has its body read
+   to a String and closed, within the request's :timeout-ms
+   (tools.agents.http/error-body), and is returned as
    {:status :headers :body String}. A transport exception propagates. A
    String or byte[] body from an injected send fn is read as a stream
    (tools.agents.http/stream-body)."
   [send! request]
   (fn []
     (let [resp (send! (assoc request :as :stream))
-          resp (update resp :body http/stream-body)]
+          {:keys [timeout-ms]} (http/timeout-opts request)]
       (if (two-xx? (:status resp))
-        resp
-        (assoc resp :body (slurp-and-close (:body resp)))))))
+        (update resp :body http/stream-body)
+        (assoc resp :body (http/error-body resp timeout-ms))))))
 
 (defn- done-xf
   "Stop at the first event matching done? (the event itself is not emitted)."
@@ -112,7 +108,7 @@
       ([result] (rf result))
       ([result ev]
        (if @cancelled?
-         (do (reset! outcome* :cancelled) (reduced result))
+         (do (compare-and-set! outcome* nil :cancelled) (reduced result))
          (rf result ev))))))
 
 (defn- event-xform [{:keys [decode done? xform]} cancelled? outcome*]
@@ -174,7 +170,10 @@
    opts:
 
      :request       request map for tools.agents.http/request! — required.
-                    `:as` is forced to :stream.
+                    `:as` is forced to :stream. Its `:timeout-ms` also
+                    bounds the body of a non-2xx answer. A client that sets
+                    the timeout in `:send!` instead needs it here only for
+                    an injected request fn.
      :open!         (fn [attempt]) -> response. The caller's retry wrapper.
                     `attempt` is a zero-arg fn performing one exchange: it
                     returns a 2xx response with an unread InputStream body,

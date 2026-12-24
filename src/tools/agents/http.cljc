@@ -31,7 +31,9 @@
      :timeout-ms          a deadline from send until `.send`'s response is
                           complete: the WHOLE response, body included, for
                           :as :string/:bytes; only until the response HEADERS
-                          for :as :stream. A stream's body is never cut by it,
+                          for :as :stream, plus the body when it is no
+                          stream but an error to be read (`error-body`). The
+                          body of a 2xx stream is never cut by it,
                           so a long SSE stream (or an MCP subscriptions/listen)
                           may run for hours; bound a stalled stream with
                           tools.agents.stream/close! from a watchdog.
@@ -360,6 +362,8 @@
     :bytes  (java.net.http.HttpResponse$BodyHandlers/ofByteArray)
     :stream (java.net.http.HttpResponse$BodyHandlers/ofInputStream)))
 
+(defn- monotonic-ms ^long [] (quot (System/nanoTime) 1000000))
+
 (defn- await-response
   "The response of a sendAsync future, waiting at most timeout-ms (nil: no
    limit). The future completes when the body handler does: at the headers
@@ -428,7 +432,8 @@
                   :stream (java.io.InputStream)
      :timeout-ms  deadline in ms for the whole response with :as
                   :string/:bytes, for the response headers only with :as
-                  :stream (the body of a stream is never timed); default
+                  :stream (the body of a stream is never timed, but see
+                  `error-body`); default
                   `default-timeout-ms` (600 s) when the key is absent, none
                   when nil. See the ns docstring
      :connect-timeout-ms
@@ -443,7 +448,8 @@
 
    With `:as :stream` the call returns once the response headers arrive, and
    the caller owns the body: close it, e.g. with `with-open`, on every path,
-   including non-2xx responses, or the pooled connection stays checked out.
+   including non-2xx responses (`error-body` reads and closes those), or the
+   pooled connection stays checked out.
 
    Throws only when no response arrives: the transport exception (an
    IOException such as ConnectException, HttpConnectTimeoutException or
@@ -473,11 +479,13 @@
         (add-header! builder (param-name k) v))
       (set-method! builder method (if multipart (multipart-publisher multipart boundary) (publisher body)))
       (let [^java.net.http.HttpClient c (or (:client req) (shared-client connect-timeout-ms))
-            ^java.net.http.HttpResponse resp
-            (await-response (.sendAsync c (.build builder) handler) timeout-ms)]
-        {:status  (.statusCode resp)
-         :headers (normalize-headers (.map (.headers resp)))
-         :body    (.body resp)}))))
+            request  (.build builder)
+            deadline (some-> timeout-ms long (+ (monotonic-ms)))
+            ^java.net.http.HttpResponse resp (await-response (.sendAsync c request handler) timeout-ms)]
+        (with-meta {:status  (.statusCode resp)
+                    :headers (normalize-headers (.map (.headers resp)))
+                    :body    (.body resp)}
+          {::deadline-ms deadline})))))
 
 (defn stream-body
   "The body of an `:as :stream` response as a java.io.InputStream. An
@@ -493,6 +501,41 @@
     :else (throw (ex-info (str "tools.agents.http/stream-body: unsupported :as :stream body "
                                (.getName (class body)))
                           {:type :tools.agents.http/invalid-response}))))
+
+(defn error-body
+  "The body of a response to an `:as :stream` request that will not be
+   streamed, a non-2xx one for example, as a UTF-8 String. Closes the body.
+
+   It is part of the answer, so it has to arrive within the request's
+   `:timeout-ms`: `request!` leaves the time it ends in the metadata of its
+   response. For a response without it, from an injected request fn,
+   `timeout-ms` counts from now (default `default-timeout-ms`; nil: no limit).
+   When the time is up the body is closed, which ends the connection, and
+   HttpTimeoutException is thrown, as for the headers. An interruption closes
+   it too and propagates."
+  (^String [response] (error-body response default-timeout-ms))
+  (^String [{:keys [body] :as response} timeout-ms]
+   (let [in       (stream-body body)
+         deadline (if-let [d (find (meta response) ::deadline-ms)]
+                    (val d)
+                    (some-> timeout-ms long (+ (monotonic-ms))))
+         result   (promise)
+         ;; A thread of its own: nothing else ends a read that the server, or
+         ;; the stream of an injected fn, never answers. A daemon, unlike the
+         ;; threads of `future`, so it cannot delay the end of the process.
+         _        (doto (Thread. (fn [] (deliver result (try {:bytes (.readAllBytes in)}
+                                                             (catch Throwable e {:error e})))))
+                    (.setDaemon true)
+                    (.start))
+         {:keys [bytes error]}
+         (try
+           (if deadline
+             (deref result (max 1 (- deadline (monotonic-ms))) {:error (java.net.http.HttpTimeoutException. "request timed out")})
+             @result)
+           (finally
+             (.close in)))]
+     (when error (throw error))
+     (String. ^bytes bytes "UTF-8"))))
 
 (defn request-fn?
   "True when x can serve as a client's `:http` option: a function or var
