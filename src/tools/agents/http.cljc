@@ -340,9 +340,10 @@
   (some (fn [[k _]] (= lc-name (str/lower-case (param-name k)))) headers))
 
 (defn- with-query [url query]
-  (if-let [qs (encode-params query)]
-    (str url (if (str/includes? url "?") "&" "?") qs)
-    url))
+  (let [url (str url)]
+    (if-let [qs (encode-params query)]
+      (str url (if (str/includes? url "?") "&" "?") qs)
+      url)))
 
 (defn- body-handler [as]
   (case (or as :string)
@@ -372,6 +373,32 @@
     (catch InterruptedException e
       (.cancel f true)
       (throw e))))
+
+(defn- cannot-build!
+  "A request that never can be sent, whatever the network does. The value is
+   not shown and the JDK's exception, which quotes it, is not the cause: a
+   header may be a credential, and a URL may contain one."
+  ([problem msg] (cannot-build! problem msg nil))
+  ([problem msg extra]
+   (throw (ex-info (str "tools.agents.http/request!: " msg)
+                   (merge {:type :tools.agents.http/invalid-request :problem problem} extra)))))
+
+(defn- request-builder ^java.net.http.HttpRequest$Builder [url]
+  (or (try (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))
+           (catch IllegalArgumentException _ nil))
+      (cannot-build! :url "the :url is not an absolute http(s) URL")))
+
+(defn- add-header! [^java.net.http.HttpRequest$Builder builder header value]
+  (when-not (try (.header builder header (str value)) (catch IllegalArgumentException _ nil))
+    (cannot-build! :header (str "the header " (pr-str header) " cannot be sent: its value has a character that is not"
+                                " allowed, or its name is not allowed")
+                   {:header header})))
+
+(defn- set-method! [^java.net.http.HttpRequest$Builder builder method publisher]
+  (when-not (and (or (keyword? method) (string? method) (symbol? method))
+                 (try (.method builder (str/upper-case (name method)) publisher)
+                      (catch IllegalArgumentException _ nil)))
+    (cannot-build! :method "the :method is not the name of an HTTP method")))
 
 (defn request!
   "Perform one HTTP request. Takes a map:
@@ -411,10 +438,14 @@
 
    Throws only when no response arrives: the transport exception (an
    IOException such as ConnectException, HttpConnectTimeoutException or
-   HttpTimeoutException, or an InterruptedException) propagates unwrapped,
-   as does an invalid URL's IllegalArgumentException. `timeout-exception?`
-   tells a timeout apart. An invalid timeout value throws
-   :tools.agents.http/invalid-request before any I/O."
+   HttpTimeoutException, or an InterruptedException) propagates unwrapped.
+   `timeout-exception?` tells a timeout apart.
+
+   A request that cannot be built throws an ex-info of :type
+   :tools.agents.http/invalid-request before any I/O. When the URL, a header
+   or the method is the reason, :problem in its ex-data is :url, :header or
+   :method, and :header is the name of the header. The value is never shown.
+   Sending it again cannot help, so clients must not retry it."
   [{:keys [method url query headers body multipart as] :as req}]
   (when (and (some? body) (some? multipart))
     (throw (ex-info "tools.agents.http/request!: :body and :multipart are mutually exclusive"
@@ -425,15 +456,13 @@
           headers   (cond-> (or headers {})
                       (and multipart (not (has-header? headers "content-type")))
                       (assoc "content-type" (str "multipart/form-data; boundary=" boundary)))
-          builder   (-> (java.net.http.HttpRequest/newBuilder (java.net.URI/create (with-query url query)))
-                        (.version java.net.http.HttpClient$Version/HTTP_1_1))
+          builder   (.version (request-builder (with-query url query)) java.net.http.HttpClient$Version/HTTP_1_1)
           handler   (body-handler as)]
       (doseq [[k v] headers
               v     (if (sequential? v) v [v])
               :when (some? v)]
-        (.header builder (param-name k) (str v)))
-      (.method builder (str/upper-case (name method))
-               (if multipart (multipart-publisher multipart boundary) (publisher body)))
+        (add-header! builder (param-name k) v))
+      (set-method! builder method (if multipart (multipart-publisher multipart boundary) (publisher body)))
       (let [^java.net.http.HttpClient c (or (:client req) (shared-client connect-timeout-ms))
             ^java.net.http.HttpResponse resp
             (await-response (.sendAsync c (.build builder) handler) timeout-ms)]
