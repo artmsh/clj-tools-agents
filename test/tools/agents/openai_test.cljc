@@ -339,6 +339,36 @@
   (doseq [s [400 401 403 404 422 200]]
     (testing s (is (false? (oai/should-retry? s {} t0))))))
 
+(deftest retry-headers-that-cannot-be-used-never-hide-the-status-error
+  (doseq [[h v] [["retry-after" "1e400"] ["retry-after" (apply str (repeat 400 "9"))] ["retry-after" "1e30"]
+                 ["retry-after" "-1e30"] ["retry-after" "Infinity"] ["retry-after" "NaN"] ["retry-after" "1e-400"]
+                 ["retry-after-ms" "1e400"] ["retry-after-ms" "1e19"] ["retry-after-ms" "-Infinity"]
+                 ["retry-after" "Fri, 31 Dec 999999999 23:59:59 GMT"]
+                 ["retry-after" "Fri, 31 Dec 2027 9999999999999999:00:00 GMT"]
+                 ["retry-after" "Fri, 99 Dec 2026 99:99:99 GMT"] ["retry-after" "Fri Dec 31 23:59:59 2027"]
+                 ["retry-after" ""] ["retry-after" "  "] ["retry-after" "5, 10"]]
+          status [400 503]]
+    (testing (str status " " h " " (subs v 0 (min 40 (count v))))
+      (let [{:keys [http]} (recording-http (fn [_] {:status status :headers {h v} :body "{}"}))
+            e (with-redefs [oai/sleep! (fn [_])]
+                (try (oai/responses-create (oai/client {:api-key "k" :base-url "https://fake.example/v1" :http http :max-retries 1}) {})
+                     nil (catch Exception e e)))]
+        (is (= status (:status (ex-data e))))
+        (is (= (oai/status->type status) (:type (ex-data e))))))))
+
+(deftest retry-after-is-read-strictly
+  (testing "a wait above two minutes by any amount is a veto"
+    (doseq [h [{"retry-after" "120.0004"} {"retry-after-ms" "120000.5"} {"retry-after" "1e30"} {"retry-after-ms" "1e19"}]]
+      (is (false? (oai/should-retry? 503 h t0)) (pr-str h))))
+  (testing "Java's number suffixes and hexadecimal are not numbers in a header"
+    (doseq [v ["5d" "5f" "5D" "0x1p3" "NaN" "Infinity"]
+            h ["retry-after" "retry-after-ms"]]
+      (is (nil? (oai/parse-retry-after-ms {h v} t0)) (str h " " v)))
+    (is (= 9000 (oai/parse-retry-after-ms {"retry-after-ms" "5d" "retry-after" "9"} t0))))
+  (testing "what a number may look like"
+    (doseq [[v ms] {"5" 5000 "+5" 5000 "-5" -5000 "5." 5000 ".5" 500 "1.5e1" 15000 "0.0001" 0}]
+      (is (= ms (oai/parse-retry-after-ms {"retry-after" v} t0)) v))))
+
 (deftest retry-delay-ms-exponential-backoff-capped
   ;; rand-fn 0.0 => jitter factor exactly 1.0, so this is the raw curve:
   ;; 0.5s, 1s, 2s, 4s, 8s, then capped at MAX_RETRY_DELAY = 8s.
