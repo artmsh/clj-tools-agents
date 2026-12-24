@@ -87,12 +87,11 @@
     (fs/create-sym-link (fs/path (stubs) tool) (or (fs/which tool) (throw (ex-info (str "no " tool) {})))))
   (stub! "java")
   (let [tests ["[ ! -e red-test ] || { echo 'FAIL in (a-test)'; exit 1; }"
-               "[ ! -e hang ] || { sleep 61 & echo $! >'" (str (fs/path *tmp* "sleeper")) "'; wait; }"
                "[ ! -e no-tests ] || { echo 'Ran 0 tests containing 0 assertions.'; exit 0; }"
-               "echo 'Ran 3 tests containing 4 assertions.'"]
-        tests [(first tests) (str/join (subvec tests 1 4)) (tests 4) (tests 5)]]
+               "echo 'Ran 3 tests containing 4 assertions.'"]]
     (stub! "clj-kondo"
            (str "[ ! -e hooks ] || echo run >>'" (fs/path *tmp* "runs") "'")
+           (str "[ ! -e hang ] || { sleep 600 & echo $! >'" (fs/path *tmp* "sleeper") "'; wait; }")
            "[ ! -e src/lint ] || { echo 'src/lint: warning'; exit 2; }")
     (apply stub! "clojure"
            "[ -z \"$OPENAI_API_KEY$ANTHROPIC_LIVE$GOOGLE_GEMINI_BASE_URL$GIT_DIR$GIT_INDEX_FILE\" ] || { echo 'the environment leaks'; exit 1; }"
@@ -220,8 +219,8 @@
 
 (deftest a-run-that-hangs-is-ended-with-all-it-started
   (branch! "work" "hang")
-  (binding [*env* {"GATE_LIMIT" "3"}]
-    (refused "did not end within 3 s" "update-ref" "refs/heads/main" "work"))
+  (binding [*env* {"GATE_LIMIT" "15"}] ; enough to reach the hang, in the first check, on a loaded machine
+    (refused "did not end within 15 s" "update-ref" "refs/heads/main" "work"))
   (let [pid (str/trim (slurp (str (fs/path *tmp* "sleeper"))))]
     (is (not (zero? (:exit (run *tmp* "ps" "-p" pid)))) "the test's own child is gone too")))
 
