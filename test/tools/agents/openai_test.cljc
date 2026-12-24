@@ -339,6 +339,36 @@
   (doseq [s [400 401 403 404 422 200]]
     (testing s (is (false? (oai/should-retry? s {} t0))))))
 
+(deftest retry-headers-that-cannot-be-used-never-hide-the-status-error
+  (doseq [[h v] [["retry-after" "1e400"] ["retry-after" (apply str (repeat 400 "9"))] ["retry-after" "1e30"]
+                 ["retry-after" "-1e30"] ["retry-after" "Infinity"] ["retry-after" "NaN"] ["retry-after" "1e-400"]
+                 ["retry-after-ms" "1e400"] ["retry-after-ms" "1e19"] ["retry-after-ms" "-Infinity"]
+                 ["retry-after" "Fri, 31 Dec 999999999 23:59:59 GMT"]
+                 ["retry-after" "Fri, 31 Dec 2027 9999999999999999:00:00 GMT"]
+                 ["retry-after" "Fri, 99 Dec 2026 99:99:99 GMT"] ["retry-after" "Fri Dec 31 23:59:59 2027"]
+                 ["retry-after" ""] ["retry-after" "  "] ["retry-after" "5, 10"]]
+          status [400 503]]
+    (testing (str status " " h " " (subs v 0 (min 40 (count v))))
+      (let [{:keys [http]} (recording-http (fn [_] {:status status :headers {h v} :body "{}"}))
+            e (with-redefs [oai/sleep! (fn [_])]
+                (try (oai/responses-create (oai/client {:api-key "k" :base-url "https://fake.example/v1" :http http :max-retries 1}) {})
+                     nil (catch Exception e e)))]
+        (is (= status (:status (ex-data e))))
+        (is (= (oai/status->type status) (:type (ex-data e))))))))
+
+(deftest retry-after-is-read-strictly
+  (testing "a wait above two minutes by any amount is a veto"
+    (doseq [h [{"retry-after" "120.0004"} {"retry-after-ms" "120000.5"} {"retry-after" "1e30"} {"retry-after-ms" "1e19"}]]
+      (is (false? (oai/should-retry? 503 h t0)) (pr-str h))))
+  (testing "Java's number suffixes and hexadecimal are not numbers in a header"
+    (doseq [v ["5d" "5f" "5D" "0x1p3" "NaN" "Infinity"]
+            h ["retry-after" "retry-after-ms"]]
+      (is (nil? (oai/parse-retry-after-ms {h v} t0)) (str h " " v)))
+    (is (= 9000 (oai/parse-retry-after-ms {"retry-after-ms" "5d" "retry-after" "9"} t0))))
+  (testing "what a number may look like"
+    (doseq [[v ms] {"5" 5000 "+5" 5000 "-5" -5000 "5." 5000 ".5" 500 "1.5e1" 15000 "0.0001" 0}]
+      (is (= ms (oai/parse-retry-after-ms {"retry-after" v} t0)) v))))
+
 (deftest retry-delay-ms-exponential-backoff-capped
   ;; rand-fn 0.0 => jitter factor exactly 1.0, so this is the raw curve:
   ;; 0.5s, 1s, 2s, 4s, 8s, then capped at MAX_RETRY_DELAY = 8s.
@@ -540,6 +570,55 @@
     (is (= "kept" (oai/output-text r)))
     (is (not (contains? (get-in r ["output" 0]) "arguments")))))
 
+(deftest accumulate-response-keeps-items-and-parts-by-index
+  (let [item  (fn [i] {"type" "response.output_item.added" "output_index" i "item" (assoc msg-item "id" (str "m" i))})
+        text  (fn [i ci s] {"type" "response.output_text.delta" "output_index" i "content_index" ci "delta" s})
+        parts (fn [r i] (mapv #(get % "text") (get-in r ["output" i "content"])))]
+    (testing "parts in any order, with gaps, without padding"
+      (let [r (oai/accumulate-response-stream
+               [(created) (item 0) (text 0 3000000 "c") (text 0 1 "b") (text 0 0 "a") (text 0 3000000 "C")])]
+        (is (= ["a" "b" "cC"] (parts r 0)))
+        (is (= "abcC" (oai/output-text r)))))
+    (testing "items in any order, with gaps, without padding"
+      (let [r (oai/accumulate-response-stream
+               [(created) (item 1000000000) (text 1000000000 0 "z") (item 0) (text 0 0 "a")])]
+        (is (= ["m0" "m1000000000"] (map #(get % "id") (get r "output"))))
+        (is (= "az" (oai/output-text r)))))
+    (testing "the parts an item brings with it keep their places"
+      (let [full {"type" "response.output_item.added" "output_index" 0
+                  "item" (assoc msg-item "content" [{"type" "output_text" "text" "a"} {"type" "output_text" "text" "b"}])}
+            r    (oai/accumulate-response-stream [(created) full (text 0 1 "B") (text 0 4 "e")])]
+        (is (= ["a" "bB" "e"] (parts r 0)))))
+    (testing "a delta after its *.done goes on from the final text"
+      (is (= ["done!"] (parts (oai/accumulate-response-stream
+                               [(created) (item 0) (text 0 0 "x")
+                                {"type" "response.output_text.done" "output_index" 0 "content_index" 0 "text" "done"}
+                                (text 0 0 "!")]) 0))))
+    (testing "no side state is left on the items"
+      (let [r (oai/accumulate-response-stream [(created) (item 0) (text 0 0 "a")])]
+        (is (empty? (meta (get-in r ["output" 0]))))))))
+
+(deftest accumulate-response-refuses-an-index-that-is-none
+  (doseq [bad [-1 1.0 1.5 "0" nil]
+          ;; nil or absent is no index: the event is ignored, as before
+          [what event] {"an item"         #(hash-map "type" "response.output_item.added" "output_index" % "item" msg-item)
+                        "a done item"     #(hash-map "type" "response.output_item.done" "output_index" % "item" msg-item)
+                        "arguments"       #(hash-map "type" "response.function_call_arguments.delta" "output_index" % "delta" "x")
+                        "a text's item"   #(hash-map "type" "response.output_text.delta" "output_index" % "content_index" 0 "delta" "x")
+                        "a text"          #(hash-map "type" "response.output_text.delta" "output_index" 0 "content_index" % "delta" "x")
+                        "a final text"    #(hash-map "type" "response.output_text.done" "output_index" 0 "content_index" % "text" "x")
+                        "a refusal"       #(hash-map "type" "response.refusal.delta" "output_index" 0 "content_index" % "delta" "x")
+                        "a content part"  #(hash-map "type" "response.content_part.added" "output_index" 0 "content_index" %
+                                                     "part" {"type" "output_text" "text" ""})}]
+    (testing (str what " at " (pr-str bad))
+      (let [e (try (oai/accumulate-response-stream
+                    [(created) {"type" "response.output_item.added" "output_index" 0 "item" msg-item} (event bad)])
+                   (catch Exception e e))]
+        (if (nil? bad)
+          (is (= [msg-item] (get e "output")))
+          (do (is (= {:type :tools.agents.openai/invalid-response :status nil :body nil} (ex-data e)))
+              (is (str/starts-with? (str (ex-message e)) "tools.agents.openai/accumulate-response-event: "))))))))
+
 (deftest accumulate-response-terminal-events
   (testing "response.completed is the result, and later events are ignored"
     (let [final {"id" "resp_1" "status" "completed"
@@ -652,6 +731,29 @@
     (is (vector? (get-in r ["choices" 0 "message" "tool_calls"])))
     (is (= "tool_calls" (get-in r ["choices" 0 "finish_reason"])))
     (is (nil? (oai/completion-text r)))))
+
+(deftest accumulate-chat-tool-calls-in-any-arrival-order
+  (let [tc    (fn [i id nm args]
+                (cond-> {"index" i "function" (cond-> {"arguments" args} nm (assoc "name" nm))} id (assoc "id" id)))
+        calls (fn [& pieces]
+                (->> (oai/accumulate-chat-completion-stream
+                      (cons (chunk [(ch {"role" "assistant" "content" nil})])
+                            (map #(chunk [(ch {"tool_calls" [%]})]) pieces)))
+                     (#(get-in % ["choices" 0 "message" "tool_calls"]))
+                     (mapv (juxt #(get % "index") #(get % "id")
+                                 #(get-in % ["function" "name"]) #(get-in % ["function" "arguments"])))))]
+    (is (= [[0 "c0" "zero" "{\"b\":2}"] [1 "c1" "one" "{\"a\":1}"]]
+           (calls (tc 1 "c1" "one" "{\"a\":1}") (tc 0 "c0" "zero" "{\"b\":2}")))
+        "a later call that arrives first")
+    (is (= [[1 "c1" "f" "{\"a\":1}"]]
+           (calls (tc 1 "c1" "f" "") (tc 1 nil nil "{\"a\"") (tc 1 nil nil ":1}")))
+        "a call that starts with index 1 stays one call")
+    (is (= [[0 "c0" "f" "{}"] [2 "c2" "g" "{\"x\":1}"]]
+           (calls (tc 0 "c0" "f" "{}") (tc 2 "c2" "g" "{\"x\"") (tc 2 nil nil ":1}")))
+        "a gap in the indexes is neither filled nor padded")
+    (is (= [[0 "c0" "f" "{}"] [1000000000 "c9" "g" "{}"]]
+           (calls (tc 1000000000 "c9" "g" "{") (tc 0 "c0" "f" "{}") (tc 1000000000 nil nil "}")))
+        "nothing is allocated by the size of an index")))
 
 (deftest accumulate-chat-choices-by-index-logprobs-and-usage
   (let [lp (fn [& toks] {"content" (mapv (fn [t] {"token" t "logprob" -0.1}) toks) "refusal" nil})

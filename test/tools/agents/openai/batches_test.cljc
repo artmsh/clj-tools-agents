@@ -48,6 +48,22 @@
         (is (str/starts-with? (ex-message e) "tools.agents.openai.batches/batch-input-jsonl: "))
         (is (str/includes? (ex-message e) msg))))))
 
+(deftest batch-input-jsonl-refuses-what-is-no-map-by-position
+  (doseq [bad [nil false 42 "s" [1] [["custom_id" "b"]]]
+          url ["/v1/responses" nil]]
+    (testing (pr-str bad url)
+      (let [e (thrown #(batches/batch-input-jsonl url [{"custom_id" "a" "body" {}} bad {"custom_id" "c" "body" {}}]))]
+        (is (= :tools.agents.openai/invalid-request (:type (ex-data e))))
+        (is (str/includes? (str (ex-message e)) "request 1 "))))))
+
+(deftest batch-input-jsonl-writes-each-key-once
+  (doseq [r [{:custom_id "a" :url nil :method nil :body {}}
+             {"custom_id" "a" "url" nil "method" nil "body" {}}
+             {:custom_id "a" :body {}}]]
+    (let [line (batches/batch-input-jsonl "/v1/responses" [r])]
+      (is (= {"custom_id" "a" "method" "POST" "url" "/v1/responses" "body" {}} (oai/read-json line)))
+      (is (= [1 1] (mapv #(count (re-seq % line)) [#"\"url\":" #"\"method\":"])) line))))
+
 (deftest endpoints-lists-the-sdk-literal
   (is (= 8 (count batches/endpoints)))
   (is (contains? batches/endpoints "/v1/videos")))

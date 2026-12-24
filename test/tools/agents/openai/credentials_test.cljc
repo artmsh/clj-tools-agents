@@ -391,9 +391,57 @@
       (let [p (creds/gcp-id-token-provider {:url (str "http://127.0.0.1:" port "/identity")})]
         (is (= :tools.agents.openai/subject-token-provider-error (:type (ex-data (thrown (:get-token p))))))))))
 
+(deftest only-a-2xx-answer-of-a-metadata-server-holds-a-token
+  (doseq [status [302 304 399 404 500]
+          [label provider] {"gcp"   creds/gcp-id-token-provider
+                            "azure" creds/azure-managed-identity-token-provider}]
+    (testing (str label " " status)
+      (let [http (fn [_] {:status status :headers {"location" "http://elsewhere"} :body "{\"access_token\":\"not-a-token\"}"})
+            e    (thrown (:get-token (provider {:http http})))]
+        (is (= {:type :tools.agents.openai/subject-token-provider-error :status status} (ex-data e)))
+        (is (leak-free? e "not-a-token"))))))
+
+(deftest a-token-echoed-by-the-exchange-is-masked
+  (doseq [[body message error]
+          [[{"error" "invalid_grant" "error_description" "token subject-SECRET is expired (subject-SECRET)"}
+            "token *** is expired (***)" "invalid_grant"]
+           [{"error" "bad subject-SECRET"} "OAuth authentication error." "bad ***"]
+           [{"error" "invalid_grant" "error_description" "issued access-SECRET, refresh-SECRET, id-SECRET"
+             "access_token" "access-SECRET" "refresh_token" "refresh-SECRET" "id_token" "id-SECRET"}
+            "issued ***, ***, ***" "invalid_grant"]]
+          status [400 401 403]]
+    (testing (str status " " (pr-str body))
+      (let [e (thrown #(token/token! (creds/workload-identity-source
+                                      {:identity-provider-id "i" :service-account-id "s"
+                                       :provider {:token-type :jwt :get-token (constantly "subject-SECRET")}
+                                       :http     (fn [_] {:status status :headers {} :body (oai/write-json body)})})))]
+        (is (= {:type :tools.agents.openai/oauth-error :status status :error error} (ex-data e)))
+        (is (str/ends-with? (ex-message e) message))
+        (is (leak-free? e "SECRET"))))))
+
+(deftest an-expires-in-no-clock-can-hold-is-a-token-exchange-error
+  (doseq [expires-in ["1e300" "9e18" "9000000000000000000" "-9000000000000000000" "99999999999999999999999"]]
+    (testing expires-in
+      (let [e (thrown #(token/token! (creds/workload-identity-source
+                                      {:identity-provider-id "i" :service-account-id "s"
+                                       :provider {:token-type :jwt :get-token (constantly "subject")}
+                                       :http     (fn [_] (exchange-ok "access-SECRET" expires-in))})))]
+        (is (= {:type :tools.agents.openai/token-exchange-error :status 200} (ex-data e)))
+        (is (leak-free? e "access-SECRET"))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Construction
 ;; ---------------------------------------------------------------------------
+
+(deftest unusable-options-are-refused-when-the-source-is-built
+  (let [base {:identity-provider-id "i" :service-account-id "s"
+              :provider {:token-type :jwt :get-token (constantly "t")}}]
+    (doseq [bad [{:token-exchange-url "https://usr-SECRET:pw-SECRET@auth.fake/oauth/token"}
+                 {:refresh-buffer-seconds ##Inf} {:refresh-buffer-seconds 1e30} {:refresh-buffer-seconds ##NaN}]]
+      (testing (pr-str bad)
+        (let [e (thrown #(creds/workload-identity-source (merge base bad)))]
+          (is (= :tools.agents.openai/invalid-credentials (:type (ex-data e))))
+          (is (leak-free? e "SECRET")))))))
 
 (deftest construction-validates-and-never-fetches
   (let [never {:token-type :jwt :get-token #(throw (ex-info "must not be called" {}))}

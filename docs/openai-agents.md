@@ -167,7 +167,7 @@ shown only as SDK code and is out of scope; `send-message` covers input.
 ;; "idle" with a nil "error", and the session can settle before the turn list
 ;; shows a finished turn. poll-root-turn throws what await-root-turn throws
 ;; (turn-failed with :turn/:error, turn-cancelled), plus poll-timeout past
-;; :timeout-ms (default the client's). A "waiting" turn comes back as is:
+;; :timeout-ms, the deadline of the whole call (default the client's). A "waiting" turn comes back as is:
 ;; answer its required_actions with send-tool-result and poll again.
 (agents/poll-root-turn client (get session "id"))   ; first turn of a new session
 
@@ -265,10 +265,10 @@ by the caller as each row says.
 | `codex exec-server --remote ... --environment-id ...` (shell, not an SDK call) | `(self-hosted-executor-command session)` | Pure function from a created self-hosted session to the executor's argv — see Self-hosted sandboxes below for what this library does and does not do here. |
 | `client.beta.agents.sessions.artifacts.list(session_id, **params)` — `GET /v1/agents/sessions/{session_id}/artifacts` | `(sessions-artifacts-list client session-id params)` / `(sessions-artifacts-list client session-id)` | Cursor paging like `sessions-list`: `after`/`limit` (1-100)/`order` (default `desc`), plus `environment_id`. Only `openai_hosted`, only `/workspace/outputs`, only on turn completion. Match on `turn_id` + `path`. |
 | `client.beta.agents.sessions.artifacts.retrieve(artifact_id, session_id=)` — `GET /v1/agents/sessions/{session_id}/artifacts/{artifact_id}` | `(sessions-artifacts-retrieve client session-id artifact-id)` | `SessionArtifact` metadata: `path`, `size_bytes`, `turn_id`, `environment_id`, `created_at`. |
-| `client.beta.agents.sessions.artifacts.content(artifact_id, session_id=)` — `GET /v1/agents/sessions/{session_id}/artifacts/{artifact_id}/content` | `(sessions-artifacts-content client session-id artifact-id)` | Returns `byte[]` (`:as :bytes`), `Accept: application/octet-stream`, whole body in memory (≤200 MiB per artifact). **Redirects are not followed** (JDK `Redirect.NEVER` on both runtimes; httpx in the SDK follows): a 3xx throws `api-status-error`. Live (P1, 2026-09-15): content is served inline, no redirect. |
+| `client.beta.agents.sessions.artifacts.content(artifact_id, session_id=)` — `GET /v1/agents/sessions/{session_id}/artifacts/{artifact_id}/content` | `(sessions-artifacts-content client session-id artifact-id)` | Returns `byte[]` (`:as :bytes`), `Accept: application/octet-stream`, whole body in memory (the API's bound is 200 MiB per artifact; not checked here). **Redirects are not followed** (JDK `Redirect.NEVER` on both runtimes; httpx in the SDK follows): a 3xx throws `api-status-error`. Live (P1, 2026-09-15): content is served inline, no redirect. |
 | `client.beta.agents.sessions.artifacts.delete(artifact_id, session_id=)` — `DELETE /v1/agents/sessions/{session_id}/artifacts/{artifact_id}` | `(sessions-artifacts-delete client session-id artifact-id)` | Deletes the published copy only. Returns `{"deleted" true "object" "agent.session.artifact.deleted"}`. |
 | `client.beta.agents.environments.files.list(environment_id, **params)` — `GET /v1/agents/environments/{environment_id}/files` | `(environments-files-list client environment-id params)` / `(environments-files-list client environment-id)` | **Token paging** (`SyncTokenPage`), not `after`: response `{"object" "page" "has_more" .. "next" ..}`; pass `"page"` = `"next"`, keeping `path`/`order`/`limit`. Connected environments only. Verified live (P1, 2026-09-15). |
-| `client.beta.agents.environments.files.create(environment_id, type=, path=, data=/file_id=)` — `POST /v1/agents/environments/{environment_id}/files` | `(environments-files-create client environment-id request)` | JSON body, not multipart. `{"type" "inline" "path" .. "data" ..}` or `{"type" "file_id" "path" .. "file_id" ..}`. `"data"`: a base64 String is sent verbatim; `byte[]`/`File`/`Path` is read and std-base64-encoded. Inline ≤5 MiB before encoding (API-enforced). No delete/retrieve endpoint exists. |
+| `client.beta.agents.environments.files.create(environment_id, type=, path=, data=/file_id=)` — `POST /v1/agents/environments/{environment_id}/files` | `(environments-files-create client environment-id request)` | JSON body, not multipart. `{"type" "inline" "path" .. "data" ..}` or `{"type" "file_id" "path" .. "file_id" ..}`. `"data"`: a base64 String is sent verbatim; `byte[]`/`File`/`Path` is read and std-base64-encoded. A file that does not exist or cannot be read is `invalid-request` before I/O. Inline ≤5 MiB before encoding (enforced by the API, not checked here). No delete/retrieve endpoint exists. |
 | `client.beta.agents.environments.templates.create(**params)` — `POST /v1/agents/environments/templates` | `(environments-templates-create client request)` / `(environments-templates-create client)` | All fields optional, passed through: `name`, `capability_directories`, `env`, `files`, `network`, `packages`, `plugins`, `setup_commands`, `skills`. `files` `data` must already be base64 (not encoded here, unlike `environments-files-create`). Response omits `env` and `setup_commands`. |
 | `client.beta.agents.environments.templates.retrieve(environment_template_id)` — `GET /v1/agents/environments/templates/{environment_template_id}` | `(environments-templates-retrieve client template-id)` | |
 | `client.beta.agents.environments.templates.update(environment_template_id, **params)` — `POST /v1/agents/environments/templates/{environment_template_id}` | `(environments-templates-update client template-id request)` | Same fields; `env`/`files`/`plugins`/`setup_commands`/`skills` replace; `"name" nil` clears. |
@@ -284,10 +284,10 @@ by the caller as each row says.
 | `client.beta.agents.vaults.credentials.list(vault_id, **params)` — `GET /v1/vaults/{vault_id}/credentials` | `(vaults-credentials-list client vault-id params)` / `(vaults-credentials-list client vault-id)` | Same params and cursor paging as `vaults-list`. |
 | `client.beta.agents.vaults.credentials.delete(credential_id, vault_id=)` — `DELETE /v1/vaults/{vault_id}/credentials/{credential_id}` | `(vaults-credentials-delete client vault-id credential-id)` | `{"deleted" true "object" "vault.credential.deleted"}`. |
 | `client.beta.agents.sessions.create(..., stream=True)` — `POST /v1/agents/sessions` with `"stream": true` | `(sessions-create-stream client request)` | Sets `"stream" true`; returns a single-use reducible of decoded events for the first turn, starting with `agent.session.created`. See Streaming below. |
-| `client.beta.agents.sessions.events.stream(session_id)` — `GET /v1/agents/sessions/{session_id}/events?stream=true` | `(sessions-events-stream client session-id)` / `(sessions-events-stream client session-id params)` | `Accept: text/event-stream` + `?stream=true`. Request sent at call time; retries and HTTP errors before the first byte, typed as every other method. Events are the decoded JSON maps, verbatim (including `error` events). |
+| `client.beta.agents.sessions.events.stream(session_id)` — `GET /v1/agents/sessions/{session_id}/events?stream=true` | `(sessions-events-stream client session-id)` / `(sessions-events-stream client session-id params)` | `Accept: text/event-stream` + `?stream=true`. Request sent at call time; retries and HTTP errors before the first byte, typed as every other method. Events are the decoded JSON maps, verbatim; an `error` event throws `stream-error` instead of reaching the reducer (see Streaming below). |
 | the events guide's `stream_session` helper (docs code, not an SDK method) | `(await-root-turn events)` / `(await-root-turn events {:on-event f})` | Reduces until the root turn's `agent.session.turn.completed` and returns that event; throws `turn-failed`, `turn-cancelled`, `session-failed`, `stream-error`, `stream-truncated`. |
 | *(no SDK helper)* | `(root-turn-finished? event)` | Pure: root (`subagent_id` nil) `turn.completed`/`.failed`/`.cancelled`. |
-| *(no SDK helper)* | `(poll-root-turn client session-id)` / `(poll-root-turn client session-id opts)` | Polls `sessions-turns-list` until the root turn newer than `:after` is `completed` (returned) or `waiting` (returned as is); throws `turn-failed` / `turn-cancelled` with `await-root-turn`'s ex-data minus `:event`, or `poll-timeout` (`:turn`, `:timeout-ms`). opts `:after`, `:interval-ms` (500), `:timeout-ms` (client's; nil = none), `:sleep-fn`, `:now-fn`. |
+| *(no SDK helper)* | `(poll-root-turn client session-id)` / `(poll-root-turn client session-id opts)` | Polls `sessions-turns-list` until the root turn newer than `:after` is `completed` (returned) or `waiting` (returned as is); throws `turn-failed` / `turn-cancelled` with `await-root-turn`'s ex-data minus `:event`, or `poll-timeout` (`:turn`, `:timeout-ms`). opts `:after`, `:interval-ms` (500), `:timeout-ms` (client's; nil = none; bounds the whole call), `:sleep-fn`, `:now-fn`. |
 
 ### Credentials & headers
 
@@ -313,11 +313,11 @@ failure surfaces with whatever `:type` that shared function already bakes in
 `catch` written against one namespace's errors composes with the other's for
 free.
 
-Streaming adds five keywords in the same namespace that
-`tools.agents.openai` itself never throws: `stream-error`, `session-failed`,
-`turn-failed`, `turn-cancelled` and `stream-truncated`. They are thrown while
-the events are reduced, never by a request, and are tabulated in "Streaming,
-or poll" below.
+Streaming adds four keywords in the same namespace that
+`tools.agents.openai` itself never throws: `session-failed`, `turn-failed`,
+`turn-cancelled` and `stream-truncated`. They and `stream-error`, which every
+stream shares, are thrown while the events are reduced, never by a request, and
+are tabulated in "Streaming, or poll" below.
 
 The message prefix, however, IS this namespace's own —
 `"tools.agents.openai.agents/sessions-create: HTTP 429 ..."` — so you can
@@ -404,7 +404,10 @@ This library does not automate that.
 Polling remains available and needs no open connection. Poll the turn,
 not the session: `poll-root-turn` reads `sessions-turns-list` every
 `:interval-ms` until the root turn settles, and throws the ex-info
-`await-root-turn` throws for the same turn (without `:event`):
+`await-root-turn` throws for the same turn (without `:event`). Each poll reads
+the turns newest first and follows the pages until one holds a root turn or
+`:after`, so subagent turns in front of it do not hide it. A page that points
+back to one already read is `:tools.agents.openai/invalid-response`:
 
 | root turn `"status"` | result |
 |---|---|
@@ -415,7 +418,12 @@ not the session: `poll-root-turn` reads `sessions-turns-list` every
 | none newer than `:after`, `"queued"`, `"in_progress"` | keeps polling |
 | `:timeout-ms` passed (default the client's; nil = none) | throws `:tools.agents.openai/poll-timeout`, `:turn` (last seen, or nil), `:timeout-ms` |
 
-All carry `:status nil :body nil`. The turn the poll reads:
+All carry `:status nil :body nil`. The deadline covers the sleeps, each
+request (its timeout is cut to what is left) and the client's retries with
+their backoff, but not a `:credential-source` that is fetching a token. The
+turns are read at least once, and a turn that has settled is returned or thrown
+even when the deadline passed while it was fetched. The default clock is
+monotonic. The turn the poll reads:
 
 ```clojure
 (-> (agents/sessions-turns-list client session-id)
@@ -451,13 +459,10 @@ retrieved session's `"required_actions"` array carries everything
 `agent.session.requires_action` streams, pulled instead of pushed.
 
 Webhooks (`agent.session.idle` etc.) are the other half of OpenAI's
-recommended non-streaming story, but they need an HTTP endpoint of your
-own to receive them and a generic (not Agents-API-specific) signature
-verification step shared with every other OpenAI webhook type — both outside
-a client library's job, so they are not implemented here either. Poll if you
-don't already have a webhook receiver; wire one up yourself, following
-OpenAI's [webhook guide](https://developers.openai.com/api/docs/guides/webhooks),
-if you do.
+recommended non-streaming story. They need an HTTP endpoint of your own, which
+this library does not provide; it does verify and decode what arrives there,
+with `tools.agents.openai.webhooks/unwrap` ([openai.md](openai.md)). Without an
+endpoint, poll.
 
 ### Vault credentials — secret handling
 
@@ -549,10 +554,12 @@ and `status-error` are likewise called directly rather than duplicated — those
 (not `^:private`) in `tools.agents.openai` specifically so this namespace
 never carries a second, driftable copy of any of them.
 
-Every session/environment id this namespace's resource methods take is
-URL-encoded before being spliced into a path — a corrupted or
-untrusted-sourced id containing `/`, `?`, `#` or `%` cannot silently reroute
-a request to a different endpoint.
+Every id this namespace's resource methods take is URL-encoded before being
+spliced into a path, a space as `%20`, so an id containing `/`, `?`, `#` or
+`%` cannot reroute a request to a different endpoint. An id that is empty,
+`.`, `..` or no String has no such spelling and throws
+`:tools.agents.openai/invalid-request` before any I/O; otherwise deleting a
+session with an empty id would address the collection.
 
 ## Testing
 

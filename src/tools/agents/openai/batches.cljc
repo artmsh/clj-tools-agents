@@ -49,13 +49,10 @@
 
 (defn- batch-path
   "\"/batches/{batch_id}\" plus `suffix`, the id encoded as openai-python's
-   `path_template` does. An empty or nil id throws
-   :tools.agents.openai/invalid-request before any I/O, as the SDK raises
-   `ValueError(\"Expected a non-empty value for `batch_id`\")`."
+   `path_template` does. An id that is empty, not a String, \".\" or \"..\"
+   throws :tools.agents.openai/invalid-request before any I/O."
   [fn-name batch-id suffix]
-  (when (or (nil? batch-id) (= "" (str batch-id)))
-    (invalid! fn-name (str "expected a non-empty batch-id, got " (pr-str batch-id))))
-  (str "/batches/" (http/encode-path-segment batch-id) suffix))
+  (str "/batches/" (http/encode-path-segment (oai/checked-path-id (str ns-prefix fn-name) "batch-id" batch-id)) suffix))
 
 (defn- send! [client fn-name req]
   (oai/request! client (str ns-prefix fn-name) req))
@@ -143,25 +140,32 @@
    \"/v1/responses\", which must equal the batch's \"endpoint\") into every
    request that lacks them.
 
-   Throws :tools.agents.openai/invalid-request for a request without a
-   non-empty string \"custom_id\" or with a duplicate one: the API rejects
+   Throws :tools.agents.openai/invalid-request, naming the position (from 0),
+   for a request that is not a map (nil included) or without a non-empty
+   string \"custom_id\" or with a duplicate one: the API rejects
    duplicates, and `batches-results` keys results by it."
   ([requests] (batch-input-jsonl nil requests))
   ([url requests]
-   (let [fn-name "batch-input-jsonl"]
-     (loop [[r & more] (seq requests) seen #{} lines []]
-       (if (nil? r)
+   (let [fn-name "batch-input-jsonl"
+         ;; Drops both spellings first: a nil :url beside "url" would write
+         ;; the key twice.
+         fill    (fn [r k v] (if (and url (nil? (field r k))) (assoc (dissoc r k (keyword k)) k v) r))]
+     (when-not (seqable? requests)
+       (invalid! fn-name (str "requests must be a collection of maps, got " (pr-str (type requests)))))
+     (loop [more (seq requests) seen #{} lines []]
+       (if (nil? more)
          (str (str/join "\n" lines) (when (seq lines) "\n"))
-         (let [cid (field r "custom_id")
-               r   (cond-> r
-                     (and url (nil? (field r "method"))) (assoc "method" "POST")
-                     (and url (nil? (field r "url")))    (assoc "url" url))]
+         (let [r   (first more)
+               _   (when-not (map? r)
+                     (invalid! fn-name (str "request " (count lines) " is not a map, got " (pr-str (type r)))))
+               cid (field r "custom_id")]
            (when-not (and (string? cid) (seq cid))
              (invalid! fn-name (str "request " (count lines) " needs a non-empty string \"custom_id\", got "
                                     (pr-str cid))))
            (when (contains? seen cid)
              (invalid! fn-name (str "duplicate \"custom_id\" " (pr-str cid))))
-           (recur more (conj seen cid) (conj lines (oai/write-json r)))))))))
+           (recur (next more) (conj seen cid)
+                  (conj lines (oai/write-json (-> r (fill "method" "POST") (fill "url" url)))))))))))
 
 (defn- file-lines
   "Download `file-id` and decode it as JSONL, fully realized."
@@ -210,8 +214,8 @@
    (with :errors?) — e.g. the batch is not finished or every request
    failed. A malformed line throws :tools.agents.openai/json-parse-error
    (`:line` in ex-data, message prefix `tools.agents.openai/read-jsonl`); a
-   line without a string \"custom_id\" or a repeated custom_id throws
-   :tools.agents.openai/invalid-response. Download errors are typed as for
+   line without a string \"custom_id\", a repeated custom_id, or a retrieved
+   batch that is no object throws :tools.agents.openai/invalid-response. Download errors are typed as for
    `tools.agents.openai.files/files-content`."
   ([client batch] (batches-results client batch nil))
   ([client batch {:keys [errors?]}]
@@ -219,7 +223,11 @@
          batch   (if (map? batch)
                    batch
                    (do (batch-path fn-name batch "")
-                       (batches-retrieve client batch)))
+                       (let [answer (batches-retrieve client batch)]
+                         (when-not (map? answer)
+                           (throw (ex-info (str ns-prefix fn-name ": the answer is not a batch object")
+                                           {:type :tools.agents.openai/invalid-response :status nil :body nil})))
+                         answer)))
          out-id  (get batch "output_file_id")
          err-id  (get batch "error_file_id")
          ids     (if errors? (filterv seq [out-id err-id]) (filterv seq [out-id]))]
