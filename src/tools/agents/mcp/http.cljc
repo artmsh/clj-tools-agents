@@ -41,6 +41,7 @@
             [tools.agents.mcp.server :as server]
             [tools.agents.sse :as sse]
             [tools.agents.stream :as stream]
+            [tools.agents.validate :as validate]
             #?@(:bb [[org.httpkit.server :as hk]] :clj [])))
 
 ;; ---------------------------------------------------------------------------
@@ -416,6 +417,21 @@
   (let [resp (mcp/error-response id code message data)]
     {:status (error-code->status code) :headers json-headers :body ((:write codec) resp)}))
 
+(defn- validate-origins-option! [caller {:keys [allowed-origins]}]
+  (when-not (or (nil? allowed-origins) (= :any allowed-origins)
+                (set? allowed-origins) (sequential? allowed-origins)
+                (fn? allowed-origins) (var? allowed-origins))
+    (throw (ex-info (str "tools.agents.mcp.http/" caller ": :allowed-origins must be a set or vector of"
+                         " origins, a predicate, or :any, got: " (pr-str allowed-origins))
+                    {:type :tools.agents.mcp.error/invalid-options :option :allowed-origins}))))
+
+(defn- origin-allowed? [allowed-origins origin]
+  (cond
+    (= :any allowed-origins) true
+    (nil? allowed-origins) (nil? (validate/loopback-problem origin))
+    (or (set? allowed-origins) (sequential? allowed-origins)) (boolean (some #(= origin %) allowed-origins))
+    :else (boolean (allowed-origins origin))))
+
 (defn handle-http
   "Map one HTTP request onto the MCP server. Pure — no sockets, no atoms, no
    clock. `req` is {:request-method :headers :body}, `body` a string.
@@ -429,22 +445,26 @@
    version supported (-32022).
 
    Options:
-     :allowed-origins  a set, or a predicate. Servers MUST validate `Origin`
-                       to prevent DNS rebinding; an invalid one is 403. An
-                       absent Origin header is not checked (it is not a
-                       browser request).
+     :allowed-origins  Servers MUST validate `Origin`, to prevent DNS
+                       rebinding; one that is not allowed gets 403 and no
+                       handler runs. By default an Origin is allowed when its
+                       host is this machine: localhost, 127.0.0.0/8 or ::1.
+                       A set or vector of origins, matched exactly, or a
+                       predicate replaces that rule; :any turns the check
+                       off. A request without an Origin header does not come
+                       from a browser and is served.
      :tools-by-name    map of name -> tool definition, enabling the
                        `Mcp-Param-*` half of header validation. Optional:
                        without it the standard headers are still checked."
   ([srv req] (handle-http srv req nil))
-  ([srv {:keys [request-method headers body]} {:keys [allowed-origins tools-by-name]}]
+  ([srv {:keys [request-method headers body]} {:keys [allowed-origins tools-by-name] :as opts}]
+   (validate-origins-option! "handle-http" opts)
    (let [h (lower-keys headers)
          origin (get h "origin")
          codec (mcp/codec-of srv)
          write (:write codec)]
      (cond
-       (and (some? origin) allowed-origins
-            (not (if (fn? allowed-origins) (allowed-origins origin) (contains? (set allowed-origins) origin))))
+       (and (some? origin) (not (origin-allowed? allowed-origins origin)))
        {:status 403 :headers json-headers
         :body (write (mcp/error-response nil mcp/invalid-request
                                          (str "Forbidden origin: " origin)))}
@@ -728,7 +748,9 @@
    staying open. Options are otherwise `handle-http`'s."
   ([srv] (serve! srv nil))
   ([srv {:keys [port host path allowed-origins tools-by-name]
-         :or {port 0 host "127.0.0.1" path "/mcp"}}]
+         :or {port 0 host "127.0.0.1" path "/mcp"}
+         :as options}]
+   (validate-origins-option! "serve!" options)
    (let [opts {:allowed-origins allowed-origins :tools-by-name tools-by-name}]
      ;; each branch has a let of its own, which clj-kondo would like merged into the outer one
      #?(:bb
