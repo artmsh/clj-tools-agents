@@ -818,6 +818,29 @@
 
         nil))))
 
+(defn- await-idle-after
+  "`await-idle`, when error, the error object of a session.error or nil, was
+   the last one of this turn before events."
+  [error events {:keys [on-event stop-reasons] :or {stop-reasons default-stop-reasons}}]
+  (let [last-error (volatile! error)
+        result     (reduce (fn [_ event]
+                             (when on-event (on-event event))
+                             (when-let [e (idle-failure event @last-error)] (throw e))
+                             (when (and (map? event) (= "session.error" (get event "type")))
+                               (vreset! last-error (get event "error")))
+                             (when (and (map? event) (= "session.status_idle" (get event "type"))
+                                        (let [sr (stop-reason event)]
+                                          (or (contains? stop-reasons sr)
+                                              (not (contains? default-stop-reasons sr)))))
+                               (reduced event)))
+                           nil events)]
+    (or result
+        (let [outcome (when (satisfies? stream/EventStream events) (stream/outcome events))]
+          (throw (ex-info (str (caller "await-idle") ": events ended before the session went idle (outcome "
+                               (pr-str outcome) "); reconnect with resume-stream")
+                          {:type :tools.agents.anthropic/stream-truncated :status nil :body nil
+                           :outcome outcome}))))))
+
 (defn await-idle
   "Reduce `events` (a `sessions-events-stream` / `resume-stream` reducible,
    or any collection of decoded events) to the session's next
@@ -880,25 +903,7 @@
    closes. Reconnecting to a session that is already idle: the idle is in
    the history, see `resume-stream` and `await-resumed`."
   ([events] (await-idle events nil))
-  ([events {:keys [on-event stop-reasons] :or {stop-reasons default-stop-reasons}}]
-   (let [last-error (volatile! nil)
-         result     (reduce (fn [_ event]
-                              (when on-event (on-event event))
-                              (when-let [e (idle-failure event @last-error)] (throw e))
-                              (when (and (map? event) (= "session.error" (get event "type")))
-                                (vreset! last-error (get event "error")))
-                              (when (and (map? event) (= "session.status_idle" (get event "type"))
-                                         (let [sr (stop-reason event)]
-                                           (or (contains? stop-reasons sr)
-                                               (not (contains? default-stop-reasons sr)))))
-                                (reduced event)))
-                            nil events)]
-     (or result
-         (let [outcome (when (satisfies? stream/EventStream events) (stream/outcome events))]
-           (throw (ex-info (str (caller "await-idle") ": events ended before the session went idle (outcome "
-                                (pr-str outcome) "); reconnect with resume-stream")
-                           {:type :tools.agents.anthropic/stream-truncated :status nil :body nil
-                            :outcome outcome})))))))
+  ([events opts] (await-idle-after nil events opts)))
 
 ;; ---------------------------------------------------------------------------
 ;; Cookbook printing helper
@@ -1013,6 +1018,27 @@
       (outcome [_] (stream/outcome s))
       (response [_] (stream/response s)))))
 
+(defn- last-index
+  "Index of the last element of v that is pred, or nil."
+  [pred v]
+  (loop [i (dec (count v))]
+    (cond (neg? i) nil
+          (pred (nth v i)) i
+          :else (recur (dec i)))))
+
+(defn- settled-event?
+  "Idle, terminated or deleted: the session does nothing more by itself."
+  [ev]
+  (contains? #{"session.status_idle" "session.status_terminated" "session.deleted"}
+             (when (map? ev) (get ev "type"))))
+
+(defn- starts-work?
+  "A user event that a paused session answers with a new turn. An interrupt
+   does not start one."
+  [ev]
+  (let [t (when (map? ev) (get ev "type"))]
+    (and (string? t) (str/starts-with? t "user.") (not= t "user.interrupt"))))
+
 (defn resume-stream
   "Reconnect to a session without missing events — the docs' three steps:
    open a new stream, list the full event history to seed the seen ids,
@@ -1048,26 +1074,46 @@
 
 (defn await-resumed
   "`await-idle` for a `resume-stream` result, settling from the history
-   when the session is no longer working. When the history's last session
-   status event is a `session.status_idle`, `session.status_terminated` or
-   `session.deleted`, the stream is closed and `await-idle` runs over the
-   history from just after the previous status event up to that one, so the
-   event returns or throws exactly as it would have live (a
-   retries_exhausted idle throws turn-failed with the `session.error` before
-   it as :error; a termination throws session-terminated). That history
-   pass uses the default stop reasons: a paused requires_action is
-   returned, its `blocking-event-ids` still to answer. Otherwise the
-   session is working and this is `(await-idle stream opts)`.
+   when the session is no longer working.
+
+   Settled: the history's last session status event is a
+   `session.status_idle`, `session.status_terminated` or `session.deleted`,
+   and no user event that starts work (a message, a tool result, a
+   confirmation; not an interrupt) follows an idle. The stream is closed and
+   `await-idle` runs over that turn, the history from just after the
+   previous idle or termination up to this one, so the event returns or
+   throws exactly as it would have live (a retries_exhausted idle throws
+   turn-failed with the last `session.error` of the turn as :error, also
+   when the session was rescheduled in between; a termination throws
+   session-terminated). That pass uses the default stop reasons: a paused
+   requires_action is returned, its `blocking-event-ids` still to answer.
+
+   Otherwise the turn is in progress and this is `(await-idle stream opts)`,
+   where a `session.error` the history already has for this turn counts as if
+   the stream had brought it: a terminal one throws session-error at once.
+   :on-event is not called for the events of that part of the history.
 
      (await-resumed (resume-stream client sid) {:on-event prn})"
   ([resumed] (await-resumed resumed nil))
   ([{:keys [history stream]} opts]
    (let [history (vec history)
-         idxs    (into [] (keep-indexed (fn [i ev] (when (status-event? ev) i))) history)
-         last-i  (peek idxs)
-         settled #{"session.status_idle" "session.status_terminated" "session.deleted"}]
-     (if (and last-i (contains? settled (get-in history [last-i "type"])))
-       (let [from (if (> (count idxs) 1) (inc (nth idxs (- (count idxs) 2))) 0)]
-         (when (satisfies? stream/EventStream stream) (stream/close! stream))
-         (await-idle (subvec history from (inc last-i)) (select-keys opts [:on-event])))
-       (await-idle stream opts)))))
+         end-i   (last-index settled-event? history)
+         after   (subvec history (if end-i (inc end-i) 0))
+         settled (and end-i
+                      (not-any? status-event? after)
+                      (not (and (= "session.status_idle" (get-in history [end-i "type"]))
+                                (some starts-work? after))))
+         close!  #(when (satisfies? stream/EventStream stream) (stream/close! stream))]
+     (if settled
+       (let [previous (last-index settled-event? (subvec history 0 end-i))]
+         (close!)
+         (await-idle (subvec history (if previous (inc previous) 0) (inc end-i)) (select-keys opts [:on-event])))
+       (let [error (reduce (fn [last-error ev]
+                             (when-let [e (idle-failure ev last-error)]
+                               (close!)
+                               (throw e))
+                             (if (and (map? ev) (= "session.error" (get ev "type")))
+                               (get ev "error")
+                               last-error))
+                           nil after)]
+         (await-idle-after error stream opts))))))
