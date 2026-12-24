@@ -28,7 +28,9 @@
    CANCELLATION. `(close! s)` is safe from any thread. It closes the
    InputStream, which unblocks a reduce parked in a blocking read; that
    reduce then returns the accumulated result normally instead of throwing,
-   and `(outcome s)` is `:cancelled`. `close!` before the reduce starts
+   and `(outcome s)` is `:cancelled`. No event reaches `:done?`, `:decode`
+   or the reducing fn after `close!`, also none that was already read, and
+   the outcome is `:cancelled` whatever would have come next. `close!` before the reduce starts
    makes the reduce return `init` untouched. There is no read-idle timeout:
    a client's `:timeout-ms` bounds only the wait for the response headers
    (inside `:open!`), never the body, so a stalled server blocks the read
@@ -100,8 +102,21 @@
          (do (reset! outcome* :done) (reduced result))
          (rf result ev))))))
 
-(defn- event-xform [{:keys [decode done? xform]} outcome*]
-  (cond-> (comp (sse/lines) (sse/events))
+(defn- cancel-xf
+  "Stop before the first event after close!, whether it was read before or
+   not. It stands ahead of done? and decode, which must not see that event."
+  [cancelled? outcome*]
+  (fn [rf]
+    (fn
+      ([] (rf))
+      ([result] (rf result))
+      ([result ev]
+       (if @cancelled?
+         (do (reset! outcome* :cancelled) (reduced result))
+         (rf result ev))))))
+
+(defn- event-xform [{:keys [decode done? xform]} cancelled? outcome*]
+  (cond-> (comp (sse/lines) (sse/events) (cancel-xf cancelled? outcome*))
     done?  (comp (done-xf done? outcome*))
     decode (comp (map #(update % :data decode)))
     xform  (comp xform)))
@@ -117,8 +132,9 @@
     (do (.close in) (reset! outcome* :cancelled) init)
     (try
       (let [;; transduce-style wrap: the caller's f needs no completion arity
-            rf  ((event-xform opts outcome*)
+            rf  ((event-xform opts cancelled? outcome*)
                  (fn ([acc] acc) ([acc x] (f acc x))))
+            ended!     (fn [how] (compare-and-set! outcome* nil (if @cancelled? :cancelled how)))
             read-error (:on-read-error opts)
             rdr (java.io.InputStreamReader. in "UTF-8")
             buf (char-array buffer-size)]
@@ -136,14 +152,14 @@
 
               (neg? (long n))
               (let [acc (rf acc)]
-                (compare-and-set! outcome* nil :eof)
+                (ended! :eof)
                 (unreduced acc))
 
               :else
               (let [acc (rf acc (String. buf 0 (int n)))]
                 (if (reduced? acc)
                   (let [acc (rf (unreduced acc))]
-                    (compare-and-set! outcome* nil :reduced)
+                    (ended! :reduced)
                     (unreduced acc))
                   (recur acc)))))))
       (catch Throwable t
