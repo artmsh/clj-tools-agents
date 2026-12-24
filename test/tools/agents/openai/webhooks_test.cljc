@@ -175,6 +175,15 @@
          (err-type #(wh/verify-signature payload (signed-headers {:timestamp (apply str (repeat 400 "9"))})
                                          {:secret raw-secret :now-s now})))))
 
+(deftest a-timestamp-of-more-than-64-characters-is-no-timestamp
+  ;; Anybody can send one: it is read before the signature is checked.
+  (let [padded #(str (apply str (repeat (- % (count (str now))) "0")) now)
+        verify (fn [ts] (try (wh/verify-signature payload (signed-headers {:timestamp ts}) {:secret raw-secret :now-s now})
+                             (catch Throwable t (or (ex-message t) (str (class t))))))]
+    (is (nil? (verify (padded 64))))
+    (doseq [ts [(padded 65) (apply str "1" (repeat 5000 "_1")) (apply str "1" (repeat 200000 "_1")) (str (apply str (repeat 200000 "1")) "x")]]
+      (is (str/includes? (str (verify ts)) "Invalid webhook timestamp format") (str (count ts) " characters")))))
+
 (deftest missing-headers-in-sdk-order
   (doseq [[h missing] [[{} "webhook-signature"]
                        [{"webhook-signature" "invalid"} "webhook-timestamp"]
