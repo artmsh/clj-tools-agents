@@ -570,6 +570,52 @@
     (is (= "kept" (oai/output-text r)))
     (is (not (contains? (get-in r ["output" 0]) "arguments")))))
 
+(deftest accumulate-response-keeps-items-and-parts-by-index
+  (let [item  (fn [i] {"type" "response.output_item.added" "output_index" i "item" (assoc msg-item "id" (str "m" i))})
+        text  (fn [i ci s] {"type" "response.output_text.delta" "output_index" i "content_index" ci "delta" s})
+        parts (fn [r i] (mapv #(get % "text") (get-in r ["output" i "content"])))]
+    (testing "parts in any order, with gaps, without padding"
+      (let [r (oai/accumulate-response-stream
+               [(created) (item 0) (text 0 3000000 "c") (text 0 1 "b") (text 0 0 "a") (text 0 3000000 "C")])]
+        (is (= ["a" "b" "cC"] (parts r 0)))
+        (is (= "abcC" (oai/output-text r)))))
+    (testing "items in any order, with gaps, without padding"
+      (let [r (oai/accumulate-response-stream
+               [(created) (item 1000000000) (text 1000000000 0 "z") (item 0) (text 0 0 "a")])]
+        (is (= ["m0" "m1000000000"] (map #(get % "id") (get r "output"))))
+        (is (= "az" (oai/output-text r)))))
+    (testing "the parts an item brings with it keep their places"
+      (let [full {"type" "response.output_item.added" "output_index" 0
+                  "item" (assoc msg-item "content" [{"type" "output_text" "text" "a"} {"type" "output_text" "text" "b"}])}
+            r    (oai/accumulate-response-stream [(created) full (text 0 1 "B") (text 0 4 "e")])]
+        (is (= ["a" "bB" "e"] (parts r 0)))))
+    (testing "a delta after its *.done goes on from the final text"
+      (is (= ["done!"] (parts (oai/accumulate-response-stream
+                               [(created) (item 0) (text 0 0 "x")
+                                {"type" "response.output_text.done" "output_index" 0 "content_index" 0 "text" "done"}
+                                (text 0 0 "!")]) 0))))
+    (testing "no side state is left on the items"
+      (let [r (oai/accumulate-response-stream [(created) (item 0) (text 0 0 "a")])]
+        (is (empty? (meta (get-in r ["output" 0]))))))))
+
+(deftest accumulate-response-refuses-an-index-that-is-none
+  (doseq [bad [-1 1.0 1.5 "0" nil]
+          [what event] {"an item"         #(hash-map "type" "response.output_item.added" "output_index" % "item" msg-item)
+                        "a done item"     #(hash-map "type" "response.output_item.done" "output_index" % "item" msg-item)
+                        "arguments"       #(hash-map "type" "response.function_call_arguments.delta" "output_index" % "delta" "x")
+                        "a text's item"   #(hash-map "type" "response.output_text.delta" "output_index" % "content_index" 0 "delta" "x")
+                        "a text"          #(hash-map "type" "response.output_text.delta" "output_index" 0 "content_index" % "delta" "x")
+                        "a final text"    #(hash-map "type" "response.output_text.done" "output_index" 0 "content_index" % "text" "x")
+                        "a refusal"       #(hash-map "type" "response.refusal.delta" "output_index" 0 "content_index" % "delta" "x")
+                        "a content part"  #(hash-map "type" "response.content_part.added" "output_index" 0 "content_index" %
+                                                     "part" {"type" "output_text" "text" ""})}]
+    (testing (str what " at " (pr-str bad))
+      (let [e (try (oai/accumulate-response-stream
+                    [(created) {"type" "response.output_item.added" "output_index" 0 "item" msg-item} (event bad)])
+                   nil (catch Exception e e))]
+        (is (= {:type :tools.agents.openai/invalid-response :status nil :body nil} (ex-data e)))
+        (is (str/starts-with? (str (ex-message e)) "tools.agents.openai/accumulate-response-event: "))))))
+
 (deftest accumulate-response-terminal-events
   (testing "response.completed is the result, and later events are ignored"
     (let [final {"id" "resp_1" "status" "completed"
