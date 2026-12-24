@@ -653,6 +653,29 @@
     (is (= "tool_calls" (get-in r ["choices" 0 "finish_reason"])))
     (is (nil? (oai/completion-text r)))))
 
+(deftest accumulate-chat-tool-calls-in-any-arrival-order
+  (let [tc    (fn [i id nm args]
+                (cond-> {"index" i "function" (cond-> {"arguments" args} nm (assoc "name" nm))} id (assoc "id" id)))
+        calls (fn [& pieces]
+                (->> (oai/accumulate-chat-completion-stream
+                      (cons (chunk [(ch {"role" "assistant" "content" nil})])
+                            (map #(chunk [(ch {"tool_calls" [%]})]) pieces)))
+                     (#(get-in % ["choices" 0 "message" "tool_calls"]))
+                     (mapv (juxt #(get % "index") #(get % "id")
+                                 #(get-in % ["function" "name"]) #(get-in % ["function" "arguments"])))))]
+    (is (= [[0 "c0" "zero" "{\"b\":2}"] [1 "c1" "one" "{\"a\":1}"]]
+           (calls (tc 1 "c1" "one" "{\"a\":1}") (tc 0 "c0" "zero" "{\"b\":2}")))
+        "a later call that arrives first")
+    (is (= [[1 "c1" "f" "{\"a\":1}"]]
+           (calls (tc 1 "c1" "f" "") (tc 1 nil nil "{\"a\"") (tc 1 nil nil ":1}")))
+        "a call that starts with index 1 stays one call")
+    (is (= [[0 "c0" "f" "{}"] [2 "c2" "g" "{\"x\":1}"]]
+           (calls (tc 0 "c0" "f" "{}") (tc 2 "c2" "g" "{\"x\"") (tc 2 nil nil ":1}")))
+        "a gap in the indexes is neither filled nor padded")
+    (is (= [[0 "c0" "f" "{}"] [1000000000 "c9" "g" "{}"]]
+           (calls (tc 1000000000 "c9" "g" "{") (tc 0 "c0" "f" "{}") (tc 1000000000 nil nil "}")))
+        "nothing is allocated by the size of an index")))
+
 (deftest accumulate-chat-choices-by-index-logprobs-and-usage
   (let [lp (fn [& toks] {"content" (mapv (fn [t] {"token" t "logprob" -0.1}) toks) "refusal" nil})
         r  (oai/accumulate-chat-completion-stream
