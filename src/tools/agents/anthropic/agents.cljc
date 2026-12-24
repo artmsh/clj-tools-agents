@@ -95,9 +95,10 @@
 (defn- send-request!
   "tools.agents.anthropic/request! with the Managed Agents beta flag and
    error messages labelled \"tools.agents.anthropic.agents/<fn-name>: \".
-   opts are request!'s (:method :path :query :body :as ...)."
+   opts are request!'s (:method :path :query :body :as ...). Every endpoint
+   here answers with a JSON object."
   [client fn-name opts]
-  (a/request! (with-beta client) (caller fn-name) opts))
+  (a/request! (with-beta client) (caller fn-name) (assoc opts :object? true)))
 
 (defn list-all
   "Lazy seq of every item across the pages `(list-page-fn params)` returns,
@@ -108,7 +109,7 @@
   [list-page-fn params]
   (lazy-seq
    (let [page (list-page-fn params)
-         data (get page "data" (:data page))
+         data (a/page-items (caller "list-all") (get page "data" (:data page)))
          cur  (get page "next_page" (:next-page page))]
      (concat data
              (when (and (seq data) (string? cur) (seq cur))

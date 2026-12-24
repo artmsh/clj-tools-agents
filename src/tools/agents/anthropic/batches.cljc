@@ -34,14 +34,14 @@
    Returns the MessageBatch map (\"id\", \"processing_status\",
    \"request_counts\", \"results_url\", ...)."
   [client request]
-  (a/request! client (caller "batches-create") {:method :post :path collection-path :body request}))
+  (a/request! client (caller "batches-create") {:method :post :path collection-path :body request :object? true}))
 
 (defn batches-retrieve
   "GET /v1/messages/batches/{id}. Idempotent; poll it until
    \"processing_status\" is \"ended\". Returns the MessageBatch map."
   [client message-batch-id]
   (a/request! client (caller "batches-retrieve")
-              {:method :get :path (batch-path "batches-retrieve" message-batch-id "")}))
+              {:method :get :path (batch-path "batches-retrieve" message-batch-id "") :object? true}))
 
 (defn batches-list
   "GET /v1/messages/batches — one page, most recently created first.
@@ -51,7 +51,7 @@
    See next-page-params / batches-list-all for paging."
   ([client] (batches-list client nil))
   ([client params]
-   (a/request! client (caller "batches-list") {:method :get :path collection-path :query params})))
+   (a/request! client (caller "batches-list") {:method :get :path collection-path :query params :object? true})))
 
 (defn next-page-params
   "params for the page after page, or nil when there is none. Delegates to
@@ -73,7 +73,7 @@
    Returns the MessageBatch map."
   [client message-batch-id]
   (a/request! client (caller "batches-cancel")
-              {:method :post :path (batch-path "batches-cancel" message-batch-id "/cancel")}))
+              {:method :post :path (batch-path "batches-cancel" message-batch-id "/cancel") :object? true}))
 
 (defn batches-delete
   "DELETE /v1/messages/batches/{id}. Only an ended batch can be deleted —
@@ -81,7 +81,7 @@
    {\"id\" id \"type\" \"message_batch_deleted\"}."
   [client message-batch-id]
   (a/request! client (caller "batches-delete")
-              {:method :delete :path (batch-path "batches-delete" message-batch-id "")}))
+              {:method :delete :path (batch-path "batches-delete" message-batch-id "") :object? true}))
 
 (defn batches-results
   "GET /v1/messages/batches/{id}/results — a LAZY seq of decoded JSONL lines,

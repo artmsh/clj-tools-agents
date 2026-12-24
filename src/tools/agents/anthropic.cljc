@@ -551,17 +551,28 @@
     (str base-url path)))
 
 (defn- beta-header-value
-  "Join required (a single flag string, or nil) with client's :betas (a seq
-   of additional flag strings, or nil/absent) into one comma-separated
-   `anthropic-beta` header value, or nil if there's nothing to send. Used so
-   an opt-in feature flag like PTC's \"advanced-tool-use-2025-11-20\" COMBINES
-   with the OAuth path's mandatory oauth-2025-04-20 flag instead of
-   clobbering it — a naive last-write-wins merge here would silently drop
-   oauth-2025-04-20 off an :auth-token client's header and break auth the
-   moment :betas was also set."
+  "Join required (a flag or a comma-separated list of them, or nil) with
+   betas (a seq of the same, or nil) into one comma-separated
+   `anthropic-beta` header value without repetitions, or nil if there's
+   nothing to send. Joined, never replaced: without oauth-2025-04-20 an
+   :auth-token client's requests are refused."
   [required betas]
-  (let [all (cond-> [] required (conj required) (seq betas) (into betas))]
-    (when (seq all) (str/join "," all))))
+  (let [flags (->> (cons required betas)
+                   (mapcat #(str/split (str %) #","))
+                   (map str/trim)
+                   (remove str/blank?)
+                   distinct)]
+    (when (seq flags) (str/join "," flags))))
+
+(defn- merge-headers
+  "A caller's extra headers over the client's own: names are compared in
+   lower case, and an anthropic-beta is joined with the client's flags,
+   which the request needs."
+  [own extra]
+  (let [extra (into {} (map (fn [[k v]] [(str/lower-case (name k)) v])) extra)
+        beta  (beta-header-value (get own "anthropic-beta") [(get extra "anthropic-beta")])]
+    (cond-> (merge own (dissoc extra "anthropic-beta"))
+      beta (assoc "anthropic-beta" beta))))
 
 (defn- bearer-headers [client token]
   {"authorization" (str "Bearer " token)
@@ -627,18 +638,24 @@
 
 (defn- decode-or-throw!
   "Shared response handling for every request: 2xx decodes the body and
-   attaches resp's :headers as metadata (see request-id below) — or, with
-   as :response, returns resp itself untouched — anything else throws a typed
-   ex-info with :status/:body/:headers in ex-data (:headers feeds
-   request-with-retries!'s Retry-After handling)."
-  ([codec caller-name resp] (decode-or-throw! codec caller-name resp :json))
-  ([codec caller-name resp as]
+   attaches resp's :headers as metadata (see request-id below; a scalar
+   cannot carry any) — or, with as :response, returns resp itself untouched —
+   anything else throws a typed ex-info with :status/:body/:headers in
+   ex-data (:headers feeds request-with-retries!'s Retry-After handling).
+   With object? a decoded body that is no map throws :invalid-response."
+  ([codec caller-name resp] (decode-or-throw! codec caller-name resp :json false))
+  ([codec caller-name resp as object?]
    (let [status    (:status resp)
          resp-body (:body resp)]
      (if (and status (>= status 200) (< status 300))
        (if (= as :response)
          resp
-         (with-meta ((:read codec) resp-body) {::headers (:headers resp)}))
+         (let [value ((:read codec) resp-body)]
+           (when (and object? (not (map? value)))
+             (throw (ex-info (str caller-name ": the response body is JSON, but not an object")
+                             {:type :tools.agents.anthropic.error/invalid-response
+                              :status status :body resp-body :headers (:headers resp)})))
+           (if (coll? value) (with-meta value {::headers (:headers resp)}) value)))
        (let [err-msg (extract-error-message codec resp-body)
              detail  (cond err-msg err-msg (seq resp-body) resp-body :else nil)]
          (throw (ex-info (str caller-name ": HTTP " status (when detail (str " " detail)))
@@ -658,8 +675,12 @@
      :query    optional query-params map (tools.agents.http/encode-params)
      :body     optional request map, JSON-encoded ONCE before the retry loop;
                nil sends no body
-     :headers  optional extra headers (lower-case string names), merged over
-               the auth headers
+     :headers  optional extra headers, merged over the auth headers whatever
+               the case of their names; an anthropic-beta is joined with the
+               flags the client sends, not put in their place
+     :object?  true when the caller needs a JSON object: a 2xx body that is
+               other JSON throws :tools.agents.anthropic.error/invalid-response.
+               By default whatever was decoded is returned
      :as       :json (default) -> the decoded 2xx body with response headers
                as metadata (request-id works on it);
                :response -> the 2xx response map {:status :headers :body} with
@@ -676,7 +697,7 @@
 
    `content-type: application/json` is sent on bodyless requests too, as
    anthropic-sdk-python's default_headers do."
-  [client caller-name {:keys [method path query body headers as] :or {method :post as :json} :as opts}]
+  [client caller-name {:keys [method path query body headers as object?] :or {method :post as :json} :as opts}]
   (let [url        (api-url (:base-url client) path)
         codec      (client-codec client)
         body-str   (when (some? body) ((:write codec) body))
@@ -688,7 +709,7 @@
        (let [resp (send-http! client caller-name
                               (cond-> (merge (select-keys opts [:timeout-ms :connect-timeout-ms])
                                              {:method method :url url :query query
-                                              :headers (merge auth headers)
+                                              :headers (merge-headers auth headers)
                                               :body body-str})
                                 (= as :stream) (assoc :as :stream)))]
          (if (= as :stream)
@@ -698,7 +719,7 @@
                (decode-or-throw! codec caller-name
                                  (assoc resp :body (with-open [^java.io.InputStream in in]
                                                      (String. (.readAllBytes in) "UTF-8"))))))
-           (decode-or-throw! codec caller-name resp as))))
+           (decode-or-throw! codec caller-name resp as object?))))
      {:prepare         #(auth-headers client (fn [tok] (vreset! used-token tok)))
       :on-unauthorized (when src #(boolean (token/invalidate! src @used-token)))})))
 
@@ -731,7 +752,7 @@
     (throw (ex-info (str "tools.agents.anthropic/messages-create: :stream true is not supported — "
                           "use tools.agents.anthropic/messages-stream. See docs/anthropic.md.")
                      {:type :tools.agents.anthropic.error/streaming-unsupported})))
-  (request! client "tools.agents.anthropic/messages-create" {:path "/v1/messages" :body request}))
+  (request! client "tools.agents.anthropic/messages-create" {:path "/v1/messages" :body request :object? true}))
 
 (defn count-tokens
   "POST request (same shape as messages-create's request map — model,
@@ -742,7 +763,7 @@
 
    Same retry policy, error hierarchy and ex-data shape as messages-create."
   [client request]
-  (request! client "tools.agents.anthropic/count-tokens" {:path "/v1/messages/count_tokens" :body request}))
+  (request! client "tools.agents.anthropic/count-tokens" {:path "/v1/messages/count_tokens" :body request :object? true}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — Models (client.models.list/retrieve, resources/models.py)
@@ -764,15 +785,26 @@
         (when-let [id (get page "first_id")] (assoc base "before_id" id))
         (when-let [id (get page "last_id")] (assoc base "after_id" id))))))
 
+(defn page-items
+  "data, the items of one list page, when it is a list or absent; else throws
+   :tools.agents.anthropic.error/invalid-response. Public for sibling
+   namespaces."
+  [caller-name data]
+  (when-not (or (nil? data) (sequential? data))
+    (throw (ex-info (str caller-name ": \"data\" of the page is no list")
+                    {:type :tools.agents.anthropic.error/invalid-response :status nil :body nil})))
+  data)
+
 (defn list-all
   "Lazy seq of every item across the pages (list-page-fn params) returns,
    fetching the next page only when the seq is realized that far — the SDK's
    auto-paging iteration over a SyncPage. Pages follow next-page-params; an
-   empty page also ends the seq."
+   empty page also ends the seq. A page whose \"data\" is no list throws
+   :invalid-response."
   [list-page-fn params]
   (lazy-seq
    (let [page  (list-page-fn params)
-         data  (get page "data")
+         data  (page-items "tools.agents.anthropic/list-all" (get page "data"))
          nextp (when (seq data) (next-page-params params page))]
      (concat data (when nextp (list-all list-page-fn nextp))))))
 
@@ -801,7 +833,7 @@
    and error typing as messages-create."
   ([client] (models-list client nil))
   ([client params]
-   (request! client "tools.agents.anthropic/models-list" {:method :get :path "/v1/models" :query params})))
+   (request! client "tools.agents.anthropic/models-list" {:method :get :path "/v1/models" :query params :object? true})))
 
 (defn models-list-all
   "Lazy seq of every ModelInfo across pages (see list-all) — the SDK's
@@ -817,7 +849,9 @@
    :tools.agents.anthropic.error/invalid-argument before any request."
   [client model-id]
   (request! client "tools.agents.anthropic/models-retrieve"
-            {:method :get :path (str "/v1/models/" (path-segment "tools.agents.anthropic/models-retrieve" "model" model-id))}))
+            {:method  :get
+             :path    (str "/v1/models/" (path-segment "tools.agents.anthropic/models-retrieve" "model" model-id))
+             :object? true}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — streaming
@@ -1167,8 +1201,10 @@
    \"id\" field (e.g. \"msg_...\") — it needs no accessor and, unlike this
    header, is also present on every retried request's final response."
   [response]
-  (let [headers (::headers (meta response))]
-    (or (get headers "request-id") (get headers "Request-Id"))))
+  (let [headers (::headers (meta response))
+        id      (or (get headers "request-id") (get headers "Request-Id"))]
+    ;; A header sent twice is a vector.
+    (if (sequential? id) (first id) id)))
 
 (defn output-text
   "Concatenate the \"text\" fields of response's top-level \"content\" array
