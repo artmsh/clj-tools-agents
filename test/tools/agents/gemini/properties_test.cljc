@@ -59,7 +59,7 @@
           (g/stream-complete? (g/accumulate-stream (remove #(get-in % ["candidates" 0 "finishReason"]) chunks))) {:class :cut-complete})))
 
 (deftest chunks-join-the-same-however-they-were-cut
-  (sim/check! "gemini, chunks" {:gen (sim/mixed join-case) :check check-join :n 250}))
+  (sim/check! "gemini, chunks" {:gen join-case :check check-join :n 250}))
 
 (def ^:private a-chunk
   {"candidates" [{"index" 0 "content" {"role" "model" "parts" [{"text" "a"} {"executableCode" {"code" "x"}} {"codeExecutionResult" {"output" "y"}}]} "finishReason" "STOP"}]
@@ -67,7 +67,7 @@
 
 (deftest damaged-chunks-join-or-are-refused
   (sim/check! "gemini, damaged chunks"
-              {:gen     (sim/mixed (fn [r] (many r 1 4 #(if (one-in? r 3) a-chunk (sim/damage r a-chunk)))))
+              {:gen     (fn [r] (many r 1 4 #(if (one-in? r 3) a-chunk (sim/damage r a-chunk))))
                :check   (fn [chunks]
                           (let [e (thrown #(g/output-text (g/accumulate-stream chunks)))]
                             (cover! (some? e))
@@ -110,7 +110,7 @@
           {:class :params :detail @asked})))
 
 (deftest models-list-all-is-every-page-in-order
-  (sim/check! "gemini, pages" {:gen (sim/mixed pages-case) :check check-pages :smaller (fn [c] (map #(assoc c :pages %) (remove empty? (sim/smaller (:pages c))))) :n 150}))
+  (sim/check! "gemini, pages" {:gen pages-case :check check-pages :smaller (fn [c] (map #(assoc c :pages %) (remove empty? (sim/smaller (:pages c))))) :n 150}))
 
 ;; ---------------------------------------------------------------------------
 ;; Model names
@@ -130,5 +130,5 @@
           (not (contains? (cond-> #{(str prefix "/" named)} (= "models" prefix) (conj named)) model)) {:class :name :detail [model path]})))
 
 (deftest a-model-name-is-one-segment-or-refused
-  (sim/check! "gemini, model names" {:gen (sim/mixed (fn [r] (str (pick r ["" "" "models/" "tunedModels/" "models"]) (weighted r [[3 (sim/text r 3)] [2 (str "gemini" (sim/text r 1))] [1 (pick r ["" "." ".."])]]))))
+  (sim/check! "gemini, model names" {:gen (fn [r] (str (pick r ["" "" "models/" "tunedModels/" "models"]) (weighted r [[3 (sim/text r 3)] [2 (str "gemini" (sim/text r 1))] [1 (pick r ["" "." ".."])]])))
                                      :check check-name :smaller sim/smaller :n 700}))

@@ -37,10 +37,10 @@
           {:class :shorter-later :detail [ms (delay (inc n) x)]})))
 
 (deftest a-backoff-stays-in-its-bounds-at-any-count
-  (sim/check! "clients, backoff" {:gen (sim/mixed (fn [^java.util.Random r]
+  (sim/check! "clients, backoff" {:gen (fn [^java.util.Random r]
                                          {:client (pick r (vec (keys delays)))
                                           :n      (weighted r [[8 (.nextInt r 12)] [3 (.nextInt r 2000)] [1 Long/MAX_VALUE]])
-                                          :x      (weighted r [[4 (.nextDouble r)] [1 0.0] [1 (Math/nextDown 1.0)]])}))
+                                          :x      (weighted r [[4 (.nextDouble r)] [1 0.0] [1 (Math/nextDown 1.0)]])})
                                   :check check-delay :n 700}))
 
 ;; ---------------------------------------------------------------------------
@@ -86,10 +86,10 @@
       {:class :wait :detail [want got]})))
 
 (deftest openai-retry-after-agrees-with-the-jdk
-  (sim/check! "openai, retry-after" {:gen (sim/mixed (fn [^java.util.Random r]
+  (sim/check! "openai, retry-after" {:gen (fn [^java.util.Random r]
                                             {:seconds (when-not (one-in? r 5) (wait-case r))
                                              :millis  (when (one-in? r 3) (wait-case r))
-                                             :now     (+ (* 1000 base-s) (.nextInt r 2000))}))
+                                             :now     (+ (* 1000 base-s) (.nextInt r 2000))})
                                      :check check-openai-wait :n 1000}))
 
 (defn- check-anthropic-wait [[kind text]]
@@ -100,7 +100,7 @@
       {:class :wait :detail [want got]})))
 
 (deftest anthropic-retry-after-is-a-decimal-number-of-seconds
-  (sim/check! "anthropic, retry-after" {:gen (sim/mixed wait-case) :check check-anthropic-wait :n 500}))
+  (sim/check! "anthropic, retry-after" {:gen wait-case :check check-anthropic-wait :n 500}))
 
 ;; ---------------------------------------------------------------------------
 ;; The clients
@@ -135,9 +135,9 @@
           (and (= :connect-timeout-ms option) (not (typed? jdk))) {:class :jdk-taken :detail (str jdk)})))
 
 (deftest one-rule-for-timeouts-in-every-client
-  (sim/check! "clients, timeouts" {:gen (sim/mixed (fn [r] {:client (pick r (vec (keys clients))) :option (pick r [:timeout-ms :connect-timeout-ms])
+  (sim/check! "clients, timeouts" {:gen (fn [r] {:client (pick r (vec (keys clients))) :option (pick r [:timeout-ms :connect-timeout-ms])
                                                  :value  (pick r [nil 0 -1 1 250 0.5 -0.0 1e15 1e16 ##NaN ##Inf ##-Inf 1N 5M 1/2 -1/2 0M Long/MAX_VALUE
-                                                                  1000000000000000 1000000000000001 1000000000000000000000N "5" :a true [] {}])}))
+                                                                  1000000000000000 1000000000000001 1000000000000000000000N "5" :a true [] {}])})
                                    :check check-timeout :n 200}))
 
 ;; Credentials ---------------------------------------------------------------
@@ -180,7 +180,7 @@
           (and (not unusable?) (zero? @calls)) {:class :not-sent :detail (str error)})))
 
 (deftest no-exception-shows-a-credential
-  (sim/check! "clients, credentials" {:gen (sim/mixed secret-case) :check check-secret :n 160}))
+  (sim/check! "clients, credentials" {:gen secret-case :check check-secret :n 160}))
 
 ;; ---------------------------------------------------------------------------
 ;; Accessors
@@ -207,8 +207,8 @@
      "typesafe/probabilities"     [#(ts/probabilities % "q") typesafe map-or-nil?]}))
 
 (deftest an-accessor-reads-any-json-without-throwing
-  (sim/check! "clients, accessors" {:gen     (sim/mixed (fn [r] (let [k (pick r (vec (keys accessors)))]
-                                                       {:accessor k :response (nth (iterate #(sim/damage r %) (second (accessors k))) (inc (.nextInt ^java.util.Random r 2)))})))
+  (sim/check! "clients, accessors" {:gen     (fn [r] (let [k (pick r (vec (keys accessors)))]
+                                                       {:accessor k :response (nth (iterate #(sim/damage r %) (second (accessors k))) (inc (.nextInt ^java.util.Random r 2)))}))
                                     :check   (fn [{:keys [accessor response]}]
                                                (let [[f _ valid?] (accessors accessor) got (f response)]
                                                  (cover! [accessor (boolean (if (coll? got) (seq got) got))])

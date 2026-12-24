@@ -41,4 +41,4 @@
                       (map vector (range) outcomes results)))))
 
 (deftest a-fusion-does-not-depend-on-who-ends-first
-  (sim/check! "fusion, order" {:gen (sim/mixed fuse-case) :check check-fuse :n 120}))
+  (sim/check! "fusion, order" {:gen fuse-case :check check-fuse :n 120}))

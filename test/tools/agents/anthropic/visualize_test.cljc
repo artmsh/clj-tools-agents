@@ -506,10 +506,10 @@
 
 (deftest any-text-leaves-the-box-whole ; ANT-31, R110
   (sim/check! "anthropic, renderer, any text"
-              {:gen     (sim/mixed (fn [r] (let [t #(pick r ["a" "a\nb" (str "a" (ch 27) "b") "c" (sim/text r 4)])]
-                                             {"role" (t) "model" (t) "stop_reason" (t)
-                                              "content" [{"type" "tool_use" "id" (t) "name" (t) "input" {(t) (t)}}
-                                                         {"type" "text" "text" (t)} {"type" (t)}]})))
+              {:gen     (fn [r] (let [t #(pick r ["a" "a\nb" (str "a" (ch 27) "b") "c" (sim/text r 4)])]
+                                  {"role" (t) "model" (t) "stop_reason" (t)
+                                   "content" [{"type" "tool_use" "id" (t) "name" (t) "input" {(t) (t)}}
+                                              {"type" "text" "text" (t)} {"type" (t)}]}))
                :check   (fn [response]
                           (let [out (plain response)] (when-not (whole-box? out) {:class :box :detail out})))
                :smaller sim/smaller
