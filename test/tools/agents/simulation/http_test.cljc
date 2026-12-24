@@ -43,7 +43,7 @@
           (not= want (form-decode query))                       {:class :pairs :detail [want (form-decode query)]})))
 
 (deftest a-query-decodes-to-the-pairs-of-the-bracket-scheme
-  (sim/check! "http, query" {:gen (sim/mixed query-case) :check check-query :smaller sim/smaller :n 800}))
+  (sim/check! "http, query" {:gen query-case :check check-query :smaller sim/smaller :n 800}))
 
 ;; ---------------------------------------------------------------------------
 ;; Path segments
@@ -67,7 +67,7 @@
           usable?                                                               {:class :needless :detail id})))
 
 (deftest an-id-is-one-path-segment-that-decodes-to-it
-  (sim/check! "http, path segments" {:gen (sim/mixed (fn [r] (if (one-in? r 8) (pick r ["" "." ".."]) (sim/text r 4)))) :check check-segment :smaller sim/smaller :n 500}))
+  (sim/check! "http, path segments" {:gen (fn [r] (if (one-in? r 8) (pick r ["" "." ".."]) (sim/text r 4))) :check check-segment :smaller sim/smaller :n 500}))
 
 ;; ---------------------------------------------------------------------------
 ;; Multipart
@@ -113,7 +113,7 @@
               (not= (mapv wanted-part parts) read)                {:class :parts :detail [(mapv wanted-part parts) read]})))))
 
 (deftest a-multipart-body-is-read-back-as-its-parts
-  (sim/check! "http, multipart" {:gen (sim/mixed (fn [r] (many r 0 4 #(part-case r)))) :check check-parts :n 500
+  (sim/check! "http, multipart" {:gen (fn [r] (many r 0 4 #(part-case r))) :check check-parts :n 500
                                  :smaller (fn [parts] (concat (sim/drop-each parts)
                                                               (for [i (range (count parts)) k [:name :content :filename] s (sim/smaller (get-in parts [i k]))]
                                                                 (assoc-in parts [i k] s))))}))
@@ -149,7 +149,7 @@
 
 (deftest every-value-of-a-header-is-kept-in-order
   (sim/check! "http, response headers"
-              {:gen (sim/mixed (fn [r] (into {} (many r 0 6 #(vector (pick r ["A" "a" "Set-Cookie" "set-cookie" "SET-COOKIE" "b"]) (many r 1 3 (fn [] (sim/text r 2))))))))
+              {:gen (fn [r] (into {} (many r 0 6 #(vector (pick r ["A" "a" "Set-Cookie" "set-cookie" "SET-COOKIE" "b"]) (many r 1 3 (fn [] (sim/text r 2)))))))
                :check check-normalized :smaller sim/smaller :n 500}))
 
 ;; request! on a socket ------------------------------------------------------
@@ -196,7 +196,7 @@
 (deftest a-request-arrives-as-it-was-given
   (let [{:keys [port heads stop!]} (start-raw-server! "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}")]
     (try
-      (sim/check! "http, requests" {:gen (sim/mixed (request-case ascii-or-refused)) :check (check-request port heads) :smaller sim/smaller-parts :n 50})
+      (sim/check! "http, requests" {:gen (request-case ascii-or-refused) :check (check-request port heads) :smaller sim/smaller-parts :n 50})
       (finally (stop!)))))
 
 ;; ---------------------------------------------------------------------------
@@ -244,4 +244,4 @@
           (and user (nil? problem))                        {:class :user-accepted :detail url})))
 
 (deftest loopback-means-that-the-jdk-connects-to-this-machine
-  (sim/check! "validate, loopback" {:gen (sim/mixed url-case) :check check-url :smaller sim/smaller-parts :n 600}))
+  (sim/check! "validate, loopback" {:gen url-case :check check-url :smaller sim/smaller-parts :n 600}))

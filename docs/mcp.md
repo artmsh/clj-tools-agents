@@ -44,6 +44,8 @@ Smaller ones:
 - An HTTP server checks `Mcp-Param-*` headers against its own tools'
   `x-mcp-header` annotations. Before, it did so only with `:tools-by-name`,
   which now overrides them. A client that leaves such a header out gets -32020.
+- A `=?base64?...?=` header that is not the Base64 of UTF-8 text gets -32020.
+  Before, some of them were read as if they were.
 - What a handler prints with `println` goes to stderr on stdio, no longer into
   the protocol stream.
 - `server/server` refuses more at construction: resources without a `:uri` or
@@ -524,9 +526,12 @@ such as an annotation under `items` or `oneOf`.
 
 Any mismatch between a header and the body is `-32020` + HTTP 400 — the
 server never resolves the disagreement in the body's favour. Non-ASCII header
-values use the spec's `=?base64?<b64>?=` sentinel, which is why this library
-carries its own portable UTF-8 and Base64 (`http/utf8-bytes`,
-`http/base64-encode`) rather than reaching for a runtime's.
+values use the spec's `=?base64?<b64>?=` sentinel. It is read strictly: a value
+that is not the Base64 of UTF-8 text (misplaced padding, an impossible length,
+an overlong form) is `-32020` + HTTP 400 too, since a proxy might read it as
+something else. Padding may be missing. `http/base64-decode` throws
+`::error/invalid-base64` for such a value. Half a surrogate pair has no UTF-8:
+a client sends `?` for it, which a server then refuses as a mismatch.
 
 A body is checked in a fixed order: its shape (-32700, -32600, -32602), the
 headers against it (-32020), the protocol version (-32022).

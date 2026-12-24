@@ -1,12 +1,8 @@
 (ns tools.agents.mcp.http-test
-  "Streamable HTTP (SEP-2243): the portable Base64/UTF-8 primitives, the
+  "Streamable HTTP (SEP-2243): the Base64/UTF-8 functions, the
    `Mcp-*` header mirror and its `=?base64?...?=` sentinel, `x-mcp-header`
    validation, and `handle-http` — which, like `server/handle`, is a pure
-   function and therefore testable without binding a socket.
-
-   The Base64 here is hand-rolled arithmetic rather than java.util.Base64,
-   so it is worth testing as a codec in its own right: it is the one piece of
-   this library whose correctness cannot be inferred from the JVM's."
+   function and therefore testable without binding a socket."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [tools.agents.mcp :as mcp]

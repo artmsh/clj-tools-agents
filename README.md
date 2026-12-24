@@ -373,6 +373,11 @@ found by name: `test/tools/agents/<suite>_test.cljc` and every `*_test.clj[c]` u
 tests fails, and so does a `deftest` in a file with another name, a suite that ran fewer tests than it has, and a
 test file that changes `clojure.test`.
 
+The simulations and laws in the suites try random cases from fixed seeds. `SIM_SEED=1000000 SIM_FACTOR=50 bb test-core`
+starts at another seed, runs 50 times as many cases and prints what they covered; the MCP simulation has its own
+`MCP_SIM_SEED`, `MCP_SIM_SEEDS` and `MCP_SIM_FACTOR`. A failure prints its seed and a shrunk case: run the suite with
+`SIM_SEED` set to that seed, and the failing case comes first.
+
 The suites are hermetic — mock servers and loopback only; the runner points any other request at a closed port. Independent of the
 shell's environment: tests that exercise env fallback inject the lookup, so an exported `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `*_BASE_URL` etc. changes no outcome. `check.sh` goes further and

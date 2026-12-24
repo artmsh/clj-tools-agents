@@ -23,7 +23,7 @@ Every row holds on the JVM and on Babashka: `script/test-all.sh` runs all suites
 
 ## By hand
 
-CORE-118 has no test in the gate, because its run takes three times as long as the suites. On macOS, `./script/isolation.sh [REV]` runs all suites with a clean environment and twice at once with fake values for the variables `src` names. A sandbox kills a process that connects beyond loopback or looks up a name. Listening sockets are sampled every second, so a short-lived one can be missed. Last run, 2026-12-24 at 84807e3: exit 0, equal counts in all three, 12 live tests skipped in each, no listener beyond loopback.
+CORE-118 has no test in the gate, because its run takes three times as long as the suites. On macOS, `./script/isolation.sh [REV]` runs all suites with a clean environment and twice at once with fake values for the variables `src` names. A sandbox kills a process that connects beyond loopback or looks up a name. Listening sockets are sampled every second, so a short-lived one can be missed. Last run, 2026-12-24 at f959be5: exit 0, equal counts in all three, 12 live tests skipped in each, no listener beyond loopback.
 
 ## Rulings
 
@@ -133,6 +133,7 @@ Decisions made where the documents, the code and the vendors' SDKs disagreed. Mi
 | R114 | The test runner lets no request leave the machine unless a `*_LIVE` variable is 1, also when a suite is started directly. A test on the built-in transport names a loopback base URL. |
 | R115 | MCP: a `:log!` value JSON cannot hold is the tool's own failure on stdio, and a 500 with -32603 over HTTP, where notifications are written with the response. Accepted limit. |
 | R116 | nil as `:http` or `:json` put on a client with `assoc` means the built-in one, in all four clients; in the options of the constructor it is `invalid-options`. |
+| R118 | MCP: an encoded header value is strictly the Base64 of UTF-8 text, else `invalid-base64` and 400; missing padding is accepted. |
 
 ## Open
 

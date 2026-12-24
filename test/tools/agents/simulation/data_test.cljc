@@ -42,7 +42,7 @@
           (not= want slow)  {:class :reader :detail [want slow]})))
 
 (deftest json-lines-are-the-values-line-by-line
-  (sim/check! "json, lines" {:gen (sim/mixed lines-case) :check check-lines :smaller (fn [c] (map #(assoc c :lines %) (sim/drop-each (:lines c)))) :n 250}))
+  (sim/check! "json, lines" {:gen lines-case :check check-lines :smaller (fn [c] (map #(assoc c :lines %) (sim/drop-each (:lines c)))) :n 250}))
 
 ;; ---------------------------------------------------------------------------
 ;; Codecs
@@ -77,8 +77,8 @@
           [[:read read ::parse "p/read-json: "] [:write write ::encode "p/write-json: "]])))
 
 (deftest a-codec-keeps-one-error-contract
-  (sim/check! "json, codecs" {:gen (sim/mixed (fn [r] (let [ending #(weighted r [[14 (pick r (vec (keys (dissoc endings :too-deep))))] [1 :too-deep]])]
-                                                         {:read (ending) :write (ending) :x (sim/json r 1)})))
+  (sim/check! "json, codecs" {:gen (fn [r] (let [ending #(weighted r [[14 (pick r (vec (keys (dissoc endings :too-deep))))] [1 :too-deep]])]
+                                              {:read (ending) :write (ending) :x (sim/json r 1)}))
                               :check check-codec :n 50}))
 
 ;; ---------------------------------------------------------------------------
@@ -106,7 +106,7 @@
 
 (deftest a-schema-loses-no-property
   (sim/check! "schema, names"
-              {:gen     (sim/mixed (fn [r] (vec (distinct (many r 1 3 #(pick r ["a" :a 'a "b" :b :x/b]))))))
+              {:gen     (fn [r] (vec (distinct (many r 1 3 #(pick r ["a" :a 'a "b" :b :x/b])))))
                :check   (fn [names]
                           (let [made (thrown-or #(schema/object (into {} (map-indexed (fn [i n] [n {"title" (str i)}])) names)))
                                 want (count (distinct (map name names)))]
@@ -118,7 +118,7 @@
                :n       100}))
 
 (deftest a-schema-holds-all-it-was-given-and-options-win
-  (sim/check! "schema, builders" {:gen   (sim/mixed #(schema-case % 3))
+  (sim/check! "schema, builders" {:gen   #(schema-case % 3)
                                   :check (fn [[got want]]
                                            (cover! (get got "type"))
                                            (cond (not= want got) {:class :schema :detail [want got]}

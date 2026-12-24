@@ -76,7 +76,7 @@
             (not= (when stuck? :tools.agents.anthropic.error/invalid-response) (err-type error)) {:class :end :detail (str error)}))))
 
 (deftest a-list-is-its-pages-in-order-however-they-are-cut
-  (sim/check! "anthropic, pages" {:gen (sim/mixed pages-case) :check check-pages :n 250
+  (sim/check! "anthropic, pages" {:gen pages-case :check check-pages :n 250
                                   :smaller (fn [c] (map #(assoc c :sizes %) (remove empty? (sim/drop-each (:sizes c)))))}))
 
 ;; ---------------------------------------------------------------------------
@@ -103,7 +103,7 @@
           (and (contains? wire "display_name") (not (contains? response :display-name))) {:class :keyword :detail response})))
 
 (deftest a-response-sent-back-is-what-the-server-sent
-  (sim/check! "anthropic, resources" {:gen (sim/mixed (fn [r] (into {} (many r 0 6 #(vector (pick r field-names) (wire-value r 3))))))
+  (sim/check! "anthropic, resources" {:gen (fn [r] (into {} (many r 0 6 #(vector (pick r field-names) (wire-value r 3)))))
                                       :check check-resource :smaller sim/smaller :n 200}))
 
 ;; ---------------------------------------------------------------------------
@@ -117,7 +117,7 @@
    :agents? (one-in? r 2)
    :betas  (many r 0 3 #(pick r (conj flags "b1,b3" " b2 " "")))
    :header (pick r ["anthropic-beta" "Anthropic-Beta" :anthropic-beta])
-   :extra  (when (one-in? r 2) (str/join (pick r ["," ", " " , " ",,"]) (many r 0 3 #(pick r flags))))})
+   :extra  (when (one-in? r 2) ((pick r [vec (partial str/join (pick r ["," ", " " , " ",,"]))]) (many r 0 3 #(pick r flags))))})
 
 (defn- check-betas [{:keys [auth agents? betas header extra]}]
   (let [seen    (atom nil)
@@ -127,7 +127,7 @@
                   (ma/vaults-retrieve client "vlt_1" {:headers headers})
                   (a/request! client "caller" {:method :get :path "/v1/x" :headers headers}))
         split   (fn [s] (remove str/blank? (map str/trim (str/split (str s) #","))))
-        want    (into #{} (concat (mapcat split betas) (split extra) (when agents? [ma/beta]) (when (= :auth-token auth) ["oauth-2025-04-20"])))
+        want    (into #{} (concat (mapcat split betas) (mapcat split (if (vector? extra) extra [extra])) (when agents? [ma/beta]) (when (= :auth-token auth) ["oauth-2025-04-20"])))
         sent    (filter (fn [[k v]] (and (some? v) (= "anthropic-beta" (str/lower-case (name k))))) @seen)
         got     (when (seq sent) (str/split (val (first sent)) #","))]
     (cover! [auth agents? (count want)])
@@ -137,7 +137,7 @@
           (not= "1" (get @seen "x-a"))        {:class :other :detail @seen})))
 
 (deftest beta-flags-are-joined-and-never-replaced
-  (sim/check! "anthropic, betas" {:gen (sim/mixed betas-case) :check check-betas :n 600}))
+  (sim/check! "anthropic, betas" {:gen betas-case :check check-betas :n 600}))
 
 ;; ---------------------------------------------------------------------------
 ;; Builders
@@ -170,7 +170,7 @@
               {:class :results :detail turn})))))
 
 (deftest builders-keep-every-block-in-order
-  (sim/check! "anthropic, builders" {:gen     (sim/mixed (fn [r] {:items (many r 0 5 #(item-case r)) :form (pick r [:vector :seq :list]) :before (many r 0 2 #(sim/text r 1))}))
+  (sim/check! "anthropic, builders" {:gen     (fn [r] {:items (many r 0 5 #(item-case r)) :form (pick r [:vector :seq :list]) :before (many r 0 2 #(sim/text r 1))})
                                      :check   check-builders
                                      :smaller (fn [c] (map #(assoc c :items %) (sim/drop-each (:items c))))
                                      :n       400}))
@@ -210,8 +210,8 @@
                     (re-matches #"\+-+\+" (last lines)))) {:class :box :detail plain})))
 
 (deftest every-line-of-a-rendered-message-is-as-wide-as-its-box
-  (sim/check! "anthropic, renderer" {:gen     (sim/mixed (fn [r] (let [v (nth (iterate #(sim/damage r %) a-response) (.nextInt ^java.util.Random r 4))]
-                                                                   (one-line (if (map? v) v a-response)))))
+  (sim/check! "anthropic, renderer" {:gen     (fn [r] (let [v (nth (iterate #(sim/damage r %) a-response) (.nextInt ^java.util.Random r 4))]
+                                                        (one-line (if (map? v) v a-response))))
                                      :check   check-render
                                      :smaller #(filter map? (sim/smaller %))
                                      :n       70}))

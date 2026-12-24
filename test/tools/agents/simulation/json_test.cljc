@@ -164,7 +164,7 @@
   (with-python
     (fn [ask]
       (spit (str dir "verdicts.txt")
-            (apply str (for [text (distinct (map #(text-case (java.util.Random. %)) (range n)))]
+            (apply str (for [text (distinct (map #(text-case (sim/random %)) (range n)))]
                          (str (show text) "\t" (ask text) "\n")))))))
 
 (deftest texts-are-read-as-python-reads-them

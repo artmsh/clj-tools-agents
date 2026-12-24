@@ -66,7 +66,8 @@
     (is (re-matches #"[!-~]([ -~]*[!-~])?|" encoded) (pr-str encoded))
     (is (= {"Mcp-Param-S" encoded} (http/x-mcp-header-values annotated {"s" text}))))
   (testing "a lone surrogate, which has no UTF-8, still gives a header that is one"
-    (is (re-matches #"[!-~]+" (http/encode-header-value (str "a" (char 0xd83d)))))))
+    (is (re-matches #"[!-~]+" (http/encode-header-value (str "a" (char 0xd83d)))))
+    (is (= "a?" (http/decode-header-value (http/encode-header-value (str "a" (char 0xd83d))))) "and one that can be read")))
 
 (deftest a-header-per-argument-that-is-there
   (doseq [[expected args] [[{} {}] [{} {"s" nil "o" nil}] [{} {"o" {}}] [{"Mcp-Param-N" "42" "Mcp-Param-B" "true"} {"n" 42 "b" true}]

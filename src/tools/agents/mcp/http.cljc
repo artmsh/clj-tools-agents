@@ -30,11 +30,9 @@
    `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` and `Mcp-Param-{Name}`
    mirror body fields so intermediaries can route without parsing the body,
    and the server MUST reject any mismatch with -32020 and HTTP 400. Values
-   that cannot be carried as plain ASCII use the `=?base64?...?=` sentinel,
-   implemented here from arithmetic rather than `java.util.Base64` so that a
-   malformed sentinel fails as this library's own typed `ex-info` — which the
-   -32020 path depends on — rather than as an opaque IllegalArgumentException
-   from the JDK."
+   that cannot be carried as plain ASCII use the `=?base64?...?=` sentinel. It
+   is read strictly: what is not the Base64 of UTF-8 text is refused, as this
+   library's own typed `ex-info`, which the -32020 path depends on."
   (:require [clojure.string :as str]
             [tools.agents.mcp :as mcp]
             [tools.agents.http :as http]
@@ -45,124 +43,51 @@
             #?@(:bb [[org.httpkit.server :as hk]] :clj [])))
 
 ;; ---------------------------------------------------------------------------
-;; UTF-8 + Base64, hand-rolled for portability
+;; UTF-8 + Base64
 ;; ---------------------------------------------------------------------------
 
-(defn- chars->str
-  "Join a seq of characters into a string. `str/join` over stringified
-   elements rather than `(apply str cs)`, which spreads one argument per
-   character — a Base64'd header value easily runs to thousands."
-  [cs]
-  (str/join (map str cs)))
-
-(def ^:private b64-alphabet "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
-
-(def ^:private b64-index
-  (into {} (map-indexed (fn [i c] [c i]) b64-alphabet)))
-
 (defn utf8-bytes
-  "UTF-8 code units of a string, as a vector of integers 0-255. Written from
-   code points rather than `(.getBytes s \"UTF-8\")` so the encoder and the
-   Base64 codec below share one representation — a vector of ints — and both
-   halves of the sentinel round-trip through the same code. A surrogate pair
-   is recombined into the single code point it encodes."
-  [s]
-  (loop [cs (seq s) out []]
-    (if-not cs
-      out
-      (let [c (int (first cs))
-            [cp rest-cs] (if (and (<= 0xD800 c 0xDBFF) (next cs)
-                                  (<= 0xDC00 (int (second cs)) 0xDFFF))
-                           [(+ 0x10000 (* 0x400 (- c 0xD800)) (- (int (second cs)) 0xDC00))
-                            (nnext cs)]
-                           [c (next cs)])]
-        (recur rest-cs
-               (cond
-                 (< cp 0x80) (conj out cp)
-                 (< cp 0x800) (conj out (bit-or 0xC0 (bit-shift-right cp 6))
-                                    (bit-or 0x80 (bit-and cp 0x3F)))
-                 (< cp 0x10000) (conj out (bit-or 0xE0 (bit-shift-right cp 12))
-                                      (bit-or 0x80 (bit-and (bit-shift-right cp 6) 0x3F))
-                                      (bit-or 0x80 (bit-and cp 0x3F)))
-                 :else (conj out (bit-or 0xF0 (bit-shift-right cp 18))
-                             (bit-or 0x80 (bit-and (bit-shift-right cp 12) 0x3F))
-                             (bit-or 0x80 (bit-and (bit-shift-right cp 6) 0x3F))
-                             (bit-or 0x80 (bit-and cp 0x3F)))))))))
+  "The UTF-8 bytes of a string, as a vector of integers 0-255. Half a
+   surrogate pair, which has no UTF-8, becomes \"?\"."
+  [^String s]
+  (mapv #(bit-and (long %) 0xFF) (.getBytes s "UTF-8")))
+
+(defn- not-base64-text [cause]
+  (ex-info "tools.agents.mcp.http: not the Base64 of UTF-8 text"
+           {:type :tools.agents.mcp.error/invalid-base64} cause))
+
+(defn- strict-utf8
+  "The text of UTF-8 bytes. A decoder of its own, since `String.` puts a
+   replacement character for what is no UTF-8."
+  [^bytes bs]
+  (try
+    (str (.decode (doto (.newDecoder java.nio.charset.StandardCharsets/UTF_8)
+                    (.onMalformedInput java.nio.charset.CodingErrorAction/REPORT)
+                    (.onUnmappableCharacter java.nio.charset.CodingErrorAction/REPORT))
+                  (java.nio.ByteBuffer/wrap bs)))
+    (catch java.nio.charset.CharacterCodingException e (throw (not-base64-text e)))))
 
 (defn bytes->utf8
-  "Inverse of `utf8-bytes`. A code point above the BMP comes back as the
-   surrogate pair that represents it, so `(bytes->utf8 (utf8-bytes s))` is
-   `s`."
+  "Inverse of `utf8-bytes`. Bytes that are no UTF-8, overlong forms and
+   surrogates among them, throw ::error/invalid-base64."
   [bs]
-  (loop [bs (seq bs) out []]
-    (if-not bs
-      (chars->str out)
-      (let [b (first bs)
-            [cp rest-bs]
-            (cond
-              (< b 0x80) [b (next bs)]
-              (= 0xC0 (bit-and b 0xE0)) [(bit-or (bit-shift-left (bit-and b 0x1F) 6)
-                                                 (bit-and (second bs) 0x3F))
-                                         (nnext bs)]
-              (= 0xE0 (bit-and b 0xF0)) [(bit-or (bit-shift-left (bit-and b 0x0F) 12)
-                                                 (bit-shift-left (bit-and (nth bs 1) 0x3F) 6)
-                                                 (bit-and (nth bs 2) 0x3F))
-                                         (nthnext bs 3)]
-              :else [(bit-or (bit-shift-left (bit-and b 0x07) 18)
-                             (bit-shift-left (bit-and (nth bs 1) 0x3F) 12)
-                             (bit-shift-left (bit-and (nth bs 2) 0x3F) 6)
-                             (bit-and (nth bs 3) 0x3F))
-                     (nthnext bs 4)])]
-        (recur rest-bs
-               (if (> cp 0xFFFF)
-                 ;; Strings are UTF-16, so a code point above the BMP is two
-                 ;; chars and `(char cp)` would throw — emit the pair.
-                 (let [v (- cp 0x10000)]
-                   (conj out (char (+ 0xD800 (bit-shift-right v 10)))
-                         (char (+ 0xDC00 (bit-and v 0x3FF)))))
-                 (conj out (char cp))))))))
+  (strict-utf8 (byte-array (map unchecked-byte bs))))
 
 (defn base64-encode
-  "Standard Base64 (RFC 4648) of a string's UTF-8 bytes, with padding.
-
-   Sized for header values, not for large blobs: this allocates per output
-   character, which is free at the ~100-byte sentinel values it exists for
-   and roughly linear-with-a-large-constant beyond that. A megabyte-scale
-   `mcp/blob-contents` payload is better encoded by the caller."
-  [s]
-  (chars->str
-   (mapcat (fn [group]
-             (let [[a b c] group
-                   n (count group)
-                   v (bit-or (bit-shift-left a 16)
-                             (bit-shift-left (or b 0) 8)
-                             (or c 0))]
-               (concat [(nth b64-alphabet (bit-and (bit-shift-right v 18) 63))
-                        (nth b64-alphabet (bit-and (bit-shift-right v 12) 63))]
-                       (if (>= n 2) [(nth b64-alphabet (bit-and (bit-shift-right v 6) 63))] ["="])
-                       (if (>= n 3) [(nth b64-alphabet (bit-and v 63))] ["="]))))
-           (partition-all 3 (utf8-bytes s)))))
+  "Standard Base64 (RFC 4648) of a string's UTF-8 bytes, with padding. Half a
+   surrogate pair, which has no UTF-8, is encoded as \"?\"."
+  [^String s]
+  (.encodeToString (java.util.Base64/getEncoder) (.getBytes s "UTF-8")))
 
 (defn base64-decode
-  "Inverse of `base64-encode`. Throws a typed ex-info on a character outside
-   the alphabet, so a malformed header value fails loudly rather than
-   decoding to garbage that then 'mismatches' the body."
-  [s]
-  (let [chars (remove #(= \= %) (seq s))]
-    (doseq [c chars]
-      (when-not (contains? b64-index c)
-        (throw (ex-info (str "tools.agents.mcp.http/base64-decode: invalid character " (pr-str c))
-                        {:type :tools.agents.mcp.error/invalid-base64}))))
-    (bytes->utf8
-     (mapcat (fn [group]
-               (let [n (count group)
-                     v (reduce (fn [acc c] (bit-or (bit-shift-left acc 6) (b64-index c)))
-                               0
-                               (concat group (repeat (- 4 n) \A)))]
-                 (take (dec n) [(bit-and (bit-shift-right v 16) 255)
-                                (bit-and (bit-shift-right v 8) 255)
-                                (bit-and v 255)])))
-             (partition-all 4 chars)))))
+  "Inverse of `base64-encode`; the padding may be missing. Anything else that
+   is not the Base64 of UTF-8 text (another character, padding in the wrong
+   place, an impossible length, bytes that are no UTF-8) throws
+   ::error/invalid-base64: read leniently, it could say one thing here and
+   another to a proxy that routes on the header."
+  [^String s]
+  (strict-utf8 (try (.decode (java.util.Base64/getDecoder) s)
+                    (catch IllegalArgumentException e (throw (not-base64-text e))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Header value encoding — the `=?base64?...?=` sentinel
