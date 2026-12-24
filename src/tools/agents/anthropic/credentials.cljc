@@ -322,7 +322,7 @@
                        {:status status :request-id request-id}))
     (let [text   (String. ^bytes bs "UTF-8")
           parsed (try {:ok ((:read json-codec) text)} (catch Exception _ {:invalid true}))]
-      (when (and status (>= status 400))
+      (when-not (and status (<= 200 status 299))
         (let [redacted (redact-body (if (:invalid parsed) text (:ok parsed)) secrets)
               hint     (when (= status 401)
                          (str "Ensure your federation rule matches your identity token. "
@@ -331,7 +331,7 @@
                                      "ANTHROPIC_WORKSPACE_ID environment variable or the :workspace-id option. "))
                               "View your authentication events in the Workload identity page of Claude "
                               "Console for more details."))]
-          (exchange-error! (str "token exchange failed (HTTP " status "): " (pr-str redacted)
+          (exchange-error! (str "token exchange failed (HTTP " (or status "without a status") "): " (pr-str redacted)
                                 (when hint (str " " hint)))
                            {:status status :body redacted :request-id request-id})))
       (when (:invalid parsed)

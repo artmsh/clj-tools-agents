@@ -194,7 +194,8 @@ Exchange (`_workload.py:249-364`):
   sends `anthropic-python/<ver>`, this library sends none anywhere.
 - One POST with a 30 s timeout (`_constants.py:16`), through
   `tools.agents.http/request!`, not the messages retry loop: a failed exchange
-  or refresh ends the call and is not retried under `:max-retries`. A 401 from
+  or refresh ends the call and is not retried under `:max-retries`. Only a 2xx
+  answer is read for a token; a redirect is not followed. A 401 from
   the endpoint is retried once, re-reading the identity token, as the SDK's
   cache does (`_cache.py:88-103`).
 - Response: `access_token` and `expires_in` (seconds; a numeric string is
