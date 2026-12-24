@@ -192,3 +192,61 @@
                                      (when (= 400 (:status r)) [(mcp/read-json (:body r))]))}]
       (testing (str (name mode) ": " label)
         (is (= [[-32700 false]] (mapv (juxt (fn [e] (get-in e ["error" "code"])) (fn [e] (contains? e "id"))) (reply))))))))
+
+;; ---------------------------------------------------------------------------
+;; The older handshake (R37, R38) and the end of serve! (R43)
+;; ---------------------------------------------------------------------------
+
+(defn- initialize [srv version]
+  (get (first (stdio-replies srv stdio/handle-line-legacy!
+                             {"jsonrpc" "2.0" "id" 1 "method" "initialize"
+                              "params" (cond-> {"capabilities" {}} version (assoc "protocolVersion" version))}))
+       "result"))
+
+(deftest initialize-names-a-revision-that-had-it
+  (doseq [v ["2025-11-25" "2025-06-18" "2025-03-26" "2024-11-05"]]
+    (is (= v (get (initialize srv v) "protocolVersion"))))
+  (doseq [v ["1900-01-01" "2024-10-07" "2026-07-28" "2027-01-01" "" 5 nil]]
+    (is (= "2025-11-25" (get (initialize srv v) "protocolVersion")) (pr-str v))))
+
+(deftest initialize-tells-what-the-server-has
+  (let [f (fn [& _] "x")]
+    (doseq [[opts expected] [[{} {}]
+                             [{:tools [{:name "t" :handler f}]} {"tools" {}}]
+                             [{:resources [{:name "r" :uri "x://1" :handler f}]} {"resources" {}}]
+                             [{:resource-templates [{:name "r" :uri-template "x://{a}" :handler f}]} {"resources" {}}]
+                             ;; listen, and so list_changed, is not part of the older revisions
+                             [{:prompts [{:name "p" :handler f}] :prompts-list-changed? true :logging? true :completions f
+                               :experimental {"a" {}} :extensions {"b" {}}}
+                              {"prompts" {} "completions" {}}]]]
+      (is (= expected (get (initialize (server/server (merge {:name "s"} opts)) "2025-06-18") "capabilities")) (pr-str (keys opts)))))
+  (is (= "Read this" (get (initialize (server/server {:name "s" :instructions "Read this"}) "2025-06-18") "instructions")))
+  (is (not (contains? (initialize srv "2025-06-18") "instructions"))))
+
+(defn- serve-with-failing-writes
+  "Serves lines to a client that is gone after ok-writes messages. What
+   happened, in order."
+  [ok-writes lines opts]
+  (let [events (atom [])
+        event! #(swap! events conj %)
+        conn (stdio/connection srv {:write-fn (fn [_]
+                                                (if (< (count (filter #{:write} @events)) ok-writes)
+                                                  (event! :write)
+                                                  (do (event! :failed) (throw (java.io.IOException. "Broken pipe")))))})]
+    (binding [*err* (java.io.StringWriter.)]
+      (event! (try (with-in-str (str/join "\n" lines)
+                     (stdio/serve! srv (merge {:conn conn :on-stop (fn [_] (event! :on-stop))} opts)))
+                   :returned
+                   (catch Throwable t (class t)))))
+    @events))
+
+(deftest a-client-that-is-gone-ends-serve!-which-still-runs-on-stop
+  (is (= [:write :failed :on-stop :returned] (serve-with-failing-writes 1 [good-line good-line good-line] nil)))
+  (is (= [:write :failed :on-stop :returned] (serve-with-failing-writes 1 [good-line "{bad" good-line] {:legacy-handshake? true})))
+  (testing "also with a stream open, whose closing message cannot be written either"
+    (is (= [:write :failed :on-stop :failed :returned]
+           (serve-with-failing-writes 1 [(mcp/write-json (hostile/request 1 "subscriptions/listen" {"notifications" {}})) good-line good-line] nil))))
+  (testing "an :on-stop that throws does not keep the streams open"
+    (is (= [:write :write clojure.lang.ExceptionInfo]
+           (serve-with-failing-writes 9 [(mcp/write-json (hostile/request 1 "subscriptions/listen" {"notifications" {}}))]
+                                      {:on-stop (fn [_] (throw (ex-info "stop" {})))})))))
