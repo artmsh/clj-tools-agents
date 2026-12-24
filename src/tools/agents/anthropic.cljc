@@ -442,20 +442,20 @@
 (defn- parse-retry-after
   "Anthropic sends `retry-after` as an integer/decimal seconds count (never
    the HTTP-date form) — parse it if present, nil otherwise (never throws).
-   `Double/parseDouble`, NOT `read-string`: a response header is attacker-
+   The number is decimal digits with an optional fraction and exponent. Any
+   other spelling `parse-double` reads (5d, 0x1p3, Infinity) or a sign is
+   ignored, as is every text that is no number. A response header is attacker-
    reachable data (compromised/malicious gateway, MITM'd plaintext hop —
    this library talks to arbitrary :base-urls, not just api.anthropic.com),
-   and `read-string`'s default `*read-eval*` executes `#=(...)` forms at
-   read time — confirmed empirically on both JVM Clojure and Babashka,
-   `(read-string \"#=(println :x)\")` really does run it. `Double/parseDouble`
-   only ever produces a number or throws, never evaluates anything.
+   so never `read-string`, whose default `*read-eval*` executes `#=(...)`
+   forms at read time. The quantifiers are possessive: reading a long value
+   takes time linear in its length.
 
    The same hostile-input threat model applies to the NUMBER itself, not
-   just to code-injection via the parser: a negative value is clamped away
-   (returns nil, same as unparseable) and a positive value is clamped to
-   max-retry-after-seconds, so a malformed/adversarial header can only ever
-   shorten the honored delay toward computed backoff, never crash the retry
-   loop or force an unbounded sleep.
+   just to code-injection via the parser: a value above
+   max-retry-after-seconds is clamped to it, so a malformed/adversarial header
+   can only ever shorten the honored delay toward computed backoff, never
+   crash the retry loop or force an unbounded sleep.
 
    A header value may also be a VECTOR of strings, not a bare string:
    tools.agents.http/request! returns a header's value as a vector
@@ -470,14 +470,9 @@
    so a vector's first element is used instead of the whole collection."
   [headers]
   (when-let [v0 (or (get headers "retry-after") (get headers "Retry-After"))]
-    (let [v (if (coll? v0) (first v0) v0)]
-      (try
-        (let [n (Double/parseDouble (str v))]
-          ;; `(= n n)` rather than Double/isNaN: NaN is the only value not
-          ;; equal to itself under IEEE 754.
-          (when (and (= n n) (>= n 0))
-            (min n max-retry-after-seconds)))
-        (catch Exception _ nil)))))
+    (let [v (str/trim (str (if (coll? v0) (first v0) v0)))]
+      (when (re-matches #"(?:\d++\.?+\d*+|\.\d++)(?:[eE][+-]?+\d++)?+" v)
+        (min (parse-double v) max-retry-after-seconds)))))
 
 (defn- backoff-seconds
   "Exponential backoff with jitter, capped at 8s — same shape as
