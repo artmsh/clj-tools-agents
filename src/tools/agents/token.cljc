@@ -15,7 +15,8 @@
    fn re-invoked per request whose invalidate! returns false). Clients depend
    only on this protocol, never on a concrete source.
 
-   Runs on JVM Clojure and Babashka (promise, locking, reify of a protocol).")
+   Runs on JVM Clojure and Babashka (promise, locking, reify of a protocol)."
+  (:require [tools.agents.http :as http]))
 
 (defprotocol TokenSource
   (-token [source]
@@ -93,6 +94,13 @@
    leaves no in-flight state behind, and the next token! fetches again.
    A malformed fetch result throws :tools.agents.token/invalid-fetch-result.
 
+   An interruption belongs to one thread: when the fetching caller is
+   interrupted, only that caller sees it, and one of the waiters fetches
+   again for the others. A fetch! that asks its own source for a token, on
+   the thread it runs on, would wait for itself: it gets
+   :tools.agents.token/recursive-fetch. From another thread it does wait, so
+   fetch! must not hand that question to one and wait for the answer.
+
    invalidate! clears the cached token (compare-and-clear with a used token)
    and returns true."
   [{:keys [fetch! refresh-skew-ms now-ms]
@@ -106,41 +114,50 @@
                          (pr-str refresh-skew-ms))
                     {:type :tools.agents.token/invalid-options})))
   (let [lock  (Object.)
-        ;; {:token :refresh-at :inflight promise}; read and written under lock.
-        state (atom {})]
+        ;; {:token :refresh-at :inflight promise :fetcher Thread}; read and
+        ;; written under lock.
+        state (atom {})
+        claim!
+        (fn []
+          (locking lock
+            (let [{:keys [token inflight fetcher] :as s} @state
+                  ra (:refresh-at s)]
+              (cond
+                (and token (or (nil? ra) (< (now-ms) ra))) [:cached token]
+                (nil? inflight) (let [p (promise)]
+                                  (swap! state assoc :inflight p :fetcher (Thread/currentThread))
+                                  [:fetch p])
+                (identical? fetcher (Thread/currentThread))
+                (throw (ex-info "tools.agents.token/token-cache: :fetch! asked its own source for a token"
+                                {:type :tools.agents.token/recursive-fetch}))
+                :else [:wait inflight]))))
+        run-fetch!
+        (fn []
+          (try
+            (select-keys (check-fetch-result (fetch!)) [:token :expires-at])
+            (catch Throwable e {:error e})))
+        finish!
+        (fn [p outcome]
+          (locking lock
+            (swap! state (fn [s]
+                           (cond-> (dissoc s :inflight :fetcher)
+                             (contains? outcome :token)
+                             (assoc :token (:token outcome)
+                                    :refresh-at (refresh-at (:expires-at outcome) (now-ms) refresh-skew-ms))))))
+          (deliver p outcome))]
     (reify TokenSource
       (-token [_]
-        (let [[role x] (locking lock
-                         (let [{:keys [token inflight] :as s} @state
-                               ra (:refresh-at s)]
-                           (cond
-                             (and token (or (nil? ra) (< (now-ms) ra))) [:cached token]
-                             inflight                                    [:wait inflight]
-                             :else (let [p (promise)]
-                                     (swap! state assoc :inflight p)
-                                     [:fetch p]))))]
-          (case role
-            :cached x
-            :wait   (unwrap @x)
-            :fetch  (let [p       x
-                          outcome (atom {:error (ex-info "tools.agents.token/token-cache: fetch aborted"
-                                                         {:type :tools.agents.token/fetch-aborted})})]
-                      (try
-                        (let [{:keys [token expires-at]} (check-fetch-result (fetch!))]
-                          (reset! outcome {:token token :expires-at expires-at}))
-                        (catch Throwable e
-                          (reset! outcome {:error e}))
-                        (finally
-                          (let [o @outcome]
-                            (locking lock
-                              (swap! state (fn [s]
-                                             (cond-> (dissoc s :inflight)
-                                               (contains? o :token)
-                                               (assoc :token (:token o)
-                                                      :refresh-at (refresh-at (:expires-at o) (now-ms)
-                                                                              refresh-skew-ms)))))))
-                          (deliver p @outcome)))
-                      (unwrap @outcome)))))
+        (loop []
+          (let [[role x] (claim!)]
+            (case role
+              :cached x
+              :fetch  (let [outcome (run-fetch!)]
+                        (finish! x outcome)
+                        (unwrap outcome))
+              :wait   (let [outcome @x]
+                        (if (http/interruption (:error outcome))
+                          (recur)
+                          (unwrap outcome)))))))
       (-invalidate [_ used-token]
         (locking lock
           (when (or (nil? used-token) (= used-token (:token @state)))
