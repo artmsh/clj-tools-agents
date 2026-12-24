@@ -125,11 +125,8 @@
 (defn- jdk-takes? [value]
   (nil? (thrown #(.header (java.net.http.HttpRequest/newBuilder (java.net.URI/create "http://x")) "x-a" value))))
 
-(defn- header-text
-  "Text for a header, without what R106 is about: a tab, and U+0080 to U+00FF."
-  [r]
-  (str/replace (apply str (many r 0 4 #(weighted r [[6 (pick r ["k" "sk-" "~" " " "9"])] [2 (str (char (.nextInt ^java.util.Random r 400)))] [1 (sim/text r 1)]])))
-               #"[\x09\x80-\xff]" ""))
+(defn- header-text [r]
+  (apply str (many r 0 4 #(weighted r [[6 (pick r ["k" "sk-" "~" " " "9"])] [2 (str (char (.nextInt ^java.util.Random r 400)))] [1 (sim/text r 1)]]))))
 
 (defn- check-header-value [s]
   (let [s (str "MARK" s) problem (validate/header-value-problem s) control? (re-find #"[\x00-\x08\x0a-\x1f\x7f]" s)]
