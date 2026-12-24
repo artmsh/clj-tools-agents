@@ -114,7 +114,7 @@
                                (fn [req] (swap! seen conj req) {:status 200 :body (:method req)}))]
     (try
       (doseq [m [:get :post :put :patch :delete]]
-        (let [body (when (#{:post :put :patch} m) (str "{\"m\":\"" (name m) "\"}"))
+        (let [body (when (not= :get m) (str "{\"m\":\"" (name m) "\"}"))
               resp (http/request! {:method m :url (url port "/echo") :query {"limit" 2}
                                    :headers {"x-test" "yes" :x-kw "k"} :body body})
               req  (peek @seen)]

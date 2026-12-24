@@ -9,7 +9,9 @@
             [tools.agents.openai.batches :as batches]
             [tools.agents.openai.credentials :as creds]
             [tools.agents.openai.files :as files]
+            [tools.agents.http :as http]
             [tools.agents.stream :as stream]
+            [tools.agents.temp-files :refer [temp-file]]
             [tools.agents.token :as token]
             [tools.agents.test-support :refer [input-stream recording-http start-server! start-stall-server!]]))
 
@@ -159,6 +161,30 @@
       (let [e (no-backoff (caught f))]
         (is (= type (:type (ex-data e))))
         (is (not (str/includes? (text-of e) "MARKER")))))))
+
+(deftest a-multipart-body-is-sent-whole-at-every-attempt ; CORE-50
+  (let [all-bytes (byte-array (map unchecked-byte (range 256)))
+        f       (temp-file "all" ".bin")
+        _       (with-open [out (java.io.FileOutputStream. f)] (.write out all-bytes))
+        parts   [{:name "purpose" :content "p"} {:name "file" :content f} {:name "mask" :filename "m" :content all-bytes}]
+        latin1  (fn [^bytes bs] (String. bs "ISO-8859-1"))
+        seen    (atom [])
+        answers [503 401 429 200]
+        {:keys [port stop!]} (start-server! 0 "/v1" (fn [req]
+                                                      (swap! seen conj req)
+                                                      {:status (nth answers (dec (count @seen)) 500) :body "{}"}))]
+    (try
+      (let [client (oai/client {:base-url (str "http://127.0.0.1:" port "/v1") :max-retries 2
+                                :credential-source (reify token/TokenSource
+                                                     (-token [_] "t")
+                                                     (-invalidate [_ _] true))})]
+        (binding [http/*boundary-fn* (constantly "B")]
+          (is (= {} (with-redefs-fn {#'oai/sleep! (fn [_])} #(oai/request! client {:path "/x" :multipart parts}))))
+          (is (= 4 (count @seen)))
+          (let [bodies (map (comp latin1 :body-bytes) @seen)
+                whole  (apply str (map #(if (instance? java.io.File %) (latin1 all-bytes) (latin1 %)) (http/multipart-chunks parts "B")))]
+            (is (every? #(= whole %) bodies)))))
+      (finally (stop!)))))
 
 (deftest a-body-that-can-be-read-once-is-sent-once
   (let [parts (fn [] [{:name "file" :filename "a" :content (input-stream "content")}])]
