@@ -56,13 +56,17 @@
       (is (= [:returned "i1" nil true]
              (outcome (history [(error "e1" "retrying")] (idle "i1" "end_turn")) [(idle "x" "end_turn")]))))))
 
+(def ^:private answers ["user.custom_tool_result" "user.tool_result" "user.tool_confirmation"])
+
 (deftest user-event-after-the-last-idle-means-waiting
-  (doseq [type  ["user.message" "user.custom_tool_result" "user.tool_result" "user.tool_confirmation"]
+  (doseq [[reason types] {"requires_action" answers
+                          "end_turn"        (into ["user.message" "user.define_outcome"] answers)}
+          type  types
           after [[(event "u" type)] [(event "u0" "user.interrupt") (event "u" type)]
                  [(event "u" type) (event "u0" "user.interrupt")] [(event "o" "agent.message") (event "u" type)]]]
     (is (= [:returned "x" nil false]
-           (outcome (into [(running "r") (idle "i1" "requires_action")] after) [(running "r2") (idle "x" "end_turn")]))
-        (pr-str after)))
+           (outcome (into [(running "r") (idle "i1" reason)] after) [(running "r2") (idle "x" "end_turn")]))
+        (pr-str reason after)))
   (testing "so does one queued during the turn that the server has not processed yet"
     (let [queued (fn [type at] (assoc (event "u" type) "processed_at" at))]
       (doseq [[ev reason expected]
@@ -83,6 +87,21 @@
   (testing "a terminated session does not wake up"
     (is (= [terminated "t" nil true]
            (outcome [(event "t" "session.status_terminated") (event "u" "user.message")] [])))))
+
+(deftest message-does-not-resume-a-session-that-waits-for-answers ; ANT-85, R119
+  (doseq [type   ["user.message" "user.define_outcome"]
+          sent   [(event "u" type) (assoc (event "u" type) "processed_at" nil)]
+          :let   [paused (idle "i1" "requires_action")
+                  answer (event "a" "user.tool_confirmation")
+                  live   [(running "r2") (idle "x" "end_turn")]]]
+    (testing (pr-str sent)
+      (testing "the idle is returned, which names the calls to answer"
+        (doseq [history [[(running "r") paused sent] [(running "r") sent paused] [sent (running "r") paused sent sent]
+                         [(running "r") paused sent (event "u0" "user.interrupt")]]]
+          (is (= [:returned "i1" nil true] (outcome history live)) (pr-str (map #(get % "id") history)))))
+      (testing "an answer after the idle is waited for, whatever else was sent"
+        (doseq [history [[(running "r") paused sent answer] [(running "r") paused answer sent] [(running "r") sent paused answer]]]
+          (is (= [:returned "x" nil false] (outcome history live)) (pr-str (map #(get % "id") history))))))))
 
 (deftest turn-in-progress-brings-its-errors-to-the-stream
   (let [old [(error "old" "exhausted") (idle "i0" "end_turn")]]

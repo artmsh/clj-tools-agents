@@ -224,13 +224,13 @@
 (def ^:private ended #{"session.status_terminated" "session.deleted"})
 (def ^:private settled (conj ended "session.status_idle"))
 (def ^:private status-types (conj settled "session.status_running" "session.status_rescheduled"))
-(def ^:private starting #{"user.message" "user.custom_tool_result" "user.tool_confirmation"})
+(def ^:private answers #{"user.custom_tool_result" "user.tool_confirmation"})
 
 (defn- session-turn [event]
   (vec (concat
         [(event "user.message" {}) (event "session.status_running" {})]
         (mapcat (fn [_]
-                  (case (weighted [:message 6 :tool 3 :error 3 :reschedule 2 :thread 2 :no-id 1 :interrupt 1])
+                  (case (weighted [:message 6 :tool 3 :error 3 :reschedule 2 :thread 2 :no-id 1 :interrupt 1 :queued 1])
                     :message    [(event "agent.message" {})]
                     :tool       [(event "agent.custom_tool_use" {})]
                     :error      (let [e (event "session.error" {})]
@@ -239,14 +239,16 @@
                     :reschedule [(event "session.status_rescheduled" {}) (event "session.status_running" {})]
                     :thread     [(event "session.thread_status_idle" {"stop_reason" {"type" "end_turn"}})]
                     :no-id      [(dissoc (event "span.x" {}) "id")]
-                    :interrupt  [(event "user.interrupt" {})]))
+                    :interrupt  [(event "user.interrupt" {})]
+                    :queued     [(event "user.message" {"processed_at" nil})]))
                 (range (rint 6)))
         (case (weighted [:idle 80 :terminated 5 :deleted 3 :none 12])
           :idle       (let [reason (weighted ["end_turn" 8 "requires_action" 5 "retries_exhausted" 3 "refusal" 1 "budget_reached" 1 "new" 1])]
                         (cond-> [(event "session.status_idle" {"stop_reason" {"type" reason}})]
                           (and (= reason "requires_action") (pct 70))
                           (conj (event (pick ["user.custom_tool_result" "user.tool_confirmation"]) {}))
-                          (pct 15) (conj (event "user.interrupt" {}))))
+                          (pct 15) (conj (event "user.interrupt" {}))
+                          (pct 15) (conj (event "user.message" {"processed_at" nil}))))
           :terminated [(event "session.status_terminated" {})]
           :deleted    [(event "session.deleted" {})]
           :none       nil))))
@@ -308,8 +310,13 @@
   [history live]
   (let [end     (last-position settled history)
         after   (subvec history (if end (inc end) 0))
+        idle    (when end (history end))
+        ;; A session that waits for answers is woken by them alone (R119).
+        wakes?  (if (= "requires_action" (get-in idle ["stop_reason" "type"])) answers (conj answers "user.message"))
         running (or (nil? end) (some #(status-types (get % "type")) after)
-                    (and (= "session.status_idle" (get-in history [end "type"])) (some #(starting (get % "type")) after)))]
+                    (and (= "session.status_idle" (get idle "type"))
+                         (or (some #(wakes? (get % "type")) after)
+                             (some #(and (wakes? (get % "type")) (nil? (get % "processed_at" :unknown))) (subvec history 0 end)))))]
     (if running
       (idle-model (concat after live))
       (let [previous (last-position settled (subvec history 0 end))]
