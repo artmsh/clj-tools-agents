@@ -318,7 +318,9 @@ the end-turn event arrives before retrieve reports idle and an immediate
 archive would fail. `(ma/wait-for-idle-status client sid max-wait-ms)`
 overrides that deadline; expiration returns nil too. At least one poll is
 made, and the deadline bounds the whole call: a poll's timeout and its retries
-are cut to the time left. Only a token exchange keeps its own 30 s.
+are cut to the time left. Only a token exchange keeps its own 30 s. With a
+deadline of 0 there is one poll, with the client's own timeout and no retry. An
+HTTP error is thrown whatever the deadline, also when no time is left to retry it.
 
 As in the Python helper, termination returns nil immediately without
 polling, EOF proceeds to the idle poll, and other idle reasons (including

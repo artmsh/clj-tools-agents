@@ -923,20 +923,25 @@
 
 (defn- retrieve-within
   "(sessions-retrieve client session-id), or nil when it has not answered
-   within (left) ms: each attempt's timeout is cut to what is left, and a
-   retry whose pause would go past the end is not made."
+   within (left) ms: each attempt's timeout is cut to what is left. A retry
+   whose pause would go past the end is not made, and the error it was for is
+   thrown. When nothing is left from the start, one attempt is made with the
+   client's own timeout."
   [client session-id left]
-  (let [send!     (or (:http client) http/request!)
-        sleep-fn  a/*sleep-fn*
-        cut       (fn [timeout-ms] (let [ms (max 1 (left))] (if timeout-ms (min timeout-ms ms) ms)))]
+  (let [send!    (or (:http client) http/request!)
+        sleep-fn a/*sleep-fn*
+        limited? (pos? (left))
+        cut?     (volatile! false) ; the limit, not the client, set the last attempt's timeout
+        cut      (fn [timeout-ms]
+                   (let [ms (max 1 (left))]
+                     (if (vreset! cut? (and limited? (or (nil? timeout-ms) (<= ms timeout-ms)))) ms timeout-ms)))]
     (try
       (binding [a/*sleep-fn* (fn [seconds]
-                               (when (>= (* 1000 seconds) (left)) (throw (ex-info "out of time" {::out-of-time true})))
+                               (when (>= (* 1000 seconds) (left)) (throw a/*retried-error*))
                                (sleep-fn seconds))]
         (sessions-retrieve (assoc client :http #(send! (update % :timeout-ms cut))) session-id))
       (catch clojure.lang.ExceptionInfo e
-        (when-not (or (::out-of-time (ex-data e))
-                      (and (:timeout? (ex-data e)) (not (pos? (left)))))
+        (when-not (and @cut? (:timeout? (ex-data e)))
           (throw e))))))
 
 (defn wait-for-idle-status
@@ -945,7 +950,9 @@
    cookbook's wait_for_idle_status. The limit is measured on a monotonic
    clock and bounds the whole call: a poll's own timeout and its retries are
    cut to what is left (a token exchange keeps its own timeout). At least one
-   poll is made. HTTP errors propagate.
+   poll is made; with a limit of 0 it is the only one and keeps the client's
+   own timeout. HTTP errors propagate whatever the limit, also one whose retry
+   the limit leaves no time for.
 
    The end_turn SSE event can precede the retrieve status becoming idle;
    this absorbs that race before an immediate sessions-archive."

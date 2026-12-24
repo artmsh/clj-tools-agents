@@ -506,6 +506,11 @@
         (Thread/sleep ms)
         nil))))
 
+(def ^:dynamic *retried-error*
+  "While *sleep-fn* runs, the error whose attempt is about to be repeated. A
+   *sleep-fn* that has no time left for the pause can throw it."
+  nil)
+
 (defn request-with-retries!
   "Calls (attempt-fn) up to (inc max-retries) times total. attempt-fn performs
    one full attempt and either returns the decoded response map or throws a
@@ -547,8 +552,10 @@
                                (or (= (:type data) :tools.agents.anthropic.error/api-connection)
                                    (retryable-status? (:status data))))))
      :delay           (fn [{:keys [retries-taken error]}]
-                        (backoff-seconds retries-taken (parse-retry-after (:headers (ex-data error)))))
-     :sleep!          #(*sleep-fn* %)})))
+                        {:seconds (backoff-seconds retries-taken (parse-retry-after (:headers (ex-data error))))
+                         :error   error})
+     :sleep!          (fn [{:keys [seconds error]}]
+                        (binding [*retried-error* error] (*sleep-fn* seconds)))})))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API
