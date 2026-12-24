@@ -240,9 +240,18 @@
 
 (defn timeout-option?
   "True for a valid `:timeout-ms` / `:connect-timeout-ms` value: nil
-   (disabled) or a positive number of milliseconds (truncated to a long)."
+   (disabled) or a positive number of milliseconds (truncated to a long), at
+   most 1e15, about 31,000 years: the JDK cannot add much more to a point in
+   time. NaN and the infinities are no timeouts."
   [x]
-  (or (nil? x) (and (number? x) (pos? x))))
+  (or (nil? x) (and (number? x) (pos? x) (<= x 1e15))))
+
+(defn- check-timeouts! [caller opts]
+  (doseq [k     [:timeout-ms :connect-timeout-ms]
+          :let  [v (get opts k)]
+          :when (not (timeout-option? v))]
+    (throw (ex-info (str "tools.agents.http/" caller ": " k " must be nil or a positive number of milliseconds up to 1e15, got: " (pr-str v))
+                    {:type :tools.agents.http/invalid-request :option k}))))
 
 (defn timeout-opts
   "The two timeout keys resolved from an options map: a key present in `opts`
@@ -285,6 +294,7 @@
    pool; `request!`'s own `:connect-timeout-ms` is then ignored."
   ([] (client nil))
   ([opts]
+   (check-timeouts! "client" (select-keys opts [:connect-timeout-ms]))
    (let [{:keys [connect-timeout-ms]} (timeout-opts opts)
          b (-> (java.net.http.HttpClient/newBuilder)
                (.version java.net.http.HttpClient$Version/HTTP_1_1))]
@@ -403,11 +413,8 @@
   (when (and (some? body) (some? multipart))
     (throw (ex-info "tools.agents.http/request!: :body and :multipart are mutually exclusive"
                     {:type :tools.agents.http/invalid-request})))
-  (let [{:keys [timeout-ms connect-timeout-ms]} (timeout-opts req)]
-    (doseq [[k v] [[:timeout-ms timeout-ms] [:connect-timeout-ms connect-timeout-ms]]]
-      (when-not (timeout-option? v)
-        (throw (ex-info (str "tools.agents.http/request!: " k " must be nil or a positive number of milliseconds, got: " (pr-str v))
-                        {:type :tools.agents.http/invalid-request :option k}))))
+  (let [{:keys [timeout-ms connect-timeout-ms] :as timeouts} (timeout-opts req)]
+    (check-timeouts! "request!" timeouts)
     (let [boundary  (when multipart (*boundary-fn*))
           headers   (cond-> (or headers {})
                       (and multipart (not (has-header? headers "content-type")))
