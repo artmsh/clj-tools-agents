@@ -5,8 +5,11 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [tools.agents.openai :as oai]
+            [tools.agents.openai.agents :as agents]
+            [tools.agents.openai.files :as files]
             [tools.agents.openai.webhooks :as webhooks]
-            [tools.agents.test-support :refer [recording-http]]))
+            [tools.agents.test-support :refer [recording-http]]
+            [tools.agents.token :as token]))
 
 (defn- thrown [f] (try (f) nil (catch Exception e e)))
 
@@ -36,6 +39,38 @@
     (testing (str k " " (pr-str bad))
       (is (= {:type :tools.agents.openai/invalid-options :option k}
              (ex-data (thrown #(client-in (constantly nil) {:api-key "k" k bad}))))))))
+
+(def ^:private signed
+  {"webhook-id" "i" "webhook-timestamp" "1" "webhook-signature" (str "v1," (webhooks/compute-signature "{}" "i" "1" "s"))})
+
+(def ^:private users
+  "One function per path to the client's transport or codec, and the options it uses."
+  {"responses-create"       [#(oai/responses-create % {"model" "m"}) #{:http :json}]
+   "a GET"                  [#(oai/request! % {:method :get :path "/models"}) #{:http :json}]
+   "responses-stream"       [#(oai/responses-stream % {"model" "m"}) #{:http :json}]
+   "sessions-events-stream" [#(agents/sessions-events-stream % "s") #{:http :json}]
+   "files-content"          [#(files/files-content % "f") #{:http :json}]
+   "webhooks/unwrap"        [#(webhooks/unwrap "{}" signed {:client % :secret "s" :now-s 1}) #{:json}]})
+
+(deftest an-http-or-json-that-is-none-is-refused-after-assoc-too ; R113
+  (doseq [[k bads]             {:http ["request!" {:method :get} :http 42] :json [{} {:write oai/write-json} "jsonista" 42]}
+          bad                  bads
+          [what [f uses]]      users
+          :when                (uses k)]
+    (testing (str k " " (pr-str bad) ", " what)
+      (let [calls  (atom 0)
+            source (reify token/TokenSource (-token [_] (swap! calls inc) "t") (-invalidate [_ _] false))
+            client (oai/client {:credential-source source :base-url "http://127.0.0.1:1/v1"
+                                :http (fn [_] (swap! calls inc) {:status 200 :headers {} :body "{}"})})
+            e      (with-redefs-fn {#'oai/sleep! (fn [_] (throw (Error. "retried")))}
+                     #(try (f (assoc client k bad)) nil (catch Throwable e e)))]
+        (is (= {:type :tools.agents.openai/invalid-options :option k} (ex-data e)))
+        (is (zero? @calls) "no token fetched, nothing sent"))))
+  (testing "nil on a client is the built-in one"
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))
+          client (oai/client {:api-key "k" :base-url "http://127.0.0.1:1/v1" :http http :json {:read oai/read-json :write oai/write-json}})]
+      (is (= {} (oai/responses-create (assoc client :json nil) {})))
+      (is (= 1 (count @calls))))))
 
 (deftest a-blank-variable-is-unset
   (doseq [blank ["" "  " "\t"]]

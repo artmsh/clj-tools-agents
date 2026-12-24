@@ -219,7 +219,7 @@
     (is (= 1 @calls))))
 
 (deftest a-token-no-header-can-carry-is-not-kept
-  (doseq [bad ["bad\n" (str "bad" (char 0)) (str "bad" (char 0x4e2d)) "  "]]
+  (doseq [bad ["bad\n" (str "bad" (char 0)) (str "bad" (char 0x4e2d)) (str "bad" (char 0xe9)) "  "]]
     (testing (pr-str bad)
       (let [calls (atom 0) started (promise) release (promise)
             c     (token/token-cache {:fetch! (fn []

@@ -85,6 +85,8 @@
 ;; Schemas
 ;; ---------------------------------------------------------------------------
 
+(defn- thrown-or "What f returns, or the exception it throws." [f] (try (f) (catch Exception e e)))
+
 (defn- schema-case "[form schema]: a builder call as data, and what it has to give." [r depth]
   (let [opts  (when (one-in? r 2) (into {} (many r 0 2 #(vector (pick r ["description" "type" "items" "properties" "required" "enum" "x-a"]) (sim/json r 1)))))
         built (fn [f args own] [(if opts (apply f (conj args opts)) (apply f args)) (merge own opts)])
@@ -101,6 +103,19 @@
                      as-key   #(if (one-in? r 2) (keyword %) %)]
                  (built schema/object [(into {} (map (fn [[k [got _]]] [(as-key k) got])) children) (when required (mapv as-key required))]
                         (cond-> {"type" "object" "properties" (update-vals children second)} required (assoc "required" required)))))))
+
+(deftest a-schema-loses-no-property
+  (sim/check! "schema, names"
+              {:gen     (fn [r] (vec (distinct (many r 1 3 #(pick r ["a" :a 'a "b" :b :x/b])))))
+               :check   (fn [names]
+                          (let [made (thrown-or #(schema/object (into {} (map-indexed (fn [i n] [n {"title" (str i)}])) names)))
+                                want (count (distinct (map name names)))]
+                            (cover! (if (= want (count names)) :built :refused))
+                            (if (= want (count names))
+                              (when (not= want (count (get made "properties"))) {:class :lost :detail made})
+                              (when (not= ::schema/duplicate-property (:type (ex-data made))) {:class :taken :detail made}))))
+               :smaller sim/drop-each
+               :n       100}))
 
 (deftest a-schema-holds-all-it-was-given-and-options-win
   (sim/check! "schema, builders" {:gen   #(schema-case % 3)

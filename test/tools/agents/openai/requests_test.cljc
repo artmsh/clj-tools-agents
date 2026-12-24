@@ -21,11 +21,12 @@
 
 (defn- fake
   "{:client :calls}: a client whose every answer is `answer`, a response map
-   or a fn of the request."
+   or a fn of the request. An exported OPENAI_ORG_ID must not leak in."
   [answer & {:as opts}]
   (let [{:keys [http calls]} (recording-http (if (map? answer) (constantly answer) answer))]
     {:calls  calls
-     :client (oai/client (merge {:api-key "k" :base-url "https://fake.example/v1" :http http :max-retries 0} opts))}))
+     :client (with-redefs [oai/getenv (constantly nil)]
+               (oai/client (merge {:api-key "k" :base-url "https://fake.example/v1" :http http :max-retries 0} opts)))}))
 
 (def ^:private ok {:status 200 :headers {} :body "{}"})
 

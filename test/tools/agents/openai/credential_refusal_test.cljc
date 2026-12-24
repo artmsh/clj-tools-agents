@@ -56,7 +56,7 @@
 (deftest a-credential-that-cannot-be-a-header-value-is-refused-unseen
   (doseq [[way make] ways
           [what end] {"a line feed" "\n" "a carriage return" "\r" "a tab" "\t" "NUL" (char 0) "DEL" (char 127)
-                      "a character above U+00FF" (char 0x20ac)}]
+                      "a character above U+00FF" (char 0x20ac) "a letter that is not ASCII" (char 0xe9)}]
     (testing (str way " with " what)
       (let [{:keys [e type requests]} (outcome make (str "sk-MARKER" end))]
         (is (= (get refused-as way :tools.agents.openai/invalid-credentials) type))

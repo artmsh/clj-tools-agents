@@ -87,16 +87,33 @@
 
 (def ^:private json-codec (json/codec json-opts))
 
+(defn- invalid-option! [label k msg]
+  (throw (ex-info (str label ": " k " " msg) {:type :tools.agents.openai/invalid-options :option k})))
+
+(defn- checked-json [label codec]
+  (when-not (json/codec-map? codec)
+    (invalid-option! label :json (str "must be a map {:read (fn [s]) :write (fn [v])}, got: " (pr-str codec))))
+  codec)
+
+(defn- checked-http [label f]
+  (when-not (http/request-fn? f)
+    (invalid-option! label :http (str "must be a request fn with tools.agents.http/request!'s contract, got: " (pr-str (type f)))))
+  f)
+
 (defn client-codec
   "The JSON codec `client` uses for its wire traffic: the built-in one, or
    the client's injected :json bound to this namespace's error contract
    (tools.agents.json/wrap-codec). A map {:read :write :read-jsonl
    :key->str}, used by every resource namespace built on `request!`. nil
-   (no client) gives the built-in codec."
-  [client]
-  (if-let [j (:json client)]
-    (json/wrap-codec j json-opts)
-    json-codec))
+   (no client, or no :json in it) gives the built-in codec. A :json that is no
+   codec, put on the client with `assoc`, throws
+   {:type :tools.agents.openai/invalid-options :option :json}; label names the
+   function in its message."
+  ([client] (client-codec client "tools.agents.openai/client-codec"))
+  ([client label]
+   (if-some [j (:json client)]
+     (json/wrap-codec (checked-json label j) json-opts)
+     json-codec)))
 
 (defn write-json
   "Encode a Clojure value as a JSON string (tools.agents.json/write-json). Map
@@ -253,9 +270,6 @@
   [x]
   (binding [*print-level* 10 *print-length* 100] (pr-str x)))
 
-(defn- invalid-option! [label k msg]
-  (throw (ex-info (str label ": " k " " msg) {:type :tools.agents.openai/invalid-options :option k})))
-
 (defn- checked-base-url
   "url when requests can be built on it and it carries no user information,
    which would be printed with the URL; else throws, without showing it."
@@ -304,7 +318,7 @@
      :api-key      explicit API key -> sent as `Authorization: Bearer <key>`
                    (falls back to OPENAI_API_KEY). One that cannot be sent
                    (blank, not a String, a control character or line break,
-                   a character above U+00FF) throws
+                   a character above U+007E) throws
                    {:type :tools.agents.openai/invalid-credentials}, here or,
                    after `assoc`, before the request; the value is never
                    shown. May be a zero-arg fn
@@ -374,7 +388,9 @@
                    A credential source built separately (e.g.
                    tools.agents.openai.credentials/workload-identity-source)
                    takes its own :http. Anything but a fn throws
-                   {:type :tools.agents.openai/invalid-options}.
+                   {:type :tools.agents.openai/invalid-options}, here or,
+                   after `assoc`, before the request; nil there is the
+                   built-in one, as for :json.
      :json         JSON codec {:read (fn [String]) :write (fn [value])} for
                    every request body, response, error body and stream event
                    through `request!` (all resource namespaces), batch result
@@ -384,17 +400,12 @@
                    the original as cause. Not used by the public
                    read-json/write-json, `batches/batch-input-jsonl` (no
                    client) or workload-identity exchanges. A non-codec throws
-                   {:type :tools.agents.openai/invalid-options}."
+                   {:type :tools.agents.openai/invalid-options}, here or,
+                   after `assoc`, when it is used."
   ([] (client {}))
   ([opts]
-   (when (and (contains? opts :http) (not (http/request-fn? (:http opts))))
-     (throw (ex-info (str "tools.agents.openai/client: :http must be a request fn with "
-                          "tools.agents.http/request!'s contract, got: " (pr-str (type (:http opts))))
-                     {:type :tools.agents.openai/invalid-options :option :http})))
-   (when (and (contains? opts :json) (not (json/codec-map? (:json opts))))
-     (throw (ex-info (str "tools.agents.openai/client: :json must be a map {:read (fn [s]) :write (fn [v])}, got: "
-                          (pr-str (:json opts)))
-                     {:type :tools.agents.openai/invalid-options :option :json})))
+   (when (contains? opts :http) (checked-http "tools.agents.openai/client" (:http opts)))
+   (when (contains? opts :json) (checked-json "tools.agents.openai/client" (:json opts)))
    (doseq [k [:timeout-ms :connect-timeout-ms]
            :when (and (contains? opts k) (not (http/timeout-option? (get opts k))))]
      (throw (ex-info (str "tools.agents.openai/client: " k " must be nil or a positive number of milliseconds, got: "
@@ -941,7 +952,8 @@
        (throw (ex-info (str label ": the :path " problem) {:type :tools.agents.openai/invalid-request})))
      (when-not (= as :stream) (reject-streaming! label body multipart))
      (let [url         (endpoint-url (checked-base-url label (:base-url client)) path)
-           codec       (client-codec client)
+           send!       (if-some [f (:http client)] (checked-http label f) http/request!)
+           codec       (client-codec client label)
            body-str    (when (some? body) ((:write codec) body))
            max-retries (resolve-max-retries label (:max-retries client))
            one-shot?   (http/one-shot-body? req)
@@ -962,7 +974,7 @@
          :attempt               (fn [credential]
                                   (slurp-error-stream
                                    as (:timeout-ms http-req)
-                                   (send-in-time! label client (or (:http client) http/request!)
+                                   (send-in-time! label client send!
                                                   (assoc http-req :headers (request-headers label credential client (some? multipart) headers)))))
          :rethrow?              own-error?
          :unauthorized?         (fn [{:keys [response]}] (= 401 (:status response)))
@@ -1206,7 +1218,7 @@
    `request!`'s, and all of them happen before the first byte."
   [client fn-name path request]
   (let [label (fn-label fn-name)
-        codec (client-codec client)]
+        codec (client-codec client label)]
     (stream/open-event-stream
      {:request       {:method :post :path path
                       :body   (-> (or request {}) (dissoc :stream) (assoc "stream" true))}

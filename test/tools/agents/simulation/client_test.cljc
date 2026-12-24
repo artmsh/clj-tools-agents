@@ -155,7 +155,7 @@
   (let [client (pick r (vec (keys clients)))]
     {:client  client
      :place   (pick r (conj (nth (clients client) 2) :base-url))
-     :between (str (pick r ["" "\n" "\r\nx: " (char 0) (char 127) (char 0x100) (char 0x4e2d) (str (char 0xd83c) (char 0xdf89))]))
+     :between (str (pick r ["" "\n" "\r\nx: " "\t" (char 0) (char 127) (char 0x80) (char 0xe9) (char 0xff) (char 0x100) (char 0x4e2d) (str (char 0xd83c) (char 0xdf89))]))
      :failure (pick r (vec (keys failures)))}))
 
 (defn- check-secret [{:keys [client place between failure]}]

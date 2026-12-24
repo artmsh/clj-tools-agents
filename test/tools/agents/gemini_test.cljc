@@ -8,7 +8,7 @@
             [tools.agents.simulation :as sim]
             [tools.agents.stream :as stream]
             [tools.agents.token :as token]
-            [tools.agents.test-support :refer [recording-http input-stream recording-codec throwing-codec]]))
+            [tools.agents.test-support :refer [closed-port recording-http input-stream recording-codec throwing-codec]]))
 
 ;; ---------------------------------------------------------------------------
 ;; JSON codec
@@ -367,7 +367,7 @@
     [(:type (ex-data e)) (count @calls) @sleeps]))
 
 (deftest an-unusable-api-key-is-refused-and-not-shown
-  (doseq [k ["SECRET\n" (str "SECRET" (char 0)) (str "SECRET" (char 0x4e2d)) 'SECRET]]
+  (doseq [k ["SECRET\n" (str "SECRET" (char 0)) (str "SECRET" (char 0x4e2d)) (str "SECRET" (char 0xe9)) "SEC\tRET" 'SECRET]]
     (testing "when the client is built, from the option or the environment"
       (doseq [f [#(g/client {:api-key k}) #(g/resolve-credentials {} (constantly (str k "\n")))]]
         (let [e (thrown f)]
@@ -387,11 +387,14 @@
           (str what " " (pr-str tok))))))
 
 (deftest a-request-that-cannot-be-built-is-not-retried
-  (doseq [[client type option] [[(g/client {:api-key "k" :base-url "http://SECRET host"}) :tools.agents.gemini/invalid-options :base-url]
+  ;; The built-in transport, so an address where nobody listens: a case that
+  ;; is not refused must not reach the provider.
+  (doseq [nobody [(g/client {:api-key "k" :base-url (str "http://127.0.0.1:" (closed-port))})]
+          [client type option] [[(g/client {:api-key "k" :base-url "http://SECRET host"}) :tools.agents.gemini/invalid-options :base-url]
                                 [(g/client {:api-key "k" :base-url "ftp://SECRET"}) :tools.agents.gemini/invalid-options :base-url]
-                                [(assoc (g/client {:api-key "k"}) :base-url "SECRET/x") :tools.agents.gemini/invalid-options :base-url]
-                                [(assoc (g/client {:api-key "k"}) :timeout-ms ##Inf) :tools.agents.gemini/invalid-options :timeout-ms]
-                                [(assoc (g/client {:api-key "k"}) :connect-timeout-ms 0) :tools.agents.gemini/invalid-options :connect-timeout-ms]]
+                                [(assoc nobody :base-url "SECRET/x") :tools.agents.gemini/invalid-options :base-url]
+                                [(assoc nobody :timeout-ms ##Inf) :tools.agents.gemini/invalid-options :timeout-ms]
+                                [(assoc nobody :connect-timeout-ms 0) :tools.agents.gemini/invalid-options :connect-timeout-ms]]
           [what f] entry-points]
     (let [sleeps (atom 0)
           e      (binding [g/*sleep-fn* (fn [_] (swap! sleeps inc))] (thrown #(f client)))]
@@ -424,6 +427,21 @@
 
 (defn- with-env [env f]
   (with-redefs [tools.agents.gemini/getenv env] (f)))
+
+(deftest an-http-or-json-option-that-cannot-be-used-is-named
+  (doseq [[option bads] {:http ["x" {:method :get} :kw 5] :json ["x" {} {:read g/read-json} {:read 1 :write 2} 5]}
+          bad           bads]
+    (testing (pr-str option bad)
+      (is (= {:type :tools.agents.gemini/invalid-options :option option} (ex-data (thrown #(g/client {:api-key "k" option bad})))))
+      (doseq [[what f] {"generate" #(g/generate-content % "m" {}) "stream" #(g/generate-content-stream % "m" {}) "list" #(g/models-list %)}]
+        (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))
+              client (assoc (g/client {:api-key "k" :base-url "http://127.0.0.1:1" :http http}) option bad)
+              e      (binding [g/*sleep-fn* (fn [_] (throw (Error. "retried")))] (thrown #(f client)))]
+          (is (= {:type :tools.agents.gemini/invalid-options :option option} (ex-data e)) (str "after assoc, " what))
+          (is (empty? @calls))))))
+  (testing "nil on a client is the built-in one"
+    (let [{:keys [http]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))]
+      (is (= {} (g/generate-content (assoc (g/client {:api-key "k" :base-url "http://127.0.0.1:1" :http http}) :json nil) "m" {}))))))
 
 (deftest a-blank-variable-is-unset-and-a-blank-option-is-refused
   (doseq [blank ["" "  "]]
@@ -514,6 +532,14 @@
           e (binding [g/*sleep-fn* (fn [_])] (thrown #(g/generate-content-stream (fake-client http) "m" {})))]
       (is (= :tools.agents.gemini/api-connection-error (:type (ex-data e)))))))
 
+(deftest a-nil-body-is-an-empty-one
+  (let [client (fn [status] (fake-client (:http (recording-http (fn [_] {:status status :headers {} :body nil}))) :max-retries 0))]
+    (is (= :tools.agents.gemini/json-parse-error (:type (ex-data (thrown #(g/generate-content (client 200) "m" {}))))))
+    (let [s (g/generate-content-stream (client 200) "m" {})]
+      (is (= [[] :eof] [(into [] s) (stream/outcome s)])))
+    (doseq [f [g/generate-content g/generate-content-stream]]
+      (is (= [:tools.agents.gemini/internal-server-error 500] ((juxt :type :status) (ex-data (thrown #(f (client 500) "m" {})))))))))
+
 (deftest the-backoff-never-passes-its-maximum
   (doseq [n [6 7 53 54 63 64 1000 1000000000]]
     (is (= 60000 (g/retry-delay-ms n (constantly 0.0))) (str n))))
@@ -597,8 +623,8 @@
 
 (deftest a-bad-api-version-is-not-blamed-on-the-base-url
   (doseq [[what f] entry-points
-          client   [(g/client {:api-key "k" :base-url "http://fake.example" :api-version "SECRET x"})
-                    (assoc (g/client {:api-key "k" :base-url "http://fake.example"}) :api-version "SECRET x")]]
+          client   [(g/client {:api-key "k" :base-url "http://127.0.0.1:1" :api-version "SECRET x"})
+                    (assoc (g/client {:api-key "k" :base-url "http://127.0.0.1:1"}) :api-version "SECRET x")]]
     (let [e (thrown #(f client))]
       (is (= {:type :tools.agents.gemini/invalid-options :option :api-version} (ex-data e)) what)
       (is (not (str/includes? (texts e) "SECRET")))))

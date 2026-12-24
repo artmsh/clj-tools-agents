@@ -8,7 +8,11 @@
    other suite owns is core. Fails on a failure or an error, and also when a file has no tests, when
    a deftest sits in a file whose name would hide it, when fewer tests ran than there are (a fixture
    that does not call its function, a test-ns-hook), or when a test file changed clojure.test, whose
-   counts decide here."
+   counts decide here.
+
+   No request of a test leaves the machine: java.net.http is told of a proxy on a closed loopback port
+   for every host but loopback, so the connection is refused and no name is looked up. Only a *_LIVE
+   variable with the value 1, which the live tests ask for, lifts that."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :as t]))
@@ -57,6 +61,15 @@
   (binding [*out* *err*] (println (apply str "test-runner: " message)))
   (System/exit 1))
 
+(defn- live? []
+  (boolean (some (fn [[k v]] (and (str/ends-with? k "_LIVE") (= "1" v))) (System/getenv))))
+
+(defn- stay-on-this-machine! []
+  (doseq [[k v] {"http.proxyHost"  "127.0.0.1" "http.proxyPort"  "9" ; the discard port, closed
+                 "https.proxyHost" "127.0.0.1" "https.proxyPort" "9"
+                 "http.nonProxyHosts" "localhost|127.*|[::1]"}] ; for https too
+    (System/setProperty k v)))
+
 (defn -main
   "Run one suite, or print the names of all of them with --list."
   [& [suite]]
@@ -65,6 +78,7 @@
     (System/exit 0))
   (when-not (some #{suite} suites)
     (fail! "no suite " (pr-str suite) "; there are " (str/join ", " suites)))
+  (when-not (live?) (stay-on-this-machine!))
   (let [paths (source-files)]
     (when-let [hidden (seq (hidden-tests paths))]
       (fail! "rename to *_test.clj[c], these tests would never run: " (str/join ", " hidden)))

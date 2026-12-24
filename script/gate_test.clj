@@ -17,6 +17,8 @@
 (def ^:dynamic *tmp* "The temporary directory of the running test." nil)
 (def ^:dynamic *env* "Added to the environment of every command." {})
 
+(def real-bb "The bb this test runs on; the others use the stub." (str (fs/which "bb")))
+
 (defn- repo [] (fs/path *tmp* "repo"))
 (defn- stubs [] (str (fs/path *tmp* "bin")))
 
@@ -87,6 +89,8 @@
     (fs/create-sym-link (fs/path (stubs) tool) (or (fs/which tool) (throw (ex-info (str "no " tool) {})))))
   (stub! "java")
   (let [tests ["[ ! -e early-exit ] || exit 0"
+               "for a; do case $a in *test-*) suite=${a##*test-} ;; esac; done"
+               "[ ! -e \"red-${0##*/}-$suite\" ] || { echo 'FAIL in (a-test)'; exit 1; }"
                "[ ! -e red-test ] || { echo 'FAIL in (a-test)'; exit 1; }"
                "[ ! -e no-tests ] || { echo 'Ran 0 tests containing 0 assertions.'; exit 0; }"
                "echo 'Ran 3 tests containing 4 assertions.'"]]
@@ -216,6 +220,15 @@
     (git "checkout" "-q" "main")
     (refused "has no script/check.sh" "merge" "-q" "--ff-only" "bare")))
 
+(deftest a-failing-suite-does-not-keep-the-others-from-running
+  (doseq [[file failed] {"red-clojure-core" "JVM core" "red-bb-core" "Babashka core" "red-bb-anthropic" "Babashka anthropic"}]
+    (spit-in file "")
+    (let [{:keys [exit out]} (run (repo) "bash" "script/check.sh" "test")]
+      (is (= 1 exit))
+      (is (= [(str "FAILED " failed " (exit 1)")] (re-seq #"(?m)^FAILED .*\)" out)))
+      (is (= 3 (count (re-seq #"(?m)^Ran 3 tests" out))) out))
+    (fs/delete (fs/path (repo) file))))
+
 (deftest a-missing-tool-refuses
   (branch! "work" "green")
   (fs/delete (fs/path (stubs) "clj-kondo"))
@@ -254,6 +267,73 @@
           (is (not (fs/exists? loose)) (str args))
           (is (= before (head)))))))
   (is (= 1 (runs))))
+
+(deftest the-runner-lets-nothing-leave-the-machine ; R114
+  (let [dir    (fs/path *tmp* "suite")
+        runner "test/tools/agents/test_runner.clj"
+        suite  (fn [live & forms]
+                 (spit (str (fs/path dir "test/tools/agents/x_test.clj"))
+                       (str "(ns tools.agents.x-test (:require [clojure.test :refer [deftest is]]))\n"
+                            (str/join "\n" (map pr-str forms))))
+                 (binding [*env* {"ANTHROPIC_LIVE" live}]
+                   (run dir real-bb "-cp" "test" "-m" "tools.agents.test-runner" "core")))
+        port   '(defn port [] [(System/getProperty "http.proxyPort") (System/getProperty "https.proxyPort")])
+        fetch  '(defn fetch [url]
+                  (try (.statusCode (.send (-> (java.net.http.HttpClient/newBuilder)
+                                               (.connectTimeout (java.time.Duration/ofSeconds 20))
+                                               .build)
+                                           (.build (java.net.http.HttpRequest/newBuilder (java.net.URI/create url)))
+                                           (java.net.http.HttpResponse$BodyHandlers/ofString)))
+                       (catch Exception e (set (map #(.getSimpleName (class %)) (take-while some? (iterate ex-cause e)))))))
+        ;; [answer of fetch, request line], with a server on a loopback port for the time of the call
+        served '(defn served [f]
+                  (with-open [server (java.net.ServerSocket. 0 5 (java.net.InetAddress/getByName "127.0.0.1"))]
+                    (let [line (future (with-open [s (.accept server)]
+                                         (let [in (java.io.BufferedReader. (java.io.InputStreamReader. (.getInputStream s)))
+                                               first-line (.readLine in)]
+                                           (while (seq (.readLine in)))
+                                           (.write (.getOutputStream s) (.getBytes "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"))
+                                           first-line)))]
+                      [(f (.getLocalPort server)) (deref line 20000 :nothing-came)])))]
+    (fs/create-dirs (fs/path dir "test/tools/agents"))
+    (fs/copy (fs/path here runner) (fs/path dir runner))
+    (let [{:keys [exit out]}
+          (suite "0" port fetch served
+                 '(def when-loaded (port))
+                 '(deftest outside-is-refused-at-the-proxy
+                    (is (= ["9" "9"] when-loaded) "set before a test file is loaded")
+                    (doseq [url ["https://192.0.2.1/" "http://192.0.2.1/" "https://a.invalid/" "http://a.invalid/"]
+                            :let [e (fetch url)]]
+                      (is (contains? e "ConnectException") (str url e))
+                      (is (not-any? e ["UnresolvedAddressException" "HttpConnectTimeoutException"]) (str url e))))
+                 '(deftest a-name-goes-to-the-proxy-and-is-not-looked-up
+                    (is (= [204 "GET http://a.invalid/x HTTP/1.1"]
+                           (served (fn [port]
+                                     (System/setProperty "http.proxyPort" (str port))
+                                     (try (fetch "http://a.invalid/x")
+                                          (finally (System/setProperty "http.proxyPort" "9"))))))))
+                 '(deftest loopback-is-reached-without-the-proxy
+                    (doseq [host ["127.0.0.1" "localhost"]]
+                      (is (= [204 "GET /x HTTP/1.1"] (served (fn [port] (fetch (str "http://" host ":" port "/x"))))) host))))]
+      (is (zero? exit) out)
+      (is (str/includes? out "Ran 3 tests") out))
+    (testing "live tests are let out"
+      (let [{:keys [exit out]} (suite "1" port '(deftest a (is (= [nil nil] (port)))))]
+        (is (zero? exit) out)))))
+
+(deftest main-may-go-back-to-a-failing-commit-inside-a-merged-branch ; documented (R95)
+  (git "checkout" "-q" "-b" "work" "main")
+  (commit! "red-test")
+  (git "rm" "-q" "red-test")
+  (commit! "repaired")
+  (git "checkout" "-q" "main")
+  (refused "FAILED test" "reset" "-q" "--hard" "work~1")
+  (tidy!)
+  (git "merge" "-q" "--no-ff" "--no-edit" "work")
+  (let [n (runs)]
+    (git "reset" "-q" "--hard" "work~1")
+    (is (= (head "work~1") (head)))
+    (is (= n (runs)))))
 
 (deftest what-would-leave-main-unchecked-is-refused
   (branch! "work" "red-test")
@@ -340,20 +420,24 @@
     (is (zero? exit) out)
     (is (not (str/includes? out "imported")) out)))
 
-(def real-bb "The bb this test runs on; the others use the stub." (str (fs/which "bb")))
-
 (deftest the-runner-counts-what-ran
   (let [dir    (fs/path *tmp* "suite")
         file   (fs/path dir "test/tools/agents/x_test.clj")
         runner "test/tools/agents/test_runner.clj"
+        suite  #(run dir real-bb "-cp" "test" "-m" "tools.agents.test-runner" %)
         core   (fn [& forms]
                  (spit (str file) (str "(ns tools.agents.x-test (:require [clojure.test :as t :refer [deftest is]]))\n"
                                        (str/join "\n" forms)))
-                 (run dir real-bb "-cp" "test" "-m" "tools.agents.test-runner" "core"))]
+                 (suite "core"))]
     (fs/create-dirs (fs/parent file))
     (fs/copy (fs/path here runner) (fs/path dir runner))
     (is (zero? (:exit (core "(deftest a (is true))"))))
     (is (= 1 (:exit (core "(deftest a (is false))"))))
+    (testing "a suite without files, and a file without tests"
+      (doseq [[says {:keys [exit out]}] {"no test files in suite gemini" (suite "gemini")
+                                         "no tests in tools.agents.x-test" (core "(defn a [])")}]
+        (is (= 1 exit) says)
+        (is (str/includes? out says) out)))
     (doseq [[says & forms] [["only 1 of 2 tests ran" "(deftest a (is true))" "(deftest b (is false))" "(defn test-ns-hook [] (a))"]
                             ["only 0 of 1 tests ran" "(t/use-fixtures :once (fn [_run]))" "(deftest a (is false))"]
                             ["changes clojure.test" "(defmethod t/report :fail [_])" "(deftest a (is false))"]

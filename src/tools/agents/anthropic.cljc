@@ -38,7 +38,8 @@
             [tools.agents.stream :as stream]
             [tools.agents.token :as token]
             [tools.agents.validate :as validate]
-            [tools.agents.anthropic.credentials :as credentials]))
+            [tools.agents.anthropic.credentials :as credentials]
+            [tools.agents.anthropic.nested :as nested]))
 
 (def default-base-url "https://api.anthropic.com")
 (def ^:private anthropic-version "2023-06-01")
@@ -65,15 +66,40 @@
 
 (def ^:private json-codec (json/codec json-opts))
 
+(defn- check-codec! [caller-name j]
+  (when-not (json/codec-map? j)
+    (throw (ex-info (str caller-name ": :json must be a map {:read (fn [s]) :write (fn [v])}")
+                    {:type :tools.agents.anthropic.error/invalid-options :option :json})))
+  j)
+
+(defn- check-request-fn! [caller-name f]
+  (when-not (http/request-fn? f)
+    (throw (ex-info (str caller-name ": :http must be a request fn with tools.agents.http/request!'s "
+                         "contract, got: " (pr-str (type f)))
+                    {:type :tools.agents.anthropic.error/invalid-options :option :http})))
+  f)
+
 (defn client-codec
   "The JSON codec `client` uses for its wire traffic: the built-in one, or
    the client's injected :json bound to this namespace's error contract
    (tools.agents.json/wrap-codec). A map {:read :write :read-jsonl
-   :key->str}; tools.agents.anthropic.batches decodes results with it."
-  [client]
-  (if-let [j (:json client)]
-    (json/wrap-codec j json-opts)
-    json-codec))
+   :key->str}; tools.agents.anthropic.batches decodes results with it. A :json
+   that is no codec throws :tools.agents.anthropic.error/invalid-options, as
+   client does, because a client may be changed with assoc. nil there is the
+   built-in one."
+  ([client] (client-codec client "tools.agents.anthropic"))
+  ([client caller-name]
+   (if-some [j (:json client)]
+     (json/wrap-codec (check-codec! caller-name j) json-opts)
+     json-codec)))
+
+(defn client-http
+  "The request fn `client` sends with: its injected :http, or
+   tools.agents.http/request!. An :http that is no request fn throws
+   :tools.agents.anthropic.error/invalid-options, see client-codec. Public for
+   sibling namespaces."
+  [client caller-name]
+  (if-some [f (:http client)] (check-request-fn! caller-name f) http/request!))
 
 (defn json-key->str
   "Coerce a map key (string/keyword/symbol) to its wire string form, verbatim
@@ -165,7 +191,7 @@
    {:auth-token s}.
 
    A credential that cannot be sent as a header (blank, not a String, a line
-   break or another control character in it) throws
+   break, another control character or one above U+007E in it) throws
    :tools.agents.anthropic.error/invalid-credentials, which does not show
    it. A blank env var is unset."
   [{:keys [api-key auth-token]} getenv-fn]
@@ -356,23 +382,16 @@
                        (:base-url opts)
                        (when-not (str/blank? env-url) env-url))
          _           (when (some? explicit) (check-base-url! "tools.agents.anthropic/client" explicit))
-         http-opt    (:http opts)
-         _           (when (and (contains? opts :http) (not (http/request-fn? http-opt)))
-                       (throw (ex-info (str "tools.agents.anthropic/client: :http must be a request fn "
-                                            "with tools.agents.http/request!'s contract, got: "
-                                            (pr-str (type http-opt)))
-                                       {:type :tools.agents.anthropic.error/invalid-options :option :http})))
-         _           (when (and (contains? opts :json) (not (json/codec-map? (:json opts))))
-                       (throw (ex-info (str "tools.agents.anthropic/client: :json must be a map "
-                                            "{:read (fn [s]) :write (fn [v])}, got: " (pr-str (:json opts)))
-                                       {:type :tools.agents.anthropic.error/invalid-options :option :json})))
+         ;; nil is refused here, though not on a client.
+         _           (when (contains? opts :http) (check-request-fn! "tools.agents.anthropic/client" (:http opts)))
+         _           (when (contains? opts :json) (check-codec! "tools.agents.anthropic/client" (:json opts)))
+         http-fn     (or (:http opts) http/request!)
          _           (doseq [k [:timeout-ms :connect-timeout-ms]
                              :when (and (contains? opts k) (not (http/timeout-option? (get opts k))))]
                        (throw (ex-info (str "tools.agents.anthropic/client: " k " must be nil or a positive "
                                             "number of milliseconds, got: " (pr-str (get opts k)))
                                        {:type :tools.agents.anthropic.error/invalid-options :option k})))
-         creds       (resolve-client-credentials opts getenv (or explicit default-base-url)
-                                                 (or http-opt http/request!))
+         creds       (resolve-client-credentials opts getenv (or explicit default-base-url) http-fn)
          ;; kwarg > ANTHROPIC_BASE_URL > profile base_url > default (_client.py:231-240,260-274)
          base-url    (or explicit (:profile-base-url creds) default-base-url)
          creds       (dissoc creds :profile-base-url)
@@ -383,7 +402,7 @@
                      (http/timeout-opts opts)
                      creds)
         (seq (:betas opts)) (assoc :betas (vec (:betas opts)))
-        http-opt            (assoc :http http-opt)
+        (:http opts)        (assoc :http http-fn)
         (:json opts)        (assoc :json (:json opts)))))))
 
 ;; ---------------------------------------------------------------------------
@@ -442,20 +461,20 @@
 (defn- parse-retry-after
   "Anthropic sends `retry-after` as an integer/decimal seconds count (never
    the HTTP-date form) — parse it if present, nil otherwise (never throws).
-   `Double/parseDouble`, NOT `read-string`: a response header is attacker-
+   The number is decimal digits with an optional sign, fraction and exponent.
+   Any other spelling `parse-double` reads (5d, 0x1p3, Infinity) is ignored, as
+   is a negative value and every text that is no number. A response header is attacker-
    reachable data (compromised/malicious gateway, MITM'd plaintext hop —
    this library talks to arbitrary :base-urls, not just api.anthropic.com),
-   and `read-string`'s default `*read-eval*` executes `#=(...)` forms at
-   read time — confirmed empirically on both JVM Clojure and Babashka,
-   `(read-string \"#=(println :x)\")` really does run it. `Double/parseDouble`
-   only ever produces a number or throws, never evaluates anything.
+   so never `read-string`, whose default `*read-eval*` executes `#=(...)`
+   forms at read time. The quantifiers are possessive: reading a long value
+   takes time linear in its length.
 
    The same hostile-input threat model applies to the NUMBER itself, not
-   just to code-injection via the parser: a negative value is clamped away
-   (returns nil, same as unparseable) and a positive value is clamped to
-   max-retry-after-seconds, so a malformed/adversarial header can only ever
-   shorten the honored delay toward computed backoff, never crash the retry
-   loop or force an unbounded sleep.
+   just to code-injection via the parser: a value above
+   max-retry-after-seconds is clamped to it, so a malformed/adversarial header
+   can only ever shorten the honored delay toward computed backoff, never
+   crash the retry loop or force an unbounded sleep.
 
    A header value may also be a VECTOR of strings, not a bare string:
    tools.agents.http/request! returns a header's value as a vector
@@ -470,14 +489,10 @@
    so a vector's first element is used instead of the whole collection."
   [headers]
   (when-let [v0 (or (get headers "retry-after") (get headers "Retry-After"))]
-    (let [v (if (coll? v0) (first v0) v0)]
-      (try
-        (let [n (Double/parseDouble (str v))]
-          ;; `(= n n)` rather than Double/isNaN: NaN is the only value not
-          ;; equal to itself under IEEE 754.
-          (when (and (= n n) (>= n 0))
-            (min n max-retry-after-seconds)))
-        (catch Exception _ nil)))))
+    (let [v (str/trim (str (if (coll? v0) (first v0) v0)))]
+      (when (re-matches #"[+-]?+(?:\d++\.?+\d*+|\.\d++)(?:[eE][+-]?+\d++)?+" v)
+        (let [n (parse-double v)]
+          (when (>= n 0) (min n max-retry-after-seconds)))))))
 
 (defn- backoff-seconds
   "Exponential backoff with jitter, capped at 8s — same shape as
@@ -678,7 +693,7 @@
   [client caller-name req]
   (try
     (let [{:keys [timeout-ms] :as req} (http/with-timeouts req client req)
-          {:keys [status] :as resp}    ((or (:http client) http/request!) req)]
+          {:keys [status] :as resp}    ((client-http client caller-name) req)]
       (if (and (= :stream (:as req)) (not (and status (<= 200 status 299))))
         (assoc resp :body (http/error-body resp timeout-ms))
         resp))
@@ -768,7 +783,8 @@
   [client caller-name {:keys [method path query body headers as object?] :or {method :post as :json} :as opts}]
   (let [url        (api-url caller-name (check-base-url! caller-name (:base-url client)) path)
         retries    (check-max-retries! caller-name (:max-retries client))
-        codec      (client-codec client)
+        codec      (client-codec client caller-name)
+        _          (client-http client caller-name) ; before a token is fetched
         body-str   (when (some? body) ((:write codec) body))
         src        (:credential-source client)
         used-token (volatile! nil)]
@@ -874,7 +890,7 @@
                          (if (contains? seen (:cursor next))
                            (lazy-seq
                             (throw (ex-info (str caller-name ": the server repeated the page cursor "
-                                                 (pr-str (:cursor next)))
+                                                 (nested/quoted (:cursor next)))
                                             {:type :tools.agents.anthropic.error/invalid-response
                                              :status nil :body nil})))
                            (from next (conj seen (:cursor next)))))))))]
@@ -908,7 +924,7 @@
    namespaces."
   [caller-name what id]
   (when-let [problem (validate/path-id-problem id)]
-    (throw (ex-info (str caller-name ": the " what " id " problem ", got: " (pr-str id))
+    (throw (ex-info (str caller-name ": the " what " id " problem ", got: " (nested/quoted id))
                     {:type :tools.agents.anthropic.error/invalid-argument :status nil :body nil})))
   ;; URLEncoder is form encoding (space -> +); a path segment needs %20.
   (str/replace (http/url-encode id) "+" "%20"))
@@ -1034,7 +1050,8 @@
   (let [caller-name "tools.agents.anthropic/messages-stream"
         url         (api-url caller-name (check-base-url! caller-name (:base-url client)) "/v1/messages")
         retries     (check-max-retries! caller-name (:max-retries client))
-        codec       (client-codec client)
+        codec       (client-codec client caller-name)
+        _           (client-http client caller-name) ; before a token is fetched
         body-str    ((:write codec) (-> (if (contains? request :stream) (dissoc request :stream) request)
                                     (assoc "stream" true)))
         src         (:credential-source client)
@@ -1112,7 +1129,7 @@
 (defn- event-index [ev]
   (let [i (get ev "index")]
     (when-not (and (integer? i) (>= i 0))
-      (throw (invalid-stream (str (get ev "type") " has no valid \"index\": " (pr-str i)))))
+      (throw (invalid-stream (str (get ev "type") " has no valid \"index\": " (nested/quoted i)))))
     i))
 
 (defn- start-message [ev]
@@ -1149,12 +1166,12 @@
     (case (get delta "type")
       "text_delta"
       (if (= "text" btype)
-        (update-in acc ["content" i "text"] str (get delta "text"))
+        (update-in acc ["content" i "text"] str (nested/text (get delta "text")))
         acc)
 
       "input_json_delta"
       (if (contains? tracks-tool-input btype)
-        (vary-meta acc update-in [::json-bufs i] str (get delta "partial_json"))
+        (vary-meta acc update-in [::json-bufs i] str (nested/text (get delta "partial_json")))
         acc)
 
       "citations_delta"
@@ -1165,7 +1182,7 @@
 
       "thinking_delta"
       (if (= "thinking" btype)
-        (update-in acc ["content" i "thinking"] str (get delta "thinking"))
+        (update-in acc ["content" i "thinking"] str (nested/text (get delta "thinking")))
         acc)
 
       "signature_delta"
@@ -1272,7 +1289,7 @@
          (start-message ev)
 
          (contains? message-event-types etype)
-         (throw (invalid-stream (str "unexpected event order, got " (pr-str etype) " before \"message_start\"")))
+         (throw (invalid-stream (str "unexpected event order, got " (nested/quoted etype) " before \"message_start\"")))
 
          ;; ping/unknown never reach the SDK's accumulate_event (Stream.__stream__
          ;; skips them), so they cannot violate its ordering check either.
@@ -1337,7 +1354,7 @@
                            (let [text (get block "text")]
                              (when-not (string? text)
                                (throw (ex-info (str "tools.agents.anthropic/output-text: \"text\" content "
-                                                     "block has a non-string \"text\" value: " (pr-str text))
+                                                     "block has a non-string \"text\" value: " (nested/quoted text))
                                                 {:type :tools.agents.anthropic.error/invalid-content-shape
                                                  :status nil :body nil})))
                              text)))
@@ -1396,13 +1413,13 @@
                    (string? item) {"type" "text" "text" item}
                    (map? item) item
                    :else (throw (ex-info (str "tools.agents.anthropic/content-blocks: content item must be a "
-                                               "string or a content-block map, got: " (pr-str item))
+                                               "string or a content-block map, got: " (nested/quoted item))
                                           {:type :tools.agents.anthropic.error/invalid-content-block
                                            :status nil :body nil}))))
                items))
     :else
     (throw (ex-info (str "tools.agents.anthropic/content-blocks: items must be a string, a content-block "
-                          "map, a seq of strings/maps, or nil, got: " (pr-str items))
+                          "map, a seq of strings/maps, or nil, got: " (nested/quoted items))
                      {:type :tools.agents.anthropic.error/invalid-content-block
                       :status nil :body nil}))))
 

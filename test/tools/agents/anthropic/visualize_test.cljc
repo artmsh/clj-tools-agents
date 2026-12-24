@@ -6,7 +6,9 @@
    with-out-str anywhere)."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is]]
-            [tools.agents.anthropic.visualize :as viz]))
+            [tools.agents.anthropic.support :refer [ch]]
+            [tools.agents.anthropic.visualize :as viz]
+            [tools.agents.simulation :as sim :refer [pick]]))
 
 (defn- long-str
   "n copies of ch joined — `str/join`, not `(apply str (repeat n ch))`,
@@ -442,3 +444,73 @@
     (let [auto (viz/visualizer {:color? false})]
       (is (= (viz/render-message (viz/parse-response (reply "x")) {:color? false})
              (str/trim-newline (with-out-str (viz/capture! auto (reply "x")))))))))
+
+;; ---------------------------------------------------------------------------
+;; Control characters
+;; ---------------------------------------------------------------------------
+
+(def ^:private one-line-places
+  "Every place that shows a value on one line, as a response of that value."
+  [#(hash-map "role" %) #(hash-map "model" %) #(hash-map "stop_reason" %)
+   #(hash-map "content" [{"type" %}])
+   #(hash-map "content" [{"type" "tool_use" "id" %}])
+   #(hash-map "content" [{"type" "tool_use" "name" %}])
+   #(hash-map "content" [{"type" "tool_use" "caller" {"type" %}}])
+   #(hash-map "content" [{"type" "server_tool_use" "id" %}])
+   #(hash-map "content" [{"type" "server_tool_use" "caller" {"type" %}}])
+   #(hash-map "content" [{"type" "tool_result" "tool_use_id" %}])
+   #(hash-map "content" [{"type" "code_execution_tool_result" "content" {"return_code" %}}])])
+
+(def ^:private text-places
+  "Every place that shows text of many lines."
+  [#(hash-map "content" %)
+   #(hash-map "content" [{"type" "text" "text" %}])
+   #(hash-map "content" [{"type" "server_tool_use" "input" {"code" %}}])
+   #(hash-map "content" [{"type" "tool_result" "content" %}])
+   #(hash-map "content" [{"type" "tool_result" "content" [{"type" "text" "text" %}]}])
+   #(hash-map "content" [{"type" "code_execution_tool_result" "content" {"stdout" %}}])
+   #(hash-map "content" [{"type" "code_execution_tool_result" "content" {"stderr" %}}])])
+
+(def ^:private json-places
+  [#(hash-map "content" [{"type" "tool_use" "input" {% %}}])
+   #(hash-map "content" [{"type" "new" "v" %}])])
+
+(defn- whole-box? [out]
+  (and (apply = (map count (str/split out #"\n" -1)))
+       (not-any? #(and (not= \newline %) (Character/isISOControl ^char %)) out)))
+
+(deftest control-character-is-shown-as-an-escape ; ANT-31, R110
+  (doseq [[n escape] {27 "u001b" 0 "u0000" 7 "u0007" 8 "b" 9 "t" 12 "f" 13 "r" 0x7f "u007f" 0x85 "u0085" 0x9b "u009b"}
+          place      (concat one-line-places text-places)]
+    (let [out (plain (place (str "a" (ch n) "[2Jb")))]
+      (is (whole-box? out) (pr-str out))
+      (is (str/includes? out (str "a\\" escape "[2Jb")) (pr-str out))))
+  (doseq [n [27 0 9 0x7f 0x9b], place json-places]
+    (is (whole-box? (plain (place (str "a" (ch n) "[2Jb")))))))
+
+(deftest line-end-in-a-name-is-an-escape-and-in-text-a-new-line ; ANT-31, R110
+  (doseq [place one-line-places]
+    (let [out (plain (place "a\r\nb"))]
+      (is (whole-box? out) (pr-str out))
+      (is (str/includes? out "a\\r\\nb") (pr-str out))))
+  (doseq [place text-places, end ["\n" "\r\n"]]
+    (let [out (plain (place (str "first" end "second" end)))]
+      (is (whole-box? out) (pr-str out))
+      (is (re-find #"first +\|\n.*second +\|\n" out) (pr-str out))
+      (is (not (str/includes? out "\\r")) (pr-str out)))))
+
+(deftest colour-comes-only-from-the-renderer ; ANT-31, R110
+  (let [codes #(re-seq (re-pattern (str (ch 27) "[^m]*m")) (viz/render-message (viz/parse-response %)))]
+    (doseq [place (concat one-line-places text-places json-places)]
+      (is (= (codes (place "ab")) (codes (place (str "a" (ch 27) "[31mb"))))))))
+
+(deftest any-text-leaves-the-box-whole ; ANT-31, R110
+  (sim/check! "anthropic, renderer, any text"
+              {:gen     (fn [r] (let [t #(pick r ["a" "a\nb" (str "a" (ch 27) "b") "c" (sim/text r 4)])]
+                                  {"role" (t) "model" (t) "stop_reason" (t)
+                                   "content" [{"type" "tool_use" "id" (t) "name" (t) "input" {(t) (t)}}
+                                              {"type" "text" "text" (t)} {"type" (t)}]}))
+               :check   (fn [response]
+                          (let [out (plain response)] (when-not (whole-box? out) {:class :box :detail out})))
+               :smaller sim/smaller
+               :n       150}))

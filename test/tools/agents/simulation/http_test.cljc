@@ -132,13 +132,15 @@
                #"[\x09\x80-\xff]" ""))
 
 (defn- check-header-value [s]
-  (let [s (str "MARK" s) problem (validate/header-value-problem s) control? (re-find #"[\x00-\x1f\x7f]" s)]
+  (let [s (str "MARK" s) problem (validate/header-value-problem s) control? (re-find #"[\x00-\x08\x0a-\x1f\x7f]" s)]
     (cover! (if problem :refused :taken))
     (cond (and (nil? problem) (not (jdk-takes? s)))            {:class :jdk-refuses :detail s}
-          (and problem (jdk-takes? s) (not control?))          {:class :needless :detail [s problem]}
+          (and problem (re-matches #"[\x20-\x7e\t]*" s))        {:class :needless :detail [s problem]}
+          (and (nil? problem) (re-find #"[^\x00-\x7e]" s))     {:class :changed :detail s}
           (and (nil? problem) control?)                        {:class :control :detail s}
           (and problem (str/includes? problem "MARK"))         {:class :shown :detail problem}
-          (not= problem (validate/credential-problem s))       {:class :credential :detail [problem (validate/credential-problem s)]})))
+          (and (not (str/includes? s "\t"))
+               (not= problem (validate/credential-problem s))) {:class :credential :detail [problem (validate/credential-problem s)]})))
 
 (deftest a-value-called-usable-is-one-the-jdk-takes
   (sim/check! "validate, header values" {:gen header-text :check check-header-value :smaller sim/smaller :n 800}))
@@ -158,22 +160,26 @@
 (defn- request-case [text]
   (fn [r]
     {:method  (pick r [:get :post "Put" 'delete])
+     :suffix  (str (pick r ["" "" "?a=1" "?"]) (pick r ["" "" "#" "#f" "#f?x"]))
      :query   (into {} (many r 0 2 #(vector (pick r ["q" "x y"]) (sim/text r 2))))
      :headers (into {} (many r 0 3 #(vector (pick r ["x-a" "X-B" :x-c]) (if (one-in? r 3) (many r 1 3 (fn [] (text r))) (text r)))))}))
 
 (defn- ascii-or-refused [r]
-  (weighted r [[12 (apply str (many r 0 4 #(pick r ["k" "a b" "~" ":" "\"" "," "%0A" "=="])))]
-               [1 (str "MARK" (pick r ["\n" "\r\nx: y" (char 0) (char 0x4e2d)]))]]))
+  (weighted r [[12 (apply str (many r 0 4 #(pick r ["k" "a b" "~" ":" "\"" "," "%0A" "==" "a\tb"])))]
+               [1 (str "MARK" (pick r ["\n" "\r\nx: y" (char 0) (char 0x80) (char 0xe9) (char 0xff) (char 0x100) (char 0x4e2d)]))]]))
 
 (defn- check-request [port heads]
-  (fn [{:keys [method query headers]}]
+  (fn [{:keys [method suffix query headers]}]
     (let [values   (fn [v] (if (vector? v) v [v]))
-          refused? (some #(re-find #"[^\x20-\x7e\x80-\xff]" %) (mapcat values (vals headers)))
+          refused? (some #(re-find #"[^\x20-\x7e\t]" %) (mapcat values (vals headers)))
           before   (count @heads)
-          error    (thrown #(http/request! {:method method :url (str "http://127.0.0.1:" port "/p") :query query :headers headers}))
+          error    (thrown #(http/request! {:method method :url (str "http://127.0.0.1:" port "/p" suffix) :query query :headers headers}))
           head     (get @heads before)
           lines    (map #(str/split % #":" 2) (rest head))
-          qs       (http/encode-params query)]
+          qs       (http/encode-params query)
+          before-# (first (str/split (str "/p" suffix) #"#"))
+          ;; Without a query the JDK drops a "?" at the end.
+          target   (if qs (str before-# (if (str/includes? before-# "?") "&" "?") qs) (str/replace before-# #"\?$" ""))]
       (cover! (if refused? :refused :sent))
       (cond
         refused? (let [{:keys [type problem header]} (ex-data error)]
@@ -182,7 +188,7 @@
                          (str/includes? (pr-str (Throwable->map error)) "MARK") {:class :shown :detail (str error)}
                          head {:class :sent :detail head}))
         error {:class :threw :detail (str error)}
-        (not= (str (str/upper-case (name method)) " /p" (when qs (str "?" qs)) " HTTP/1.1") (first head)) {:class :request-line :detail (first head)}
+        (not= (str (str/upper-case (name method)) " " target " HTTP/1.1") (first head)) {:class :request-line :detail (first head)}
         :else
         (some (fn [[k v]]
                 (let [want (map str/trim (values v))

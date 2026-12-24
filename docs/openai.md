@@ -384,7 +384,7 @@ Callable `:api-key` (openai-python 3.14.0 `api_key: str | Callable[[], str]`,
 | fn throws | propagates, not retried (raised before the send's `try`) | propagates as-is, not retried |
 | empty / `None` return | no `Authorization` header → `TypeError` "Could not resolve authentication method" (`_client.py:620-623,655-665`) | **divergence:** `:tools.agents.openai/invalid-api-key`, before any I/O |
 | non-string return | f-string formatted into the header | **divergence:** `invalid-api-key`; blank strings too. `ex-data` is exactly `{:type ...}`, never the value |
-| a line break, a control character or a character above U+00FF in the key | not checked | **divergence:** `invalid-credentials` before any request, not retried, the value not shown; the same for a String `:api-key`, `OPENAI_API_KEY` and a `TokenSource` |
+| a line break, another control character or a character above U+007E in the key | not checked | **divergence:** `invalid-credentials` before any request, not retried, the value not shown; the same for a String `:api-key`, `OPENAI_API_KEY` and a `TokenSource` |
 | with `:credential-source` | n/a | `invalid-credentials` |
 
 - Auth is always `Authorization: Bearer <api-key>` — there is no `x-api-key`
@@ -440,7 +440,7 @@ Non-status error types:
 | workload identity token exchange: other non-2xx, malformed 2xx body, an `access_token` no header can carry, empty subject token, `expires_in` ≤ 0 or above 1e12 (`ex-data` `{:type :status}`, never a token) | `:tools.agents.openai/token-exchange-error` |
 | built-in subject token provider failed (k8s file, Azure IMDS, GCP metadata; `SubjectTokenProviderError`) | `:tools.agents.openai/subject-token-provider-error` |
 | a callable `:api-key` returned a non-string or blank value (value never included) | `:tools.agents.openai/invalid-api-key` |
-| `:http` is not a fn; `:json` is not a `{:read :write}` codec map; `:base-url` is blank, no String or has user information; `:organization` or `:project` cannot be a header value; `:max-retries` is NaN, infinite or beyond a long; `:webhook-secret` is not a String (at construction, and for all but `:http` and `:json` after `assoc` too; `:option` in `ex-data`); a `:base-url` that is no absolute http(s) URL, or a bad timeout given to `request!` (when the request is built) | `:tools.agents.openai/invalid-options` |
+| `:http` is not a fn; `:json` is not a `{:read :write}` codec map; `:base-url` is blank, no String or has user information; `:organization` or `:project` cannot be a header value; `:max-retries` is NaN, infinite or beyond a long; `:webhook-secret` is not a String (at construction, and after `assoc` too; `:option` in `ex-data`); a `:base-url` that is no absolute http(s) URL, or a bad timeout given to `request!` (when the request is built) | `:tools.agents.openai/invalid-options` |
 | `:stream true` requested from a non-streaming function | `:tools.agents.openai/streaming-unsupported` |
 | while reducing a stream: an `error` event, or an event with a top-level `"error"` object (`:error` and `:event` in ex-data, `:body` the raw data, `:status` nil) | `:tools.agents.openai/stream-error` |
 | while reducing a stream: the connection fails mid-body | `:tools.agents.openai/api-connection-error` |

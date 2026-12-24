@@ -110,6 +110,7 @@ The fn has exactly `request!`'s contract:
 - it takes `{:method :url :headers :body :multipart :query :as :timeout-ms
   :connect-timeout-ms}`; `:as` is `:string`, `:bytes` or `:stream`; clients
   always pass both timeout keys, nil meaning disabled (see Timeouts below);
+- a `:query` goes before a `#fragment` of the URL, which is not sent;
 - it returns `{:status :headers :body}` for **any** status, with lower-cased
   header names, and throws only when no response arrives (the client types
   that as its connection error and retries it);
@@ -162,9 +163,10 @@ Some JSON stays on the built-in codec: each namespace's public
 `anthropic.visualize`, credential files and token exchanges, and
 `openai.batches/batch-input-jsonl` (no client argument). A non-fn `:http` or
 a non-codec `:json` throws the client's `invalid-options` error at
-construction. A credential source you build yourself does not inherit the
-client's `:http`: pass it to `tools.agents.openai.credentials/workload-identity-source`
-and the metadata providers (`:http`), or to
+construction, and at each request for a client changed with `assoc`. A
+credential source you build yourself does not inherit the client's `:http`:
+pass it to `tools.agents.openai.credentials/workload-identity-source` and
+the metadata providers (`:http`), or to
 `tools.agents.anthropic.credentials` constructors (`:http-fn`). See
 [docs/divergences.md](docs/divergences.md).
 
@@ -205,7 +207,8 @@ things end a call at once, on every client:
   `InterruptedException` itself propagates.
 - **A request that cannot be built**: a base URL that is none, a `:path` of
   `request!` that does not begin with `/`, a credential with a line break, a
-  header that may not be set. It throws the client's
+  header that may not be set or whose value has anything but visible ASCII,
+  spaces and tabs (the JDK would send `?` for an `é`). It throws the client's
   `invalid-options`, `invalid-credentials` or `invalid-request` before any I/O.
   `tools.agents.http/request!` on its own throws
   `:tools.agents.http/invalid-request` with `:problem` (`:url`, `:header` or
@@ -241,7 +244,7 @@ openai (and so openai.agents) and gemini clients:
   `:tools.agents.token/recursive-fetch`. A clock that went back behind the time
   of the fetch makes a token that expires stale.
 - A source that returns no usable token (nil, blank, not a String, or with a
-  control character) throws the client's `invalid-credentials`, and nothing is
+  character no header can carry) throws the client's `invalid-credentials`, and nothing is
   sent. `token-cache` does not keep such a token: the next call fetches again.
 - On a 401 the client calls `(token/invalidate! src used-token)` and retries
   **once**, outside `:max-retries` and without backoff. A second 401 throws
@@ -354,6 +357,7 @@ list.
 ./script/check.sh          # everything main is gated by, about a minute, two or more on a busy machine; also: bb check
 ./script/check.sh lint     # one or more of the stages lint, static, test, gate
 ./script/test-all.sh       # the suites alone, on both runtimes
+./script/isolation.sh      # macOS, by hand: the suites in a sandbox without network, clean and with fake provider variables
 ```
 
 | Stage | Checks |
@@ -374,7 +378,7 @@ starts at another seed, runs 50 times as many cases and prints what they covered
 `MCP_SIM_SEED`, `MCP_SIM_SEEDS` and `MCP_SIM_FACTOR`. A failure prints its seed and a shrunk case: run the suite with
 `SIM_SEED` set to that seed, and the failing case comes first.
 
-The suites are hermetic — mock servers and in-process loopbacks only, no outbound network. Independent of the
+The suites are hermetic — mock servers and loopback only; the runner points any other request at a closed port. Independent of the
 shell's environment: tests that exercise env fallback inject the lookup, so an exported `OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `*_BASE_URL` etc. changes no outcome. `check.sh` goes further and
 passes none of them on; it also sets a temporary `HOME`. Live tests run only under an explicit

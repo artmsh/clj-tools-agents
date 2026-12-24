@@ -189,7 +189,8 @@
 
 (deftest ids-are-encoded-and-invalid-ids-fail-before-transport
   (let [requests (atom [])
-        client (a/client {:api-key "k" :http (fn [req] (swap! requests conj req) {:status 200 :body "{}"})})]
+        client (with-redefs [a/getenv (constantly nil)] ; an exported ANTHROPIC_BASE_URL must not leak in
+                 (a/client {:api-key "k" :http (fn [req] (swap! requests conj req) {:status 200 :body "{}"})}))]
     (v/vaults-credentials-retrieve client "v /?#é" "c /?#é")
     (is (= "https://api.anthropic.com/v1/vaults/v%20%2F%3F%23%C3%A9/credentials/c%20%2F%3F%23%C3%A9"
            (:url (first @requests))))

@@ -101,7 +101,9 @@ Successful result shape:
 Whatever a provider call throws, an `Error` such as `StackOverflowError` too, is
 captured instead of aborting multi-provider flows. Only an interruption of the
 caller propagates: interrupting the thread that waits in `parallel` or `fuse` also
-stops the provider calls that still run.
+stops the provider calls that still run. An `InterruptedException` a provider
+throws by itself is its `:error` there. `provider-call` called directly runs on
+your own thread and lets the exception through.
 
 ```clojure
 {:id :primary
