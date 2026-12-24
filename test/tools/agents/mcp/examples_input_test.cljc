@@ -54,5 +54,5 @@
     (is (str/starts-with? (first @urls) "https://search.example/search?q=a+b")))
   (testing "SEARXNG_URL"
     (doseq [unset [nil "" "  "]]
-      (is (= search/default-searxng-url ((resolve 'examples.mcp.search/searxng-url) unset))))
-    (is (= "https://x.example" ((resolve 'examples.mcp.search/searxng-url) "https://x.example")))))
+      (is (= search/default-searxng-url (search/searxng-url unset))))
+    (is (= "https://x.example" (search/searxng-url "https://x.example")))))

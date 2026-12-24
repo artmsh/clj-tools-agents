@@ -73,15 +73,19 @@
 (defn text-resource-uri [resource-id] (str uri-base "/text/" resource-id))
 (defn blob-resource-uri [resource-id] (str uri-base "/blob/" resource-id))
 
+(defn- resource-id
+  "The positive integer that s spells in plain digits, or nil."
+  [s]
+  (when (re-matches #"[1-9][0-9]{0,17}" (str s))
+    (parse-long s)))
+
 (defn parse-resource-id!
   "The reference server accepts any finite positive integer and throws
    otherwise. A bad id is a bad PARAMETER, so this is -32602 — which is also,
    as of this revision, the code for a resource that does not exist at all."
   [uri id-str]
-  (let [n (try (mcp/read-json (str id-str)) (catch Exception _ nil))]
-    (if (and (integer? n) (pos? n))
-      n
-      (mcp/invalid-params! (str "Unknown resource: " uri)))))
+  (or (resource-id id-str)
+      (mcp/invalid-params! (str "Unknown resource: " uri))))
 
 (defn text-resource
   "Port of `textResource`. The original stamps a wall-clock timestamp; this
@@ -177,6 +181,23 @@
   []
   (into {} (System/getenv)))
 
+(defn- string-argument!
+  "Argument k, or -32602. The server checks that `arguments` is an object;
+   what is in it is for the tool to check."
+  [args k]
+  (let [v (get args k)]
+    (if (string? v) v (mcp/invalid-params! (str (pr-str k) " must be a string")))))
+
+(defn- number-argument!
+  "Argument k as a number from low to high, a whole one when integer? is
+   true (3.0 is), or -32602; default when it is absent."
+  [args k {:keys [low high default integer?]}]
+  (let [v (get args k default)
+        n (if (and integer? (number? v) (<= low v high) (== v (long v))) (long v) v)]
+    (if (and (number? n) (<= low n high) (or (not integer?) (int? n)))
+      n
+      (mcp/invalid-params! (str (pr-str k) " must be " (if integer? "an integer" "a number") " from " low " to " high)))))
+
 (defn echo-tool []
   {:name "echo"
    :title "Echo Tool"
@@ -185,7 +206,7 @@
    :input-schema (schema/object
                   {:message (schema/string {"description" "Message to echo"})}
                   [:message])
-   :handler (fn [_ctx args] (str "Echo: " (get args "message")))})
+   :handler (fn [_ctx args] (str "Echo: " (string-argument! args "message")))})
 
 (defn get-sum-tool []
   {:name "get-sum"
@@ -295,9 +316,7 @@
                      "description" "Number of resource links to return (1-10)"})})
    :handler
    (fn [_ctx args]
-     (let [count* (or (get args "count") 3)]
-       (when-not (and (number? count*) (<= 1 count* 10))
-         (mcp/invalid-params! "count must be between 1 and 10"))
+     (let [count* (number-argument! args "count" {:low 1 :high 10 :default 3 :integer? true})]
        (mcp/tool-result
         (into [(mcp/text (str "Here are " count* " resource links to resources available in this server:"))]
               (map (fn [rid]
@@ -309,7 +328,7 @@
                          :description (str "Resource " rid ": "
                                            (if text? "plaintext resource" "binary blob resource"))
                          :mime-type "text/plain"})))
-                   (range 1 (inc (int count*))))))))})
+                   (range 1 (inc count*)))))))})
 
 (defn get-resource-reference-tool [timestamp-fn]
   {:name "get-resource-reference"
@@ -348,7 +367,8 @@
 (defn trigger-long-running-operation-tool [sleep-fn]
   {:name "trigger-long-running-operation"
    :title "Trigger Long Running Operation Tool"
-   :description "Demonstrates a long running operation with progress updates."
+   :description (str "Demonstrates a long running operation with progress updates. "
+                     "Takes a duration of 0 to 3600 seconds and 1 to 1000 steps.")
    :annotations read-only-annotations
    :input-schema (schema/object
                   {:duration
@@ -358,9 +378,10 @@
                    (schema/number {"default" 5 "description" "Number of steps in the operation"})})
    :handler
    (fn [ctx args]
-     (let [duration (or (get args "duration") 10)
-           steps (int (or (get args "steps") 5))
-           step-duration (/ duration (max steps 1))]
+     (let [duration (number-argument! args "duration" {:low 0 :high 3600 :default 10})
+           ;; bounded: each step sends a progress notification
+           steps (number-argument! args "steps" {:low 1 :high 1000 :default 5 :integer? true})
+           step-duration (/ duration steps)]
        (doseq [i (range 1 (inc steps))]
          (sleep-fn (* step-duration 1000))
          ;; Unconditional: `:progress!` is a no-op when the client did not
@@ -563,14 +584,14 @@
                   [:name :text])
    :handler
    (fn [_ctx args]
-     (let [handle (str "r" (:next-handle (swap! store update :next-handle inc)))
+     (let [resource {:name (string-argument! args "name") :text (string-argument! args "text")}
+           handle (str "r" (:next-handle (swap! store update :next-handle inc)))
            uri (registered-uri handle)]
-       (swap! store assoc-in [:resources handle]
-              {:name (get args "name") :text (get args "text")})
+       (swap! store assoc-in [:resources handle] resource)
        (swap! store update-in [:versions uri] (fnil inc 0))
        (mcp/tool-result
         [(mcp/text (str "Registered resource with handle " handle "."))
-         (mcp/resource-link {:uri uri :name (get args "name") :mime-type "text/plain"})])))})
+         (mcp/resource-link {:uri uri :name (:name resource) :mime-type "text/plain"})])))})
 
 (defn touch-resource-tool [store notify!]
   {:name "touch-resource"
@@ -674,13 +695,11 @@
         ["completable-prompt" "department"] (starts (sort (keys department-members)))
         ["completable-prompt" "name"] (starts (get department-members (get prior "department") []))
         ["resource-prompt" "resourceType"] (starts ["Text" "Blob"])
-        ["resource-prompt" "resourceId"] (let [n (try (mcp/read-json value) (catch Exception _ nil))]
-                                           (if (and (integer? n) (pos? n)) [value] []))
+        ["resource-prompt" "resourceId"] (if (resource-id value) [value] [])
         [])
       "ref/resource"
       (if (= "resourceId" arg-name)
-        (let [n (try (mcp/read-json value) (catch Exception _ nil))]
-          (if (and (integer? n) (pos? n)) [value] []))
+        (if (resource-id value) [value] [])
         [])
       [])))
 
