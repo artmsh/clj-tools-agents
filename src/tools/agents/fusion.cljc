@@ -6,7 +6,8 @@
    `tools.agents.openai` (or any `:call` hook standing in for a provider, e.g.
    in tests). Migrated from clz's embedded `clz.llm` namespace, where this
    module originated as a demonstration of clz calling out to this library."
-  (:require [tools.agents.anthropic :as a]
+  (:require [clojure.string :as str]
+            [tools.agents.anthropic :as a]
             [tools.agents.openai :as o]))
 
 (defn- provider-id [spec]
@@ -67,7 +68,10 @@
 
    `spec` needs :provider (:openai or :anthropic) plus :model and
    credentials, or a :call (fn [spec prompt] -> {:text :response}) hook that
-   bypasses the network entirely — the shape tests and demos use."
+   bypasses the network entirely — the shape tests and demos use.
+
+   Whatever a provider throws, an Error too, becomes its :error. Only an
+   interruption propagates: it is the wish of the caller to stop."
   [spec prompt]
   (try
     (let [raw (if (:call spec)
@@ -79,19 +83,29 @@
                                    {:type :tools.agents.fusion/unsupported-provider
                                     :provider (:provider spec)}))))]
       (ok-result spec (:text raw) (:response raw)))
-    (catch Exception e
+    (catch InterruptedException e
+      (throw e))
+    (catch Throwable e
       (error-result spec e))))
 
 (defn parallel
   "Call every spec in `provider-specs` concurrently against `prompt`, returning
    normalized results (see `provider-call`) in the same order as the input
-   specs — not completion order."
+   specs — not completion order. An interruption of the waiting caller
+   propagates and interrupts every provider call still running."
   [provider-specs prompt]
   (let [futs (doall (map (fn [spec] (future (provider-call spec prompt))) provider-specs))]
-    (vec (map deref futs))))
+    (try
+      (mapv deref futs)
+      (finally
+        ;; Does nothing to a call that has ended.
+        (run! future-cancel futs)))))
 
-(defn- ok-result? [result]
-  (= :ok (:status result)))
+(defn- text-of
+  "The text a result adds to the answer, or nil when it has none."
+  [{:keys [status text]}]
+  (when (and (= :ok status) (string? text) (not (str/blank? text)))
+    text))
 
 (defn- join-lines [texts]
   (when (seq texts)
@@ -99,16 +113,16 @@
 
 (defn fuse
   "Run `parallel` over `provider-specs` and join the successful texts into one
-   newline-separated answer.
+   newline-separated answer. A provider that succeeded without a text (nil or
+   blank, a tool call for example) keeps its result but adds nothing.
 
-   Returns {:status (:ok if any provider succeeded, else :error)
-            :answer joined text, or nil if every provider failed
-            :texts vector of successful texts, in input-spec order
+   Returns {:status (:ok if any provider gave a text, else :error)
+            :answer joined text, or nil if no provider gave one
+            :texts vector of those texts, in input-spec order
             :results every provider-call result, in input-spec order}."
   [provider-specs prompt]
   (let [results (parallel provider-specs prompt)
-        successes (filter ok-result? results)
-        texts (vec (map :text successes))]
+        texts (vec (keep text-of results))]
     {:status (if (seq texts) :ok :error)
      :answer (join-lines texts)
      :texts texts
