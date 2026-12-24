@@ -360,6 +360,15 @@
                        (thrown #(http/error-body (http/request! {:method :get :url (url port "/") :as :stream})))))
         (finally (stop!))))))
 
+(deftest one-shot-body?-finds-an-input-stream
+  (let [in (http/stream-body "x") path (java.nio.file.Path/of "deps.edn" (into-array String []))]
+    (is (http/one-shot-body? {:body in}))
+    (is (http/one-shot-body? {:multipart [{:name "a" :content "x"} {:name "b" :content in}]}))
+    (doseq [content [nil "x" (byte-array 1) (java.io.File. "deps.edn") path]]
+      (is (not (http/one-shot-body? {:body content})))
+      (is (not (http/one-shot-body? {:multipart [{:name "a" :content content}]}))))
+    (is (not (http/one-shot-body? {})))))
+
 (deftest request-fn?-accepts-fns-and-vars-only
   (is (http/request-fn? http/request!))
   (is (http/request-fn? #'http/request!))

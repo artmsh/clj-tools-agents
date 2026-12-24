@@ -32,11 +32,10 @@
    or the reducing fn after `close!`, also none that was already read, and
    the outcome is `:cancelled` whatever would have come next. `close!`
    before the reduce starts makes the reduce return `init` untouched. There
-   is no read-idle timeout:
-   a client's `:timeout-ms` bounds only what happens inside `:open!`, the
-   wait for the response headers and the body of a non-2xx answer, never the
-   body of the stream, so a stalled server blocks the read
-   until someone calls `close!` (e.g. from a watchdog thread).
+   is no read-idle timeout: a client's `:timeout-ms` bounds only what happens
+   inside `:open!`, the wait for the response headers and the body of a
+   non-2xx answer, never the body of the stream, so a stalled server blocks
+   the read until someone calls `close!` (e.g. from a watchdog thread).
 
    TRUNCATION IS THE CALLER'S CONCERN. A stream that hits EOF without a
    terminal event reduces normally, exactly like a complete one; the SSE

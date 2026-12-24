@@ -237,6 +237,15 @@
    (into-array java.net.http.HttpRequest$BodyPublisher
                (map publisher (multipart-chunks parts boundary)))))
 
+(defn one-shot-body?
+  "Can the body of this `request!` map be sent only once? True when :body, or
+   the :content of a :multipart part, is an InputStream: a second attempt
+   would send what the first one left of it, usually nothing, and may get a
+   success for it. A client must not send such a request again, neither as a
+   retry nor after a 401. A String, byte[], File or Path can be sent again."
+  [{:keys [body multipart]}]
+  (boolean (some #(instance? java.io.InputStream %) (cons body (map :content multipart)))))
+
 (def default-timeout-ms
   "Default `:timeout-ms`: 600 s, openai-python's and anthropic-sdk-python's
    `DEFAULT_TIMEOUT = httpx.Timeout(timeout=600, connect=5.0)`."
@@ -424,7 +433,10 @@
      :headers     optional map of name -> value (a vector value sends the
                   header once per element; nil values are skipped)
      :body        nil | String (UTF-8) | byte[] | java.io.File |
-                  java.nio.file.Path | java.io.InputStream
+                  java.nio.file.Path | java.io.InputStream. An
+                  InputStream, also in a part of :multipart, can be sent
+                  once (`one-shot-body?`): pass one of the others to a
+                  client that is to retry
      :multipart   parts for `multipart-chunks`, instead of :body. Sets
                   `content-type: multipart/form-data; boundary=...` unless
                   :headers already has a content-type
