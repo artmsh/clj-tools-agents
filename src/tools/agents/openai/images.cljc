@@ -102,6 +102,14 @@
       (not (and (map? file) (:content-type file)))
       (assoc :content-type (guess-content-type (or (:filename p) (content-name (:content p))))))))
 
+(defn- check-local-files!
+  "parts, when every File or Path in them can be read."
+  [fn-name parts]
+  (doseq [{:keys [content] part-name :name} parts]
+    (when-let [problem (files/local-file-problem content)]
+      (invalid! fn-name (str part-name ": " problem))))
+  parts)
+
 (defn- image-parts
   "openai-python `extract_files(paths=[[\"image\"], [\"image\", \"<array>\"]])`
    with array_format brackets (`_utils/_utils.py` `_extract_items`): a single
@@ -184,12 +192,13 @@
                \"output_compression\" \"response_format\" \"user\" ...
 
    Returns the `ImagesResponse`. \"stream\" true throws
-   :tools.agents.openai/streaming-unsupported and a missing/unsupported file
-   :tools.agents.openai/invalid-request, both before any I/O."
+   :tools.agents.openai/streaming-unsupported and a file that is missing,
+   unsupported, not there or not readable
+   :tools.agents.openai/invalid-request, both before any request."
   [client request]
   (reject-stream! "images-edit" request)
   (send! client "images-edit"
-         {:method :post :path "/images/edits" :multipart (edit-parts "images-edit" request)}))
+         {:method :post :path "/images/edits" :multipart (check-local-files! "images-edit" (edit-parts "images-edit" request))}))
 
 (defn images-create-variation
   "POST {base-url}/images/variations (multipart/form-data) — the analogue of
@@ -202,14 +211,17 @@
   (send! client "images-create-variation"
          {:method    :post
           :path      "/images/variations"
-          :multipart (variation-parts "images-create-variation" request)}))
+          :multipart (check-local-files! "images-create-variation" (variation-parts "images-create-variation" request))}))
 
 (defn image-bytes
   "Decode one `ImagesResponse` \"data\" item's \"b64_json\" to a byte[]
    (standard Base64). Returns nil for an item without \"b64_json\", i.e. a
    \"url\" item (dall-e models' default `response_format`), which the caller
    fetches itself before the URL expires. All images of a response:
-   `(keep image-bytes (get response \"data\"))`."
+   `(keep image-bytes (get response \"data\"))`. A \"b64_json\" that is not
+   strict base64 throws :tools.agents.openai/invalid-response."
   ^bytes [item]
-  (when-let [s (get item "b64_json")]
-    (.decode (java.util.Base64/getDecoder) ^String s)))
+  (when-some [s (get item "b64_json")]
+    (or (oai/decode-base64 s)
+        (throw (ex-info (str ns-prefix "image-bytes: \"b64_json\" is not base64")
+                        {:type :tools.agents.openai/invalid-response :status nil :body nil})))))

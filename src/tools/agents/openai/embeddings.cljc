@@ -15,18 +15,32 @@
        is returned untouched; an explicit \"base64\" yields base64 strings."
   (:require [tools.agents.openai :as oai]))
 
+(defn- invalid-response! [msg]
+  (throw (ex-info msg {:type :tools.agents.openai/invalid-response :status nil :body nil})))
+
+(defn- float32s
+  "The doubles of a base64 String of little-endian float32 values, or nil when
+   s is not strict base64 or its bytes are not whole float32 values."
+  [s]
+  (let [bs (oai/decode-base64 s)]
+    (when (and bs (zero? (rem (alength bs) 4)))
+      (let [buf (.order (java.nio.ByteBuffer/wrap bs) java.nio.ByteOrder/LITTLE_ENDIAN)
+            n   (quot (alength bs) 4)]
+        (loop [i 0 acc (transient [])]
+          (if (< i n)
+            (recur (inc i) (conj! acc (double (.getFloat buf (int (* 4 i))))))
+            (persistent! acc)))))))
+
 (defn decode-embedding-base64
   "Decode a base64 string of little-endian IEEE-754 float32 values into a
    vector of doubles — numpy `frombuffer(b64decode(s), dtype=\"float32\")`.
-   Trailing bytes that do not form a whole float32 are ignored."
+   Anything that is not strict base64 (padding included) of whole float32
+   values throws :tools.agents.openai/invalid-response, as numpy and
+   b64decode raise."
   [s]
-  (let [bytes (.decode (java.util.Base64/getDecoder) ^String s)
-        buf   (.order (java.nio.ByteBuffer/wrap bytes) java.nio.ByteOrder/LITTLE_ENDIAN)
-        n     (quot (alength bytes) 4)]
-    (loop [i 0 acc (transient [])]
-      (if (< i n)
-        (recur (inc i) (conj! acc (double (.getFloat buf (int (* 4 i))))))
-        (persistent! acc)))))
+  (or (float32s s)
+      (invalid-response! (str "tools.agents.openai.embeddings/decode-embedding-base64: "
+                              "not the base64 of whole float32 values"))))
 
 (defn- format-given? [request]
   (or (contains? request "encoding_format") (contains? request :encoding_format)))
@@ -45,22 +59,28 @@
    `encoding_format` the response is returned as-is. Otherwise empty or
    missing \"data\" throws `:tools.agents.openai/invalid-response` (the SDK's
    `ValueError(\"No embedding data received\")`), and each string
-   \"embedding\" is decoded via `decode-embedding-base64`; non-string entries
-   pass through (gateways that ignore `encoding_format`)."
+   \"embedding\" is decoded via `decode-embedding-base64`; one that is
+   already an array passes through (gateways that ignore `encoding_format`).
+   Any other entry throws `:tools.agents.openai/invalid-response` with its
+   position."
   [request response]
   (if (format-given? request)
     response
     (let [data (get response "data")]
       (when (or (not (sequential? data)) (empty? data))
-        (throw (ex-info "tools.agents.openai/embeddings-create: No embedding data received"
-                        {:type :tools.agents.openai/invalid-response :status nil :body nil})))
+        (invalid-response! "tools.agents.openai/embeddings-create: No embedding data received"))
       (assoc response "data"
-             (mapv (fn [item]
+             (vec (map-indexed
+                   (fn [i item]
                      (let [e (when (map? item) (get item "embedding"))]
-                       (if (string? e)
-                         (assoc item "embedding" (decode-embedding-base64 e))
-                         item)))
-                   data)))))
+                       (if (sequential? e)
+                         item
+                         (assoc item "embedding"
+                                (or (float32s e)
+                                    (invalid-response!
+                                     (str "tools.agents.openai/embeddings-create: \"data\" entry " i
+                                          " has no embedding, neither an array nor the base64 of float32 values")))))))
+                   data))))))
 
 (defn embeddings-create
   "POST {base-url}/embeddings — the analogue of

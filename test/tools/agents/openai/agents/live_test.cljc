@@ -419,6 +419,8 @@
 
 (def ^:private no-sleep {:interval-ms 1 :sleep-fn (fn [_] nil)})
 
+;; With an injected clock the request is still real, and its timeout is what is
+;; left of the deadline: the tests below leave tens of seconds, never a few ms.
 (defn- poll-thrown [client opts]
   (try (agents/poll-root-turn client "sess_1" opts) nil
        (catch Exception e (ex-data e))))
@@ -489,14 +491,14 @@
     (fn [client hits]
       (let [clock  (atom 0)
             sleeps (atom [])
-            data   (poll-thrown client {:interval-ms 100 :timeout-ms 250
+            data   (poll-thrown client {:interval-ms 100000 :timeout-ms 250000
                                         :sleep-fn (fn [ms] (swap! sleeps conj ms) (swap! clock + ms))
                                         :now-fn   #(deref clock)})]
         (is (= :tools.agents.openai/poll-timeout (:type data)))
         (is (= "in_progress" (get-in data [:turn "status"])))
-        (is (= 250 (:timeout-ms data)))
-        (is (= [100 100 100] @sleeps))
-        (is (= 4 @hits))))))
+        (is (= 250000 (:timeout-ms data)))
+        (is (= [100000 100000 50000] @sleeps) "the last sleep is cut to what is left")
+        (is (= 3 @hits))))))
 
 (deftest poll-root-turn-timeout-defaults-to-the-client-and-nil-is-none
   (with-turns-server [[(canned-turn "turn_1" "in_progress" nil)]]
@@ -504,23 +506,24 @@
       (let [clock (atom 0)
             opts  {:interval-ms 100000 :sleep-fn #(swap! clock + %) :now-fn #(deref clock)}]
         (is (= 600000 (:timeout-ms (poll-thrown client opts))))
-        (is (= 5000 (:timeout-ms (poll-thrown (assoc client :timeout-ms 5000) opts))))
+        (is (= 50000 (:timeout-ms (poll-thrown (assoc client :timeout-ms 50000) opts))))
         (is (= 600000 (:timeout-ms (poll-thrown (dissoc client :timeout-ms) opts))) "a client map without the key")
         (testing ":timeout-ms nil keeps polling past the client's deadline"
           (let [n    (atom 0)
                 stop (fn [_] (when (> (swap! n inc) 10) (throw (ex-info "stop" {:type ::stopped}))))]
-            (is (= ::stopped (:type (poll-thrown (assoc client :timeout-ms 5000)
+            (is (= ::stopped (:type (poll-thrown (assoc client :timeout-ms 50000)
                                                  (assoc opts :timeout-ms nil
                                                              :sleep-fn #(do (stop %) (swap! clock + %)))))))))))))
 
 (deftest poll-root-turn-after-with-no-newer-turn-times-out-with-nil-turn
   (with-turns-server [[(canned-turn "turn_1" "completed" nil)]]
-    (fn [client _]
+    (fn [client hits]
       (let [clock (atom 0)
-            data  (poll-thrown client {:after "turn_1" :interval-ms 10 :timeout-ms 20
+            data  (poll-thrown client {:after "turn_1" :interval-ms 70000 :timeout-ms 140000
                                        :sleep-fn #(swap! clock + %) :now-fn #(deref clock)})]
         (is (= :tools.agents.openai/poll-timeout (:type data)))
-        (is (nil? (:turn data)))))))
+        (is (nil? (:turn data)))
+        (is (= 2 @hits) "both requests were answered")))))
 
 ;; ---------------------------------------------------------------------------
 ;; environments-retrieve
@@ -739,7 +742,7 @@
     (try
       (let [client (oai/client {:api-key "k" :base-url (base-url port)})
             clock  (atom 0)
-            e (try (ex-task/run-example client {:interval-ms 10 :timeout-ms 30
+            e (try (ex-task/run-example client {:interval-ms 60000 :timeout-ms 180000
                                                 :sleep-fn #(swap! clock + %) :now-fn #(deref clock)})
                    nil (catch Exception e e))]
         (is (some? e))

@@ -108,6 +108,14 @@
     (is (= [[0 1] [(unchecked-byte 0xff)]]
            (mapv vec (keep images/image-bytes [{"b64_json" "AAE="} {"url" "u"} {"b64_json" "/w=="}]))))))
 
+(deftest image-bytes-refuses-what-is-not-base64
+  (doseq [s ["***" "a" "AAE" "AAE=\n" 42 []]]
+    (testing (pr-str s)
+      (is (= :tools.agents.openai/invalid-response
+             (:type (ex-data (thrown #(images/image-bytes {"b64_json" s}))))))))
+  (is (nil? (images/image-bytes {"b64_json" nil "url" "u"})))
+  (is (= [] (vec (images/image-bytes {"b64_json" ""})))))
+
 ;; ---------------------------------------------------------------------------
 ;; Mock server
 ;; ---------------------------------------------------------------------------
