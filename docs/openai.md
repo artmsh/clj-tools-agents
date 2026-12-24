@@ -723,7 +723,9 @@ public function, so there is exactly one copy of the retry loop:
 
 - Headers (`Authorization`, `OpenAI-Organization`/`OpenAI-Project`,
   `content-type: application/json` unless multipart, then `:headers`) are
-  rebuilt before every attempt.
+  rebuilt before every attempt. A header of yours replaces the default of the
+  same name in any letter case, `nil` leaves it out, and a vector is sent as
+  one header per element.
 - `:as :json` decodes a 2xx body; an empty 2xx body returns `nil` (since #41
   for every method; before it, openai's own POST methods threw
   `json-parse-error` on an empty body, agents returned `nil`). `:string`

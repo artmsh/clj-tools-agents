@@ -161,7 +161,8 @@
    with an empty body returns nil.
 
    opts (optional): :query (params map), :as (`request!`'s :json/:string/
-   :bytes), :headers (merged over the beta header)."
+   :bytes), :headers (extra ones; an openai-beta is joined with
+   the flag this API needs, see `tools.agents.openai/merge-headers`)."
   ([client fn-name method path body-value]
    (send-request! client fn-name method path body-value nil))
   ([client fn-name method path body-value {:keys [query as headers]}]
@@ -170,7 +171,7 @@
                  (cond-> {:method  method
                           :path    path
                           :body    body-value
-                          :headers (merge {"openai-beta" beta-header} headers)}
+                          :headers (oai/merge-headers {"openai-beta" beta-header} headers)}
                    query (assoc :query query)
                    as    (assoc :as as)))))
 
