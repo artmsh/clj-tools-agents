@@ -111,15 +111,18 @@
    nil values and values that render as \"\" are dropped, as in the SDK.
    Keys and keyword values render via `name`."
   [params]
-  (letfn [(item [k v]
-            (cond
-              (map? v)        (mapcat (fn [[sk sv]] (item (str k "[" (param-name sk) "]") sv)) v)
-              (sequential? v) (mapcat #(item (str k "[]") %) v)
-              :else           (let [s (cond (nil? v) ""
-                                            (or (keyword? v) (symbol? v)) (name v)
-                                            :else (str v))]
-                                (if (= "" s) [] [[k s]]))))]
-    (vec (mapcat (fn [[k v]] (item (param-name k) v)) params))))
+  ;; A list of the pairs still to do, not recursion: the stack of a thread of
+  ;; Babashka does not hold the 1,000 levels JSON may have.
+  (loop [todo (apply list (map (fn [[k v]] [(param-name k) v]) params)) pairs []]
+    (if-let [[k v] (first todo)]
+      (cond
+        (map? v)        (recur (into (rest todo) (reverse (map (fn [[sk sv]] [(str k "[" (param-name sk) "]") sv]) v))) pairs)
+        (sequential? v) (recur (into (rest todo) (reverse (map (fn [x] [(str k "[]") x]) v))) pairs)
+        :else           (let [s (cond (nil? v) ""
+                                      (or (keyword? v) (symbol? v)) (name v)
+                                      :else (str v))]
+                          (recur (rest todo) (if (= "" s) pairs (conj pairs [k s])))))
+      pairs)))
 
 (defn encode-params
   "URL-encoded query string for `params` (no leading `?`), bracket-nested as
