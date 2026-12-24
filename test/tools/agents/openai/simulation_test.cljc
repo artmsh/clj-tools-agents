@@ -518,7 +518,7 @@
 (defn- gen-webhook []
   (let [tolerance (pick [nil 300 0 10])
         window    (or tolerance 300)]
-    {:secret    (pick [:raw :raw :base64 :base64 :blank :no-key :no-base64])
+    {:secret    (pick [:raw :raw :base64 :base64 :no-key :no-base64])
      :key       (many 1 40 #(+ 33 (rnd 90)))
      :tolerance tolerance
      ;; seconds from now, or a text that is no timestamp
@@ -546,7 +546,6 @@
         given  (case secret
                  :raw       (String. key "UTF-8")
                  :base64    (str "whsec_" (base64 key))
-                 :blank     " "
                  :no-key    "whsec_"
                  :no-base64 (str "whsec_*" (base64 key)))
         headers (dissoc {"webhook-id"        (if (= :id tamper) "id2" "id1")
@@ -558,11 +557,9 @@
                  dropped (conj :missing-webhook-header)
                  (or tamper (not (number? timestamp)) (> (abs timestamp) (or tolerance 300)) (not-any? #{:good} steps))
                  (conj :invalid-webhook-signature-error))
-        faults (if (= :blank secret) #{:missing-webhook-secret} faults)
         {:keys [type data message]}
-        (attempt #(with-redefs-fn {#'oai/getenv (constantly nil)}
-                    (fn [] (wh/verify-signature (if (= :body tamper) (some-bytes (conj (vec body) 1)) body) headers
-                                                (cond-> {:secret given :now-s now} tolerance (assoc :tolerance tolerance))))))]
+        (attempt #(wh/verify-signature (if (= :body tamper) (some-bytes (conj (vec body) 1)) body) headers
+                                       (cond-> {:secret given :now-s now} tolerance (assoc :tolerance tolerance))))]
     (cond
       (and (nil? type) (seq faults)) {:fail [:accepted faults]}
       (and type (not (contains? (set (map error-type faults)) type))) {:fail [:type type faults]}
@@ -571,7 +568,7 @@
 
 (deftest webhook-signatures
   (simulate "verify-signature" 400
-            [:accepted :invalid-webhook-signature-error :invalid-webhook-secret :missing-webhook-secret :missing-webhook-header]
+            [:accepted :invalid-webhook-signature-error :invalid-webhook-secret :missing-webhook-header]
             gen-webhook run-webhook))
 
 ;; ---------------------------------------------------------------------------

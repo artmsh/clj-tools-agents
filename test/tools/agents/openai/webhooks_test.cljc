@@ -205,7 +205,8 @@
   (is (= "explicit" (wh/resolve-webhook-secret {:secret "explicit"} (constantly "env"))))
   (testing "a blank secret counts as not given"
     (is (= "env" (wh/resolve-webhook-secret {:secret "  " :client {:webhook-secret "\t"}} (constantly "env"))))
-    (is (not (contains? (oai/client {:api-key "k" :webhook-secret "  "}) :webhook-secret)))
+    (with-redefs-fn {#'oai/getenv (constantly nil)}
+      #(is (not (contains? (oai/client {:api-key "k" :webhook-secret "  "}) :webhook-secret))))
     (is (= "env" (wh/resolve-webhook-secret {:secret ""} (constantly "env"))))
     (is (= "env" (wh/resolve-webhook-secret {:client {:webhook-secret ""}} (constantly "env"))))
     (is (= "from-client" (wh/resolve-webhook-secret {:secret "" :client {:webhook-secret "from-client"}} (constantly "env"))))
