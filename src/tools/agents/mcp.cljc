@@ -305,6 +305,25 @@
   (let [message (ex-message e)]
     (if (str/blank? message) (.getName (class e)) message)))
 
+(defn ^:no-doc uninterrupted
+  "The value of f, run on a thread of its own and waited for whatever happens:
+   an interruption of the calling thread, before or meanwhile, neither ends
+   the wait nor reaches f, and is there again (as the thread's flag) when this
+   returns or throws. For work that has to be done completely, such as ending
+   a process. Public for the transports only."
+  [f]
+  (let [done (promise)]
+    (doto (Thread. (fn [] (deliver done (try [(f) nil] (catch Throwable t [nil t])))))
+      (.setDaemon true)
+      (.start))
+    (loop [interrupted? false]
+      (let [[value error] (try @done (catch InterruptedException _ [::again nil]))]
+        (if (= ::again value)
+          (recur true)
+          (do
+            (when interrupted? (.interrupt (Thread/currentThread)))
+            (if error (throw error) value)))))))
+
 (defn error-ex->response
   "Turn anything a handler threw into a JSON-RPC error response. A
    `error!`-thrown protocol error keeps its code and data; anything else is

@@ -634,10 +634,17 @@
                        (.getHost uri))
           "is not an absolute http(s) URL with a host"))))
 
+(defn- computed-header?
+  "Is n, in any letter case, one of the headers `request-headers` makes?"
+  [n]
+  (let [n (str/lower-case n)]
+    (or (contains? #{"mcp-method" "mcp-name" "mcp-protocol-version" "content-type" "accept"} n)
+        (str/starts-with? n "mcp-param-"))))
+
 (defn- validate-headers-option!
-  "Refuses a header that cannot be sent, before one is. Its value may be a
-   credential, and a name that is none may be a misplaced one: neither is
-   shown."
+  "Refuses a header that cannot be sent, or that this transport computes,
+   before one is. Its value may be a credential, and a name that is none may
+   be a misplaced one: neither is shown."
   [headers]
   (when-not (or (nil? headers) (map? headers))
     (invalid-option! :headers ":headers must be a map"))
@@ -648,7 +655,15 @@
     (doseq [v (if (sequential? v) v [v])
             :when (some? v)]
       (when-let [problem (validate/header-value-problem (str v))]
-        (invalid-option! :headers (str "the header " n " " problem))))))
+        (invalid-option! :headers (str "the header " n " " problem))))
+    (when (computed-header? n)
+      (invalid-option! :headers (str "the header " n " follows from the message and cannot be given")))))
+
+(defn- one-header-per-name
+  "A caller's :headers with lower-case names, so that no header goes out
+   twice for being written in two ways."
+  [headers]
+  (into {} (map (fn [[k v]] [(str/lower-case (if (or (keyword? k) (symbol? k)) (name k) (str k))) v])) headers))
 
 (defn- typed-failure
   "What a caller gets for what a POST threw."
@@ -703,32 +718,55 @@
 ;; An exchange is an atom that is also its own lock:
 ;;   :id          the id of its request
 ;;   :cancelled?  its :send! is to return nil
-;;   :thread      the thread that is in a call only an interruption ends: the
-;;                wait for the headers, or for a body that is read whole
+;;   :outcome     a promise of [:value v], [:error e] or [:cancelled] for the
+;;                POST up to the point where a body is read whole or a stream
+;;                begins
+;;   :thread      the thread of its own on which that runs. Only an
+;;                interruption ends it, and the caller's thread is not the one
+;;                to interrupt: a second interruption, which came from somebody
+;;                else, could not be told from ours
 ;;   :stream      the SSE body that is being read, which close! ends
 ;; ---------------------------------------------------------------------------
 
+(defn- new-exchange [id] (atom {:id id :outcome (promise)}))
+
 (defn- cancel-exchange! [exchange]
   (locking exchange
-    (let [{:keys [thread stream]} (swap! exchange assoc :cancelled? true)]
+    (let [{:keys [thread stream outcome]} (swap! exchange assoc :cancelled? true)]
+      (deliver outcome [:cancelled])
       (when thread (.interrupt ^Thread thread))
       (when stream (stream/close! stream)))))
 
+(defn- discard!
+  "Closes the body of a response that nobody will read."
+  [{:keys [body]}]
+  (when (instance? java.io.InputStream body)
+    (try (.close ^java.io.InputStream body) (catch java.io.IOException _ nil))))
+
 (defn- interruptible
-  "[:value (f)], or [:cancelled v] when the exchange was cancelled before f
-   returned; v is what f returned all the same, or nil. The interruption that
-   cancels it does not outlive this call."
+  "What came first: [:value (f)], [:error e] that f threw, or [:cancelled]. f
+   runs on a thread of its own with the bindings of this one. An interruption
+   of the caller ends f and is thrown."
   [exchange f]
-  (locking exchange (swap! exchange assoc :thread (Thread/currentThread)))
-  (let [[value error] (if (:cancelled? @exchange)
-                        [nil nil]
-                        (try [(f) nil] (catch Throwable t [nil t])))]
+  (let [f (bound-fn* f)
+        {:keys [outcome]} @exchange
+        thread (Thread. (fn []
+                          (let [result (try [:value (f)] (catch Throwable t [:error t]))]
+                            ;; too late when it was cancelled or its caller is gone
+                            (when-not (deliver outcome result)
+                              (discard! (second result))))))]
+    (.setDaemon thread true)
     (locking exchange
-      (swap! exchange dissoc :thread)
-      (cond
-        (:cancelled? @exchange) (do (Thread/interrupted) [:cancelled value])
-        error (throw error)
-        :else [:value value]))))
+      (when-not (:cancelled? @exchange)
+        (swap! exchange assoc :thread thread)
+        (.start thread)))
+    (try
+      @outcome
+      (catch InterruptedException e
+        (cancel-exchange! exchange)
+        ;; f may have been quicker, and nobody takes what it made
+        (let [[how value] (mcp/uninterrupted #(deref outcome))] (when (= :value how) (discard! value)))
+        (throw e)))))
 
 (defn- content-type [resp]
   (let [c (get (:headers resp) "content-type")]
@@ -737,6 +775,19 @@
 (defn- event-stream? [resp] (str/includes? (content-type resp) "text/event-stream"))
 
 (defn- two-xx? [resp] (<= 200 (:status resp) 299))
+
+(defn- send-again-once
+  "send-http, which tries once more when the connection failed before there
+   was a response. For a cancellation: it goes out just when the connection of
+   the cancelled request is being closed, and the JDK's client may pick that
+   one for it. Sending it twice does no harm."
+  [send-http]
+  (fn [request]
+    (try (send-http request)
+         (catch java.io.IOException e
+           (if (or (http/timeout-exception? e) (http/interruption e))
+             (throw e)
+             (send-http request))))))
 
 (defn- post!
   "One exchange up to the point where a body is read whole, or an SSE answer
@@ -870,7 +921,10 @@
 
    `url` is an absolute http(s) URL without user information; send a
    credential in `:headers` (name -> value). Both are checked here:
-   ::error/invalid-options names the option, never its value.
+   ::error/invalid-options names the option, never its value. The headers that
+   follow from the message (`Content-Type`, `Accept`, `MCP-Protocol-Version`,
+   `Mcp-Method`, `Mcp-Name`, `Mcp-Param-*`) cannot be given. Names are compared
+   in any letter case; a vector is one header per element, nil none.
 
    AN SSE ANSWER IS READ LIVE (tools.agents.stream): each notification is
    handed to `:on-notification` the moment its event arrives, not when the
@@ -883,9 +937,12 @@
      - `:send!` of `notifications/cancelled` ends the exchange of the
        request it names, then POSTs the notification, so `client/cancel!`
        ends a listen on HTTP as it does on stdio;
-     - `:close!` ends every exchange of this transport.
-   The wait for the headers is ended by an interruption of the waiting
-   thread, which an injected `:http` has to let through.
+     - `:close!` ends every exchange of this transport, for good: a `:send!`
+       after it throws ::error/transport.
+   A POST runs on a thread of its own, with the caller's bindings. To cancel
+   it, that thread is interrupted; an injected `:http` has to let that
+   through, or its connection stays open until it returns. A cancellation that
+   is lost because its connection failed is posted once more.
 
    TOOLS WITH `x-mcp-header` ANNOTATIONS. The transport remembers the annotated
    tools of every `tools/list` it carries and sends the `Mcp-Param-*` headers
@@ -907,7 +964,8 @@
      ::error/json-parse          a 2xx body that is not JSON
      ::error/protocol-violation  a message that is no answer to this request
      ::error/invalid-options     a request that cannot be built
-   An InterruptedException reaches the caller as it is.
+   An interrupted `:send!` throws InterruptedException, with the thread's flag
+   cleared. A cancellation never hides an interruption by somebody else.
 
    TIMEOUTS: `:timeout-ms` (default 600000) and `:connect-timeout-ms`
    (default 5000), the provider clients' SDK defaults; nil disables either.
@@ -943,22 +1001,30 @@
          codec (mcp/codec-of opts)
          timeouts (http/timeout-opts opts)
          tools (atom {})
-         in-flight (atom #{})
-         cancel-where (fn [pred] (run! cancel-exchange! (filter #(pred (:id @%)) @in-flight)))
+         headers (one-header-per-name headers)
+         exchanges (atom {:closed? false :in-flight #{}})
+         cancel-where (fn [pred] (run! cancel-exchange! (filter #(pred (:id @%)) (:in-flight @exchanges))))
+         begin! (fn [msg]
+                  (let [exchange (new-exchange (get msg "id"))
+                        {:keys [closed?]} (swap! exchanges #(if (:closed? %) % (update % :in-flight conj exchange)))]
+                    (when closed? (throw (transport-error "the transport is closed" {:request msg})))
+                    exchange))
          exchange! (fn [msg req-headers exchange]
                      (let [request (merge timeouts {:method :post :url url :headers req-headers
                                                     :body ((:write codec) msg) :as :stream})
-                           [how resp] (try
-                                        (interruptible exchange #(post! send-http request (not (mcp/request? msg))))
-                                        (catch Throwable e (throw (typed-failure msg e))))
-                           body (:body resp)
+                           send-http (if (= "notifications/cancelled" (get msg "method")) (send-again-once send-http) send-http)
+                           [how resp] (interruptible exchange #(post! send-http request (not (mcp/request? msg))))
+                           body (when (= :value how) (:body resp))
                            reading {:read-message (:read codec) :on-notification on-notification :exchange exchange}]
                        (cond
-                         (= :cancelled how) (do (when (instance? java.io.InputStream body) (.close ^java.io.InputStream body)) nil)
+                         (= :cancelled how) nil
+                         (= :error how) (throw (typed-failure msg resp))
                          (string? body) (read-whole-answer msg resp reading)
                          :else (read-sse-response! msg resp reading))))]
      {:url url
-      :close! (fn [] (cancel-where (constantly true)))
+      :close! (fn []
+                (swap! exchanges assoc :closed? true)
+                (cancel-where (constantly true)))
       :send!
       (fn [msg]
         (when (= "notifications/cancelled" (get msg "method"))
@@ -966,14 +1032,17 @@
           (let [target (get-in msg ["params" "requestId"])]
             (cancel-where #(and (some? %) (= target %)))))
         (let [tool (tool-for-call! msg tools-by-name tools)
-              exchange (atom {:id (get msg "id")})]
-          (swap! in-flight conj exchange)
+              exchange (begin! msg)]
           (try
             (let [answer (exchange! msg (merge (request-headers msg tool) headers) exchange)]
               (if (= "tools/list" (get msg "method"))
                 (learn-tools! answer tools on-rejected-tool)
                 answer))
-            (finally (swap! in-flight disj exchange)))))})))
+            (catch InterruptedException e
+              ;; the JDK sets the flag as well when it ends a read
+              (Thread/interrupted)
+              (throw e))
+            (finally (swap! exchanges update :in-flight disj exchange)))))})))
 
 ;; ---------------------------------------------------------------------------
 ;; Host adapter — com.sun.net.httpserver on the JVM, httpkit under bb
@@ -991,8 +1060,10 @@
        :body (mcp/write-json (mcp/error-response nil mcp/internal-error (mcp/throwable-text e)))})))
 
 (def default-max-body-bytes
-  "Default `:max-body-bytes` of `serve!`: 64 MiB."
-  67108864)
+  "Default `:max-body-bytes` of `serve!`: 4 MiB. Not more, because httpkit
+   reserves the announced length of a body, up to twice this, before a byte of
+   it has arrived."
+  4194304)
 
 (defn- validate-max-body-bytes! [n]
   (when-not (and (pos-int? n) (<= n Integer/MAX_VALUE))
@@ -1028,21 +1099,27 @@
           nil)))
     ""))
 
+(defn- cheap-threads?
+  "Does a virtual thread that waits cost next to nothing here? Before JDK 24
+   one that waits inside synchronized code, as the JDK's HTTP server does when
+   it reads, holds on to its carrier, of which there is one per processor."
+  []
+  (<= 24 (or (some-> (System/getProperty "java.specification.version") parse-long) 0)))
+
 (defn- handler-executor
-  "One virtual thread per request, so that a slow handler or client costs
-   next to nothing and no number of them keeps the others waiting. A JDK
-   before 21 has none (hence the reflection): 200 threads at most there."
+  "One virtual thread per request, so that no number of slow handlers or
+   clients keeps the others waiting. Where such threads are not cheap (or do
+   not exist, hence the reflection): 200 platform threads at most."
   ^java.util.concurrent.ExecutorService []
-  (try
+  (if (cheap-threads?)
     (.invoke (.getMethod java.util.concurrent.Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
              nil (object-array 0))
-    (catch NoSuchMethodException _
-      (doto (java.util.concurrent.ThreadPoolExecutor.
-             200 200 60 java.util.concurrent.TimeUnit/SECONDS
-             (java.util.concurrent.LinkedBlockingQueue.)
-             (reify java.util.concurrent.ThreadFactory
-               (newThread [_ r] (doto (Thread. ^Runnable r) (.setDaemon true)))))
-        (.allowCoreThreadTimeOut true)))))
+    (doto (java.util.concurrent.ThreadPoolExecutor.
+           200 200 60 java.util.concurrent.TimeUnit/SECONDS
+           (java.util.concurrent.LinkedBlockingQueue.)
+           (reify java.util.concurrent.ThreadFactory
+             (newThread [_ r] (doto (Thread. ^Runnable r) (.setDaemon true)))))
+      (.allowCoreThreadTimeOut true))))
 
 (defn serve!
   "Bind an HTTP endpoint and host `handle-http` on it. Zero external
@@ -1056,14 +1133,20 @@
    :server <the runtime's server object> :stop! (fn [])}.
 
    HANDLERS RUN IN PARALLEL, each request on a virtual thread of its own (on
-   a JDK before 21: at most 200 threads), so state they share has to be an
-   atom or the like. `:stop!` interrupts the ones that still run, returns
-   once the port is released, and may be called again.
+   a JDK before 24: at most 200 platform threads, so that 200 slow clients or
+   handlers keep others waiting), so state they share has to be an atom or the
+   like. `:stop!` interrupts the ones that still run, returns once the port is
+   released, and may be called again. An interruption of its thread does not
+   cut it short; the thread's flag is set when it returns.
 
-   `:max-body-bytes` (default 64 MiB) limits a request body; a longer one is
+   `:max-body-bytes` (default 4 MiB) limits a request body; a longer one is
    answered with 413 and a JSON-RPC error, and no handler runs. More than
    twice the limit is not read: Babashka's httpkit answers it with a 413 in
-   plain text, the JDK's server closes the connection after its answer.
+   plain text, the JDK's server closes the connection after its answer. On
+   Babashka each connection that announces a body takes the memory for all of
+   it at once, up to twice the limit (8 MiB by default), and a heap that is
+   full ends the server: put one that strangers can reach behind a proxy. It
+   also refuses more than about 8 kB of headers, with a plain-text 431.
 
    `:path` defaults to \"/mcp\"; other paths answer 404. The JDK
    prefix-matches it (\"/mcp/x\" is still served), httpkit is matched
@@ -1096,7 +1179,7 @@
                              :body (or body "")})))
                       {:ip host :port port :legacy-return-value? false
                        :worker-pool executor :max-body (double-limit max-body-bytes)})
-              stop (delay @(hk/server-stop! server) (.shutdownNow executor) nil)]
+              stop (delay (mcp/uninterrupted #(try @(hk/server-stop! server) nil (finally (.shutdownNow executor)))))]
           {:port (hk/server-port server)
            :server server
            :stop! (fn [] @stop)})
@@ -1104,7 +1187,7 @@
         #_{:clj-kondo/ignore [:redundant-let]}
         (let [server (com.sun.net.httpserver.HttpServer/create
                       (java.net.InetSocketAddress. ^String host (int port)) 0)
-              stop (delay (.stop server 0) (.shutdownNow executor) nil)]
+              stop (delay (mcp/uninterrupted #(try (.stop server 0) nil (finally (.shutdownNow executor)))))]
           (.createContext
            server ^String path
            (reify com.sun.net.httpserver.HttpHandler
