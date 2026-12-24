@@ -128,7 +128,7 @@
 
 (deftest retry-after-decides-the-pause ; ANT-36
   (doseq [[value ok?] {"7" #(== 7 %) "0" #(== 0 %) "0.5" #(== 0.5 %) "60" #(== 60 %) "61" #(== 60 %) "86400" #(== 60 %)
-                       "1e1" #(== 10 %) "1e400" #(== 60 %) ".5" #(== 0.5 %) "7." #(== 7 %) ["3" "9"] #(== 3 %)
+                       "1e1" #(== 10 %) "1e400" #(== 60 %) ".5" #(== 0.5 %) "7." #(== 7 %) "+5" #(== 5 %) "+.0E+3" #(== 0 %) "-0" #(== 0 %) ["3" "9"] #(== 3 %)
                        "-5" #(<= 0.375 % 0.5) "NaN" #(<= 0.375 % 0.5) "soon" #(<= 0.375 % 0.5) "" #(<= 0.375 % 0.5)
                        "Wed, 21 Oct 2026 07:28:00 GMT" #(<= 0.375 % 0.5)}]
     (testing (pr-str value)
@@ -139,7 +139,7 @@
         (is (= :tools.agents.anthropic.error/rate-limit (err-type error)))))))
 
 (deftest retry-after-in-a-spelling-of-java-is-ignored ; ANT-36, R108
-  (doseq [value ["5d" "5D" "1f" "0x1p3" "Infinity" "+Infinity" "+5" "-0" "1e" "5, 10" "." (str (char 0x665))]]
+  (doseq [value ["5d" "5D" "1f" "0x1p3" "Infinity" "+Infinity" "-Infinity" "+-5" "+" "1e" "5, 10" "." (str (char 0x665))]]
     (let [{:keys [slept]} (run [{:status 429 :headers {"retry-after" value} :body "{}"}] {:max-retries 1} #(a/messages-create % {}))]
       (is (and (= 1 (count slept)) (<= 0.375 (first slept) 0.5)) (str (pr-str value) " " slept)))))
 
