@@ -383,5 +383,6 @@
    carry none (noul's own value is the probability of true), and when
    absent."
   [response question]
-  (let [p (get (answer response question) "probabilities")]
-    (when (map? p) p)))
+  (let [a (answer response question)
+        p (get a "probabilities")]
+    (when (and (contains? #{"choice" "score"} (get a "type")) (map? p)) p)))
