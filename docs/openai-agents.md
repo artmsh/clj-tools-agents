@@ -406,7 +406,8 @@ not the session: `poll-root-turn` reads `sessions-turns-list` every
 `:interval-ms` until the root turn settles, and throws the ex-info
 `await-root-turn` throws for the same turn (without `:event`). Each poll reads
 the turns newest first and follows the pages until one holds a root turn or
-`:after`, so subagent turns in front of it do not hide it:
+`:after`, so subagent turns in front of it do not hide it. A page that points
+back to one already read is `:tools.agents.openai/invalid-response`:
 
 | root turn `"status"` | result |
 |---|---|

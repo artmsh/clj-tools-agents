@@ -538,7 +538,7 @@
    same unless it is `after`}, nil when there is none. The turns come newest
    first, so the pages are followed until one holds a root turn or `after`.
    The cursor is \"last_id\", or the last turn's \"id\" as in the SDK; one
-   seen before ends the walk."
+   seen before throws, as the walk would never end."
   [client session-id after]
   (loop [cursor nil seen #{}]
     (let [page   (sessions-turns-list client session-id (when cursor {"after" cursor}))
@@ -546,13 +546,18 @@
           turns  (get page "data")
           next-cursor (when (true? (get page "has_more"))
                         (first (filter #(and (string? %) (seq %)) [(get page "last_id") (get (peek turns) "id")])))]
-      (if (or latest
-              (and (some? after) (some #(= after (get % "id")) turns))
-              (nil? next-cursor)
-              (contains? seen next-cursor))
+      (cond
+        (or latest
+            (and (some? after) (some #(= after (get % "id")) turns))
+            (nil? next-cursor))
         {:latest latest
          :turn   (when-not (and (some? after) (= after (get latest "id"))) latest)}
-        (recur next-cursor (conj seen next-cursor))))))
+
+        (contains? seen next-cursor)
+        (throw (ex-info "tools.agents.openai.agents/poll-root-turn: the turn list points back to a page already read"
+                        {:type :tools.agents.openai/invalid-response :status nil :body nil}))
+
+        :else (recur next-cursor (conj seen next-cursor))))))
 
 (defn poll-root-turn
   "Poll `sessions-turns-list` until the session's root turn settles — the
@@ -566,7 +571,8 @@
    `:after`. The turn can still read \"waiting\" just after the answer, so
    skip `call_id`s already answered. Each poll reads the turns newest first
    and follows the pages until one holds a root turn or `:after`, so any
-   number of subagent turns may lie in front. Throws the ex-info
+   number of subagent turns may lie in front; a page that points back to one
+   already read is :tools.agents.openai/invalid-response. Throws the ex-info
    `await-root-turn` throws for the same turn,
    without its :event key (polling has none):
 
