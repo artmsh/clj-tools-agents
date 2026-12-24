@@ -161,7 +161,7 @@
                cid (field r "custom_id")]
            (when-not (and (string? cid) (seq cid))
              (invalid! fn-name (str "request " (count lines) " needs a non-empty string \"custom_id\", got "
-                                    (pr-str cid))))
+                                    (oai/in-short cid))))
            (when (contains? seen cid)
              (invalid! fn-name (str "duplicate \"custom_id\" " (pr-str cid))))
            (recur (next more) (conj seen cid)
@@ -178,7 +178,7 @@
             (let [cid (and (map? line) (get line "custom_id"))]
               (when-not (string? cid)
                 (throw (ex-info (str ns-prefix fn-name ": result line without a string \"custom_id\": "
-                                     (pr-str line))
+                                     (oai/in-short line))
                                 {:type :tools.agents.openai/invalid-response :line line})))
               (when (contains? acc cid)
                 (throw (ex-info (str ns-prefix fn-name ": duplicate \"custom_id\" " (pr-str cid) " in results")
@@ -232,7 +232,7 @@
          err-id  (get batch "error_file_id")
          ids     (if errors? (filterv seq [out-id err-id]) (filterv seq [out-id]))]
      (when (empty? ids)
-       (invalid! fn-name (str "batch " (pr-str (get batch "id")) " (status " (pr-str (get batch "status")) ") has no "
+       (invalid! fn-name (str "batch " (oai/in-short (get batch "id")) " (status " (oai/in-short (get batch "status")) ") has no "
                               (if errors? "\"output_file_id\" or \"error_file_id\"" "\"output_file_id\""))))
      (reduce (fn [acc file-id] (index-by-custom-id fn-name acc (file-lines client file-id)))
              {}

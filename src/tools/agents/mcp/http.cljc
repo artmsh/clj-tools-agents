@@ -1121,6 +1121,9 @@
              (newThread [_ r] (doto (Thread. ^Runnable r) (.setDaemon true)))))
       (.allowCoreThreadTimeOut true))))
 
+(def ^:private not-found-response
+  {:status 404 :headers {"Content-Type" "text/plain"} :body "Not Found"})
+
 (defn serve!
   "Bind an HTTP endpoint and host `handle-http` on it. Zero external
    dependencies on either runtime: JVM Clojure uses the JDK's built-in
@@ -1148,9 +1151,9 @@
    full ends the server: put one that strangers can reach behind a proxy. It
    also refuses more than about 8 kB of headers, with a plain-text 431.
 
-   `:path` defaults to \"/mcp\"; other paths answer 404. The JDK
-   prefix-matches it (\"/mcp/x\" is still served), httpkit is matched
-   exactly. A `subscriptions/listen` answer is sent as one buffered SSE body
+   `:path` defaults to \"/mcp\". It is compared exactly, as the client sent it
+   and without the query: \"/mcp/x\" and \"/mcp/\" get 404 like any other path.
+   A `subscriptions/listen` answer is sent as one buffered SSE body
    on both runtimes, so the stream ends with the acknowledgment rather than
    staying open. Options are otherwise `handle-http`'s."
   ([srv] (serve! srv nil))
@@ -1171,7 +1174,7 @@
         (let [server (hk/run-server
                       (fn [req]
                         (if (not= path (:uri req))
-                          {:status 404 :headers {"Content-Type" "text/plain"} :body "Not Found"}
+                          not-found-response
                           (let [{:keys [status headers body]}
                                 (respond (name (:request-method req)) (:headers req) (:body req))]
                             {:status status
@@ -1199,7 +1202,11 @@
                        hs (into {} (map (fn [[k v]] [k (str/join "," v)]))
                                 (.getRequestHeaders exchange))
                        {:keys [status headers body]}
-                       (respond (.getRequestMethod exchange) hs (.getRequestBody exchange))
+                       ;; the context also takes what lies below the path, and
+                       ;; on JDK 21 whatever begins with it
+                       (if (= path (.getRawPath (.getRequestURI exchange)))
+                         (respond (.getRequestMethod exchange) hs (.getRequestBody exchange))
+                         not-found-response)
                        ^String text (or body "")
                        out (.getBytes text "UTF-8")]
                    (doseq [[k v] headers] (.set (.getResponseHeaders exchange) (str k) (str v)))

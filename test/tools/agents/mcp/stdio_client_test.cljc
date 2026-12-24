@@ -98,6 +98,11 @@
       (is (= 1 (get (deref (in-thread #(ask t 1)) 15000 {}) "id")))
       (is (< 1000 @lines)))))
 
+(deftest a-child-that-says-much-on-stderr-is-not-held-up-when-nobody-listens
+  ;; far more than a pipe holds, before the answer
+  (with-child [t (sh (str "read l\nyes 0123456789012345678901234567890123456789 | head -c 1000000 >&2\n" (say (answer 1)) "\nread l") nil)]
+    (is (= 1 (get (deref (in-thread #(ask t 1)) 15000 {}) "id")))))
+
 ;; ---------------------------------------------------------------------------
 ;; Failures of the transport
 ;; ---------------------------------------------------------------------------
@@ -174,11 +179,11 @@
         result (promise)]
     (with-child [t (sh (str "read l\necho reading >&2\nread l\n" (say (answer 1) (answer 2)) "\nread l")
                  {:on-stderr (fn [_] (deliver reading true))})]
-      (let [thread (doto (Thread. (fn [] (deliver result (try (ask t 1) (catch InterruptedException _ :interrupted) (catch Throwable e e)))))
+      (let [thread (doto (Thread. (fn [] (deliver result (try (ask t 1) (catch InterruptedException _ [:interrupted (.isInterrupted (Thread/currentThread))]) (catch Throwable e e)))))
                      (.setDaemon true) (.start))]
         (is (true? (deref reading 10000 false)))
         (.interrupt thread)
-        (is (= :interrupted (deref result 5000 :blocked)))
+        (is (= [:interrupted false] (deref result 5000 :blocked)))
         (is (= 2 (get (deref (in-thread #(ask t 2)) 10000 {}) "id")))))))
 
 ;; ---------------------------------------------------------------------------
