@@ -7,7 +7,7 @@
             [tools.agents.gemini :as g]
             [tools.agents.stream :as stream]
             [tools.agents.token :as token]
-            [tools.agents.test-support :refer [recording-http input-stream recording-codec throwing-codec]]))
+            [tools.agents.test-support :refer [closed-port recording-http input-stream recording-codec throwing-codec]]))
 
 ;; ---------------------------------------------------------------------------
 ;; JSON codec
@@ -366,7 +366,7 @@
     [(:type (ex-data e)) (count @calls) @sleeps]))
 
 (deftest an-unusable-api-key-is-refused-and-not-shown
-  (doseq [k ["SECRET\n" (str "SECRET" (char 0)) (str "SECRET" (char 0x4e2d)) 'SECRET]]
+  (doseq [k ["SECRET\n" (str "SECRET" (char 0)) (str "SECRET" (char 0x4e2d)) (str "SECRET" (char 0xe9)) "SEC\tRET" 'SECRET]]
     (testing "when the client is built, from the option or the environment"
       (doseq [f [#(g/client {:api-key k}) #(g/resolve-credentials {} (constantly (str k "\n")))]]
         (let [e (thrown f)]
@@ -386,11 +386,14 @@
           (str what " " (pr-str tok))))))
 
 (deftest a-request-that-cannot-be-built-is-not-retried
-  (doseq [[client type option] [[(g/client {:api-key "k" :base-url "http://SECRET host"}) :tools.agents.gemini/invalid-options :base-url]
+  ;; The built-in transport, so an address where nobody listens: a case that
+  ;; is not refused must not reach the provider.
+  (doseq [nobody [(g/client {:api-key "k" :base-url (str "http://127.0.0.1:" (closed-port))})]
+          [client type option] [[(g/client {:api-key "k" :base-url "http://SECRET host"}) :tools.agents.gemini/invalid-options :base-url]
                                 [(g/client {:api-key "k" :base-url "ftp://SECRET"}) :tools.agents.gemini/invalid-options :base-url]
-                                [(assoc (g/client {:api-key "k"}) :base-url "SECRET/x") :tools.agents.gemini/invalid-options :base-url]
-                                [(assoc (g/client {:api-key "k"}) :timeout-ms ##Inf) :tools.agents.gemini/invalid-options :timeout-ms]
-                                [(assoc (g/client {:api-key "k"}) :connect-timeout-ms 0) :tools.agents.gemini/invalid-options :connect-timeout-ms]]
+                                [(assoc nobody :base-url "SECRET/x") :tools.agents.gemini/invalid-options :base-url]
+                                [(assoc nobody :timeout-ms ##Inf) :tools.agents.gemini/invalid-options :timeout-ms]
+                                [(assoc nobody :connect-timeout-ms 0) :tools.agents.gemini/invalid-options :connect-timeout-ms]]
           [what f] entry-points]
     (let [sleeps (atom 0)
           e      (binding [g/*sleep-fn* (fn [_] (swap! sleeps inc))] (thrown #(f client)))]

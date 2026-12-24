@@ -282,7 +282,7 @@
     [(:type (ex-data e)) (count @calls) @sleeps]))
 
 (deftest an-unusable-api-key-is-refused-and-not-shown
-  (doseq [k ["SECRET\n" (str "SECRET" (char 0)) (str "SECRET" (char 0x4e2d)) 'SECRET]]
+  (doseq [k ["SECRET\n" (str "SECRET" (char 0)) (str "SECRET" (char 0x4e2d)) (str "SECRET" (char 0xe9)) "SEC\tRET" 'SECRET]]
     (testing "when the client is built, from the option or the environment"
       (doseq [f [#(ts/client {:api-key k}) #(ts/resolve-credentials {} (constantly (str k "\n")))]]
         (let [e (thrown f)]
@@ -293,12 +293,15 @@
              (refused (assoc (ts/client {:api-key "k"}) :api-key k)))))))
 
 (deftest a-request-that-cannot-be-built-is-not-retried
-  (let [client (ts/client {:api-key "k"})]
+  ;; The built-in transport, so an address where nobody listens: a case that
+  ;; is not refused must not reach the provider.
+  (let [client (ts/client {:api-key "k" :base-url (base-url (closed-port))})]
     (doseq [[client opts type data]
             [[(ts/client {:api-key "k" :base-url "http://SECRET host"}) nil :tools.agents.typesafe/invalid-options {:option :base-url}]
              [(assoc client :base-url "SECRET/x") nil :tools.agents.typesafe/invalid-options {:option :base-url}]
              [(assoc client :timeout-ms ##Inf) nil :tools.agents.typesafe/invalid-options {:option :timeout-ms}]
              [client {:headers {"x-a" "SECRET\n"}} :tools.agents.typesafe/invalid-request {:header "x-a"}]
+             [client {:headers {"x-a" (str "SECRET" (char 0xe9))}} :tools.agents.typesafe/invalid-request {:header "x-a"}]
              [client {:headers {"Host" "SECRET"}} :tools.agents.typesafe/invalid-request {:header "host"}]
              [client {:headers {"Authorization" "SECRET\n"}} :tools.agents.typesafe/invalid-credentials {:header "authorization"}]]]
       (let [sleeps (atom 0)

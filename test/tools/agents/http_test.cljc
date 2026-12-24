@@ -129,6 +129,16 @@
              (set (map #(java.net.URLDecoder/decode ^String % "UTF-8") (str/split (:query @seen) #"&")))))
       (finally (stop!)))))
 
+(deftest a-query-goes-before-the-fragment-which-is-not-sent
+  (let [seen (atom nil)
+        {:keys [port stop!]} (start-server! 0 "/q" (fn [req] (reset! seen req) {:status 200 :body ""}))]
+    (try
+      (doseq [[path query sent] [["/q#f" {"b" "1"} "b=1"] ["/q?a=1#f" {"b" "1"} "a=1&b=1"] ["/q#f?x" {"b" "1"} "b=1"]
+                                 ["/q#" {"b" "1"} "b=1"] ["/q?a=1#f" nil "a=1"] ["/q#f" {"b" nil} nil]]]
+        (http/request! {:method :get :url (url port path) :query query})
+        (is (= ["/q" sent] ((juxt :path :query) @seen)) (pr-str path query)))
+      (finally (stop!)))))
+
 (deftest response-headers-are-lower-cased-and-repeats-are-vectors
   (let [{:keys [port stop!]} (start-server! 0 "/h"
                                (fn [_] {:status 429 :headers {"Retry-After" "30" "X-Dup" ["30" "60"]} :body "no"}))]
@@ -381,6 +391,8 @@
           [[{:headers {"Authorization" "Bearer SECRET\n"}} :header "Authorization"]
            [{:headers {:x-api-key "SECRET\r\nx: y"}} :header "x-api-key"]
            [{:headers {"X-Name" ["fine" (str "SECRET" (char 0x4e2d))]}} :header "X-Name"]
+           [{:headers {"X-Name" (str "SECRET" (char 0xe9))}} :header "X-Name"]
+           [{:headers {"X-Name" (str "SECRET" (char 0x80))}} :header "X-Name"]
            [{:headers {"bad name" "SECRET"}} :header "bad name"]
            [{:headers {"" "SECRET"}} :header ""]
            [{:headers {"Host" "SECRET"}} :header "Host"]

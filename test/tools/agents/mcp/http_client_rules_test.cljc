@@ -41,7 +41,7 @@
 
 (deftest a-header-that-cannot-be-sent-is-refused-without-showing-it
   (doseq [bad [{"Authorization" (str "Bearer " mark "\nx")} {"Authorization" (str "Bearer " mark "\r\nEvil: 1")}
-               {"Authorization" (str mark (char 0))} {"Authorization" (str mark (char 0x20ac))}
+               {"Authorization" (str mark (char 0))} {"Authorization" (str mark (char 0x20ac))} {"X-Name" (str mark (char 0xe9))}
                {"Authorization" ["ok" (str mark "\n")]}
                {(str "X-" mark "\n") "v"} {(str mark " x") "v"} {"" mark} {"X:" mark}]]
     (is (= [:tools.agents.mcp.error/invalid-options :headers false] (failure #(http/connect! url {:headers bad}))) (pr-str bad))
