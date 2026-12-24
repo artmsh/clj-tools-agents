@@ -102,6 +102,13 @@
       :interrupt-fetcher (when fetcher (alone fetcher))
       :invalidate        [invalidate! {} (assoc state :cached nil)])))
 
+(def ^:private blocker
+  "What a thread is parked on, as a function, or nil: Babashka has getBlocker only from 1.13.219."
+  (try (let [f (eval '(fn [^Thread t] (java.util.concurrent.locks.LockSupport/getBlocker t)))]
+         (f (Thread/currentThread))
+         f)
+       (catch Exception _ nil)))
+
 (defn- check-threads [{:keys [ops]}]
   (let [gate     (java.util.concurrent.LinkedBlockingQueue.)
         me       (ThreadLocal.)
@@ -131,9 +138,9 @@
                      (.setDaemon t true)
                      (swap! threads assoc id t)
                      (.start t)))
-        waiting? #(contains? #{Thread$State/WAITING Thread$State/TIMED_WAITING} (.getState ^Thread (@threads %)))
+        waiting? #(contains? #{"WAITING" "TIMED_WAITING"} (str (.getState ^Thread (@threads %))))
         ;; What the callers behind the fetching one are parked on: the promise of the fetch they joined.
-        joined   (fn [pending] (set (map #(java.util.concurrent.locks.LockSupport/getBlocker (@threads %)) (disj pending (first @fetching)))))]
+        joined   (fn [pending] (set (map #(blocker (@threads %)) (disj pending (first @fetching)))))]
     (try
       (loop [[op & more] ops state {:pending #{} :cached nil} id 0]
         (when op
@@ -142,15 +149,17 @@
                 (step op state {:id id :fetches @fetches :start! start! :finish! #(.put gate %)
                                 :interrupt! #(.interrupt ^Thread (@threads %)) :invalidate! #(token/invalidate! cache)})
                 ;; The interrupted fetch. Until a waiter has left it, it is no waiter of the next one.
-                left (if (= op [:interrupt-fetcher]) (joined (:pending state)) #{})]
+                left (if (and blocker (= op [:interrupt-fetcher])) (joined (:pending state)) #{})]
             (cond
               (nil? act) (recur more state id)
+              ;; Whether the second waiter has left the interrupted fetch cannot be seen without blocker.
+              (and (nil? blocker) (= op [:interrupt-fetcher]) (> (count (:pending state)) 2)) (recur more state id)
               (do (cover! (if (and (= op [:interrupt-fetcher]) (next (:pending state))) :interrupt-fetcher-with-waiters op))
                   (act)
                   (settles? #(and (= done (select-keys @results (keys done)))
                                   (= (min 1 (count pending)) (count @fetching))
                                   (every? waiting? pending)
-                                  (let [fetches (joined pending)] (and (<= (count fetches) 1) (not-any? left fetches) (not (contains? fetches nil))))
+                                  (or (nil? blocker) (let [fetches (joined pending)] (and (<= (count fetches) 1) (not-any? left fetches) (not (contains? fetches nil)))))
                                   (not-any? @results pending))))
               (recur more state2 (inc id))
               :else {:class  (first op)
