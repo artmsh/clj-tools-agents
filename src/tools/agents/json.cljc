@@ -54,6 +54,13 @@
 (defn- encode-error! [{:keys [prefix encode-type]} msg]
   (throw (ex-info (str prefix "/write-json: " msg) {:type encode-type})))
 
+(defn- rethrow-unless-overflow!
+  "For a catch of VirtualMachineError, which every supported Babashka can name:
+   StackOverflowError it knows only from 1.12.216 to 1.12.218 on."
+  [^Throwable e]
+  (when-not (= "java.lang.StackOverflowError" (.getName (class e)))
+    (throw e)))
+
 (defn- unsupported!
   "Names the class and never the value: it may hold a credential."
   [opts v]
@@ -172,7 +179,8 @@
    (try
      (write-value opts v)
      ;; Not from the nesting; a lazy seq of the caller can still overflow.
-     (catch StackOverflowError _
+     (catch VirtualMachineError e
+       (rethrow-unless-overflow! e)
        (encode-error! opts "the value is too deeply nested")))))
 
 ;; ---------------------------------------------------------------------------
@@ -180,12 +188,16 @@
 ;; caller's typed parse ex-info.
 ;; ---------------------------------------------------------------------------
 
+;; Both patterns start with \G, where the match before ended, or the region of the matcher begins: re-find goes from
+;; one to the next and skips nothing. Java methods are called once a string at most: before 1.13 Babashka takes
+;; microseconds for each call.
+
 (def ^:private token
   "One token and the white space before it. Groups: 1 the text of a string up
    to its end or its first escape, 2 the closing quote if it came to that;
    3 punctuation; 4 the integer part of a number, 5 the rest of it; 6 a
    literal. The quantifiers are possessive: linear, and without recursion."
-  (re-pattern (str "[ \\t\\n\\r]*+(?:"
+  (re-pattern (str "\\G[ \\t\\n\\r]*+(?:"
                    "\"([^\"\\\\\\x00-\\x1f]*+)(\"?+)"
                    "|([\\[\\]{},:])"
                    "|(-?+(?:0|[1-9][0-9]*+))((?:\\.[0-9]++)?+(?:[eE][+-]?+[0-9]++)?+)"
@@ -194,16 +206,16 @@
 (def ^:private escape
   "One escape of a string and the plain text after it. Groups: 1 a short
    escape, 2 four hexadecimal digits, 3 the text, 4 the closing quote."
-  (re-pattern (str "\\\\(?:([\"\\\\/bfnrt])|u([0-9a-fA-F]{4}))"
+  (re-pattern (str "\\G\\\\(?:([\"\\\\/bfnrt])|u([0-9a-fA-F]{4}))"
                    "([^\"\\\\\\x00-\\x1f]*+)(\"?+)")))
 
 (def ^:private short-escapes
   {"n" "\n" "\"" "\"" "\\" "\\" "/" "/" "r" "\r" "t" "\t" "b" "\b" "f" "\f"})
 
-(defn- match-at
-  "Does m match in s from i on?"
+(defn- go-to!
+  "The next match of m, a matcher on s, starts at i."
   [^java.util.regex.Matcher m ^String s i]
-  (.lookingAt (.region m (int i) (.length s))))
+  (.region m (int i) (.length s)))
 
 (defn- unexpected! [fail s i]
   (let [i (loop [i i] (if (contains? #{\space \tab \newline \return} (get s i)) (recur (inc i)) i))]
@@ -217,21 +229,22 @@
    its two halves decode to two UTF-16 chars whose concatenation IS the
    supplementary code point."
   [fail s text i]
-  (let [^java.util.regex.Matcher m (re-matcher escape s)
-        out (StringBuilder. ^String text)]
-    (loop [i i]
-      (when-not (match-at m s i)
-        (fail (cond
-                (>= i (count s)) "unterminated string"
-                (= \\ (get s i)) (str "invalid escape at position " i)
-                :else            (str "unescaped control character at position " i))))
-      (.append out ^String (if-let [c (.group m 1)]
-                             (get short-escapes c)
-                             (str (char (Integer/parseInt (.group m 2) 16)))))
-      (.append out (.group m 3))
-      (if (= "" (.group m 4))
-        (recur (.end m))
-        [(str out) (.end m)]))))
+  (let [m (re-matcher escape s)]
+    (go-to! m s i)
+    (loop [i i, pieces [text]]
+      (let [[whole short-escape hex plain quote]
+            (or (re-find m)
+                (fail (cond
+                        (>= i (count s)) "unterminated string"
+                        (= \\ (get s i)) (str "invalid escape at position " i)
+                        :else            (str "unescaped control character at position " i))))
+            end    (+ i (count whole))
+            pieces (conj pieces
+                         (if short-escape (get short-escapes short-escape) (str (char (Integer/parseInt hex 16))))
+                         plain)]
+        (if (= "" quote)
+          (recur end pieces)
+          [(str/join pieces) end])))))
 
 (def max-digits
   "How many digits an integer may have to be read, on both runtimes. Python's
@@ -262,27 +275,27 @@
      :value  :item (a value or ])  :key  :member (a key or })
      :colon  :next (a comma or the closing bracket)  :end"
   [fail s]
-  (let [^java.util.regex.Matcher m (re-matcher token s)]
+  (let [m (re-matcher token s)]
     (loop [i 0, state :value, acc nil, k nil, stack ()]
       (if (= :end state)
         (if (re-matches #"[ \t\n\r]*+" (subs s i))
           acc
           (fail (str "text after the value, at position " i)))
-        (let [_      (when-not (match-at m s i) (unexpected! fail s i))
-              end    (.end m)
-              punct  (.group m 3)
+        (let [[whole text quote punct integer rest-of-it literal] (or (re-find m) (unexpected! fail s i))
+              end    (+ i (count whole))
               value? (or (= :value state) (= :item state))]
           (cond
             ;; a string, number or literal
             (nil? punct)
-            (let [text    (.group m 1)
-                  [v end] (cond
-                            (nil? text)            [(if-let [n (.group m 4)]
-                                                      (parse-number fail n (.group m 5) i)
-                                                      (case (.group m 6) "true" true "false" false nil))
-                                                    end]
-                            (not= "" (.group m 2)) [text end]
-                            :else                  (parse-escapes fail s text end))
+            (let [[v end] (cond
+                            (nil? text)     [(if integer
+                                               (parse-number fail integer rest-of-it i)
+                                               (case literal "true" true "false" false nil))
+                                             end]
+                            (not= "" quote) [text end]
+                            :else           (let [[_ end :as string] (parse-escapes fail s text end)]
+                                              (go-to! m s end)
+                                              string))
                   end     (long end)]
               (cond
                 value?
@@ -336,7 +349,9 @@
        (fail (str "not a String: " (if (nil? s) "nil" (.getName (class s))))))
      (try
        (parse fail s)
-       (catch StackOverflowError _ (fail "nested too deeply"))))))
+       (catch VirtualMachineError e
+         (rethrow-unless-overflow! e)
+         (fail "nested too deeply"))))))
 
 (declare ^:private read-lines)
 
@@ -393,7 +408,8 @@
   (fn [x]
     (try
       (f x)
-      (catch StackOverflowError _
+      (catch VirtualMachineError e
+        (rethrow-unless-overflow! e)
         (throw (ex-info (str prefix "/" fn-name ": nested too deeply for this codec") {:type type})))
       (catch Exception e
         (if (= type (:type (ex-data e)))

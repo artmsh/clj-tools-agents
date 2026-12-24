@@ -136,7 +136,8 @@
           r       (fusion/fuse [(says :a "a") (failing #(throw (AssertionError. "boom"))) (failing #(overflow 1)) (says :b "b")] "p")]
       (is (= [:ok "a\nb"] ((juxt :status :answer) r)))
       (is (= [:ok :error :error :ok] (map :status (:results r))))
-      (is (= [AssertionError StackOverflowError] (keep (comp #(when % (class %)) :error) (:results r)))))))
+      (is (= ["java.lang.AssertionError" "java.lang.StackOverflowError"]
+             (keep (comp #(when % (.getName (class %))) :error) (:results r)))))))
 
 (deftest an-interruption-is-no-provider-result
   (is (thrown? InterruptedException
