@@ -1076,11 +1076,16 @@
   (let [t (when (map? ev) (get ev "type"))]
     (and (string? t) (str/starts-with? t "user.") (not= t "user.interrupt"))))
 
-(defn- queued?
-  "The server has not processed ev yet: its \"processed_at\" is there and null
-   (events-and-streaming.md). Without the field nothing is known."
-  [ev]
-  (and (map? ev) (contains? ev "processed_at") (nil? (get ev "processed_at"))))
+(defn- queued-work?
+  "ev starts work the server had not come to when it sent idle: its
+   \"processed_at\" is there and null (events-and-streaming.md; without the field
+   nothing is known). A message behind a requires_action idle does not count: it
+   stays queued until the calls are answered."
+  [idle ev]
+  (and (starts-work? ev)
+       (contains? ev "processed_at")
+       (nil? (get ev "processed_at"))
+       (not (and (= "requires_action" (stop-reason idle)) (= "user.message" (get ev "type"))))))
 
 (defn resume-stream
   "Reconnect to a session without missing events — the docs' three steps:
@@ -1123,7 +1128,9 @@
    `session.status_idle`, `session.status_terminated` or `session.deleted`,
    and no user event that starts work (a message, a tool result, a
    confirmation; not an interrupt) follows an idle, or was sent before it and
-   is still queued (its \"processed_at\" is null). The stream is closed and
+   is still queued (its \"processed_at\" is null; a message queued behind a
+   requires_action does not count, it waits for the answers). The stream is
+   closed and
    `await-idle` runs over that turn, the history from just after the
    previous idle or termination up to this one, so the event returns or
    throws exactly as it would have live (a retries_exhausted idle throws
@@ -1147,7 +1154,7 @@
                       (not-any? status-event? after)
                       (not (and (= "session.status_idle" (get-in history [end-i "type"]))
                                 (or (some starts-work? after)
-                                    (some #(and (queued? %) (starts-work? %)) history)))))
+                                    (some #(queued-work? (nth history end-i) %) history)))))
          close!  #(when (satisfies? stream/EventStream stream) (stream/close! stream))]
      (if settled
        (let [previous (last-index settled-event? (subvec history 0 end-i))]
