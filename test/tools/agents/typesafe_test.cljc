@@ -306,3 +306,41 @@
                      (thrown #(ts/decide client {"model" "m"} opts)))]
         (is (= [type data 0] [(:type (ex-data e)) (select-keys (ex-data e) [:option :header]) @sleeps]))
         (is (not (str/includes? (texts e) "SECRET")))))))
+
+(defn- with-env [env f]
+  (with-redefs [tools.agents.typesafe/getenv env] (f)))
+
+(deftest a-blank-variable-is-unset-and-a-blank-option-is-refused
+  (doseq [blank ["" "  "]]
+    (with-env {"TYPESAFE_BASE_URL" blank "TYPESAFE_API_KEY" "k"}
+      #(is (= ["k" ts/default-base-url] ((juxt :api-key :base-url) (ts/client)))))
+    (with-env (constantly blank)
+      #(is (= :tools.agents.typesafe/missing-credentials (:type (ex-data (thrown ts/client))))))
+    (is (= :tools.agents.typesafe/invalid-credentials (:type (ex-data (thrown #(ts/client {:api-key blank}))))))
+    (is (= {:type :tools.agents.typesafe/invalid-options :option :base-url}
+           (ex-data (thrown #(ts/client {:api-key "k" :base-url blank})))))))
+
+(deftest user-information-in-the-base-url-is-refused
+  (let [bad "https://us:SECRET@fake.example"]
+    (doseq [f [#(ts/client {:api-key "k" :base-url bad})
+               #(with-env {"TYPESAFE_BASE_URL" bad} (fn [] (ts/client {:api-key "k"})))]]
+      (let [e (thrown f)]
+        (is (= {:type :tools.agents.typesafe/invalid-options :option :base-url} (ex-data e)))
+        (is (not (str/includes? (texts e) "SECRET")))))
+    (is (= [:tools.agents.typesafe/invalid-options 0 0]
+           (refused (assoc (ts/client {:api-key "k"}) :base-url bad))))))
+
+(deftest max-retries-is-normalised-or-refused
+  (doseq [[n sent] {0 1, 3 4, -3 1, 1.9 2, nil 3, "2" 3}]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status 529 :headers {} :body ""}))]
+      (no-sleep (fn []
+                  (thrown #(ts/decide (ts/client {:api-key "k" :http http :max-retries n}) {}))
+                  (is (= sent (count @calls)) (pr-str n))
+                  (reset! calls [])
+                  (thrown #(ts/decide (assoc (ts/client {:api-key "k" :http http}) :max-retries n) {}))
+                  (is (= sent (count @calls)) (str "after assoc: " (pr-str n)))))))
+  (doseq [n [##NaN ##Inf ##-Inf 1e300 10000000000000000000N]]
+    (is (= {:type :tools.agents.typesafe/invalid-options :option :max-retries}
+           (ex-data (thrown #(ts/client {:api-key "k" :max-retries n})))) (pr-str n))
+    (is (= [:tools.agents.typesafe/invalid-options 0 0]
+           (refused (assoc (ts/client {:api-key "k"}) :max-retries n))) (pr-str n))))

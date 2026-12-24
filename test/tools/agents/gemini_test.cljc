@@ -420,3 +420,46 @@
             (f (fake-client http) m)
             (is (str/starts-with? (:url (first @calls)) (str "https://fake.example/v1beta/" path)) m)
             (is (re-matches #"[^#?]*(\?alt=sse)?" (:url (first @calls))))))))))
+
+(defn- with-env [env f]
+  (with-redefs [tools.agents.gemini/getenv env] (f)))
+
+(deftest a-blank-variable-is-unset-and-a-blank-option-is-refused
+  (doseq [blank ["" "  "]]
+    (with-env {"GOOGLE_GEMINI_BASE_URL" blank "GOOGLE_API_KEY" blank "GEMINI_API_KEY" "k"}
+      #(is (= ["k" g/default-base-url] ((juxt :api-key :base-url) (g/client)))))
+    (with-env (constantly blank)
+      #(is (= :tools.agents.gemini/missing-credentials (:type (ex-data (thrown g/client))))))
+    (is (= :tools.agents.gemini/invalid-credentials (:type (ex-data (thrown #(g/client {:api-key blank}))))))
+    (is (= {:type :tools.agents.gemini/invalid-options :option :base-url}
+           (ex-data (thrown #(g/client {:api-key "k" :base-url blank}))))))
+  (with-env {"GOOGLE_GEMINI_BASE_URL" "https://env.example" "GOOGLE_API_KEY" "k"}
+    #(is (= ["https://env.example" "https://opt.example" "https://env.example"]
+            (map :base-url [(g/client) (g/client {:base-url "https://opt.example"}) (g/client {:base-url nil})])))))
+
+(deftest user-information-in-the-base-url-is-refused
+  (let [bad "https://us:SECRET@fake.example"]
+    (doseq [f [#(g/client {:api-key "k" :base-url bad})
+               #(with-env {"GOOGLE_GEMINI_BASE_URL" bad} (fn [] (g/client {:api-key "k"})))]]
+      (let [e (thrown f)]
+        (is (= {:type :tools.agents.gemini/invalid-options :option :base-url} (ex-data e)))
+        (is (not (str/includes? (texts e) "SECRET")))))
+    (doseq [[what f] entry-points]
+      (is (= [:tools.agents.gemini/invalid-options 0 0]
+             (refused (assoc (g/client {:api-key "k"}) :base-url bad) f)) what))))
+
+(deftest max-retries-is-normalised-or-refused
+  (doseq [[n sent] {0 1, 2 3, -3 1, 1.9 2, 3/2 2, nil 5, "2" 5}]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status 503 :headers {} :body ""}))]
+      (binding [g/*sleep-fn* (fn [_])]
+        (thrown #(g/generate-content (fake-client http :max-retries n) "m" {}))
+        (is (= sent (count @calls)) (pr-str n))
+        (reset! calls [])
+        (thrown #(g/generate-content (assoc (fake-client http) :max-retries n) "m" {}))
+        (is (= sent (count @calls)) (str "after assoc: " (pr-str n))))))
+  (doseq [n [##NaN ##Inf ##-Inf 1e300 10000000000000000000N]]
+    (is (= {:type :tools.agents.gemini/invalid-options :option :max-retries}
+           (ex-data (thrown #(g/client {:api-key "k" :max-retries n})))) (pr-str n))
+    (doseq [[what f] entry-points]
+      (is (= [:tools.agents.gemini/invalid-options 0 0]
+             (refused (assoc (g/client {:api-key "k"}) :max-retries n) f)) (str what (pr-str n))))))
