@@ -580,3 +580,11 @@
 (deftest a-credential-source-has-to-be-one
   (doseq [x ["tok" {:token "tok"} (fn [] "tok") 42]]
     (is (= :tools.agents.gemini/invalid-credentials (:type (ex-data (thrown #(g/client {:credential-source x}))))) (pr-str x))))
+
+(deftest a-frame-with-blank-data-is-skipped
+  (let [chunk #(str "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"" % "\"}]}}]}\n\n")
+        {:keys [http]} (recording-http (fn [_] {:status 200 :headers {}
+                                                :body (str "data:\n\n" (chunk "a") "data: \n\n" "data:   \n\n" (chunk "b") "data\n\n")}))
+        s (g/generate-content-stream (fake-client http) "m" {})]
+    (is (= ["a" "b"] (mapv g/output-text s)))
+    (is (= :eof (stream/outcome s)))))
