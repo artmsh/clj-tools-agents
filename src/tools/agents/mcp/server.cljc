@@ -146,7 +146,7 @@
                  the TypeScript SDK's per-argument `completable()` wrapper.
 
    :methods      {\"some/method\" (fn [ctx request] result)} — an escape hatch
-                 for extension methods (`io.modelcontextprotocol/tasks` and
+                 (its result has to be a map) for extension methods (`io.modelcontextprotocol/tasks` and
                  the like), which this revision moved out of the core.
 
    Notification and cache options:
@@ -506,7 +506,9 @@
   "The map every handler receives. `:progress!` and `:log!` are the ONLY
    sanctioned way to emit a request-scoped notification, and both are
    already gated — a handler calls them unconditionally and the spec's MUST
-   NOTs are honoured whether or not the handler thought about them."
+   NOTs are honoured whether or not the handler thought about them. A call
+   from a thread that outlives the handler does nothing: no notification may
+   follow the response."
   [srv request emit!]
   (let [m (mcp/params-meta request)
         token (get m mcp/meta-progress-token)
@@ -537,8 +539,9 @@
              ([level data opts]
               ;; The server MUST NOT emit notifications/message for a request
               ;; that did not carry io.modelcontextprotocol/logLevel, and then
-              ;; only at or above the level it did carry.
-              (when (and (some? min-level) (mcp/log-level-at-least? level min-level))
+              ;; only at or above the level it did carry. A server that does
+              ;; not declare the logging capability sends none at all.
+              (when (and (:logging? srv) (some? min-level) (mcp/log-level-at-least? level min-level))
                 (emit! (mcp/log-notification level (assoc opts :data data))))))}))
 
 ;; ---------------------------------------------------------------------------
@@ -566,12 +569,13 @@
 (defn- normalize-tool-result
   "Accept what a tool handler returned. A bare string or a vector of content
    blocks is sugar for `mcp/tool-result`; a map is taken as an
-   already-constructed result body."
+   already-constructed result body, with the `content` it must have."
   [v]
   (cond
     (nil? v) (mcp/tool-result [])
     (string? v) (mcp/tool-result v)
-    (map? v) (if (contains? v "resultType") v (mcp/result v))
+    (map? v) (let [r (if (contains? v "resultType") v (mcp/result v))]
+               (if (= mcp/result-type-complete (get r "resultType")) (merge {"content" []} r) r))
     (sequential? v) (mcp/tool-result (vec v))
     :else (mcp/tool-result (str v))))
 
@@ -632,15 +636,27 @@
                          (when next-cursor {"nextCursor" next-cursor})))))
 
 (defn- normalize-contents
-  "A resource handler may return a string (text), one contents map, or a
-   vector of them."
+  "The `contents` array for a string (text), one contents map, or a vector of
+   them."
   [uri v]
   (cond
     (string? v) [(mcp/text-contents uri v)]
-    (map? v) (if (contains? v "resultType") v [v])
+    (map? v) [v]
     (sequential? v) (vec v)
     (nil? v) []
     :else [(mcp/text-contents uri (str v))]))
+
+(defn- normalize-resource-result
+  "A resource handler may return what `normalize-contents` takes, or a result
+   body: a map with `contents` or a `resultType`. A complete one gets the
+   cache fields it does not set itself."
+  [srv uri v]
+  (let [body? (and (map? v) (or (contains? v "resultType") (contains? v "contents")))]
+    (if (and body? (not= mcp/result-type-complete (get v "resultType" mcp/result-type-complete)))
+      v
+      (merge (cacheable srv {})
+             (when body? v)
+             {"contents" (normalize-contents uri (if body? (get v "contents") v))}))))
 
 (defn- handle-resources-read [srv ctx params]
   (let [uri (get params "uri")]
@@ -654,12 +670,8 @@
         (mcp/not-found! (str "Resource not found: " uri)))
       (let [raw (if static
                   ((:handler static) ctx uri)
-                  ((:handler tmpl) ctx uri vars))
-            norm (normalize-contents uri raw)]
-        (check-input-request-capabilities! ctx
-          (if (and (map? norm) (mcp/input-required? norm))
-            norm
-            (cacheable srv {"contents" norm})))))))
+                  ((:handler tmpl) ctx uri vars))]
+        (check-input-request-capabilities! ctx (normalize-resource-result srv uri raw))))))
 
 (defn- handle-prompts-list [srv _ctx params]
   (let [[page next-cursor] (paginate srv :prompts (:prompts srv) (get params "cursor"))]
@@ -669,10 +681,9 @@
 (defn- normalize-prompt-result [p v]
   (cond
     (map? v) v
-    (sequential? v) (into {} (remove (fn [[_ x]] (nil? x))
-                                     {"description" (:description p) "messages" (vec v)}))
-    (string? v) {"description" (:description p)
-                 "messages" [(mcp/user-message (mcp/text v))]}
+    (sequential? v) (mcp/prune {"description" (:description p) "messages" (vec v)})
+    (string? v) (mcp/prune {"description" (:description p)
+                            "messages" [(mcp/user-message (mcp/text v))]})
     :else (mcp/internal-error! (str "Prompt " (pr-str (:name p)) " returned an unusable value"))))
 
 (defn- handle-prompts-get [srv ctx params]
@@ -687,24 +698,34 @@
       (check-input-request-capabilities! ctx
         (normalize-prompt-result prompt ((:handler prompt) ctx args))))))
 
+(defn- at-most-100
+  "CompletionValues may hold 100 values; the rest is told by total and
+   hasMore."
+  [completion]
+  ;; a handler may return a lazy seq: walk it once
+  (let [values (vec (get completion "values"))
+        n (count values)]
+    (cond-> (assoc completion "values" values)
+      (> n 100) (assoc "values" (subvec values 0 100)
+                       "total" (get completion "total" n)
+                       "hasMore" true))))
+
 (defn- handle-completion [srv ctx params]
-  (let [f (:completions srv)]
+  (let [f (:completions srv)
+        {:strs [ref argument context]} params]
     (when-not f (mcp/error! mcp/method-not-found "This server does not support completions"))
-    (let [ref (get params "ref")
-          argument (get params "argument")
-          context (get params "context")
-          v (f ctx ref argument context)
-          completion (cond
-                       (map? v) v
-                       ;; `n` bound once: a handler may return a lazy seq,
-                       ;; and counting it twice walks it twice.
-                       (sequential? v) (let [n (count v)]
-                                         {"values" (vec (take 100 v))
-                                          "total" n
-                                          "hasMore" (> n 100)})
-                       (nil? v) {"values" []}
-                       :else (mcp/internal-error! "Completion handler returned an unusable value"))]
-      {"completion" completion})))
+    (when-not (map? ref)
+      (mcp/invalid-params! "completion/complete requires an object \"ref\" param"))
+    (when-not (and (map? argument) (string? (get argument "name")) (string? (get argument "value")))
+      (mcp/invalid-params! "completion/complete requires an \"argument\" param with a string \"name\" and \"value\""))
+    (let [v (f ctx ref argument context)]
+      {"completion"
+       (cond
+         (map? v) (at-most-100 v)
+         (sequential? v) (let [v (vec v)]
+                           (at-most-100 {"values" v "total" (count v) "hasMore" (> (count v) 100)}))
+         (nil? v) {"values" []}
+         :else (mcp/internal-error! "Completion handler returned an unusable value"))})))
 
 (defn- agreed-subscription-filter
   "The subset of the requested filter this server will honour. The
@@ -782,8 +803,20 @@
   ([srv message] (handle srv message nil))
   ([srv message {:keys [emit!]}]
    (let [collected (atom [])
-         emit (fn [n] (swap! collected conj n) (when emit! (emit! n)) n)
-         done (fn [response] {:response response :notifications @collected})
+         lock (Object.)
+         open? (atom true)
+         ;; The lock is held while a notification is written, so `done` waits
+         ;; for one that a thread of the handler is writing, and what that
+         ;; thread emits later is dropped.
+         emit (fn [n]
+                (locking lock
+                  (when @open?
+                    (swap! collected conj n)
+                    (when emit! (emit! n))
+                    n)))
+         done (fn [response]
+                (locking lock (reset! open? false))
+                {:response response :notifications @collected})
          error (message-error message)]
      (cond
        error
@@ -821,7 +854,9 @@
                    (assoc (done nil) :subscription {:id id :filter agreed}))
                  (if-let [f (or (method-table method)
                                 (when-let [g (get (:methods srv) method)]
-                                  (fn [_srv ctx _params] (g ctx message))))]
+                                  (fn [_srv ctx _params]
+                                    (let [r (g ctx message)]
+                                      (if (map? r) r (mcp/internal-error! (str "The handler of " method " returned no map")))))))]
                    (done (mcp/result-response id (with-server-info srv (f srv ctx params))))
                    (done (mcp/error-response id mcp/method-not-found
                                              (str "Method not found: " method)))))))
