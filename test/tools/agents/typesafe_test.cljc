@@ -259,3 +259,133 @@
   (is (= 1000 (ts/retry-delay-ms 1 (constantly 0.0))))
   (is (= 8000 (ts/retry-delay-ms 10 (constantly 0.0))))
   (is (= 6008 (ts/retry-delay-ms 10 (constantly 0.999999)))))
+
+;; ---------------------------------------------------------------------------
+;; What cannot be sent is refused before a request, and never retried
+;; ---------------------------------------------------------------------------
+
+(defn- thrown [f] (try (f) nil (catch Throwable e e)))
+
+(defn- texts
+  "Everything a log could show of e: messages and ex-data down the cause chain."
+  [e]
+  (apply str (map #(str % (pr-str (ex-data %))) (take-while some? (iterate ex-cause e)))))
+
+(defn- refused
+  "[:type, requests sent, sleeps] of a decide that has to throw."
+  [client & [opts]]
+  (let [{:keys [http calls]} (recording-http (fn [_] (ok "{}")))
+        sleeps (atom 0)
+        e      (binding [ts/*sleep-fn* (fn [_] (swap! sleeps inc))]
+                 (thrown #(ts/decide (merge {:http http} client) {"model" "m"} opts)))]
+    (is (not (str/includes? (texts e) "SECRET")))
+    [(:type (ex-data e)) (count @calls) @sleeps]))
+
+(deftest an-unusable-api-key-is-refused-and-not-shown
+  (doseq [k ["SECRET\n" (str "SECRET" (char 0)) (str "SECRET" (char 0x4e2d)) 'SECRET]]
+    (testing "when the client is built, from the option or the environment"
+      (doseq [f [#(ts/client {:api-key k}) #(ts/resolve-credentials {} (constantly (str k "\n")))]]
+        (let [e (thrown f)]
+          (is (= :tools.agents.typesafe/invalid-credentials (:type (ex-data e))))
+          (is (not (str/includes? (texts e) "SECRET"))))))
+    (testing "after assoc"
+      (is (= [:tools.agents.typesafe/invalid-credentials 0 0]
+             (refused (assoc (ts/client {:api-key "k"}) :api-key k)))))))
+
+(deftest a-request-that-cannot-be-built-is-not-retried
+  (let [client (ts/client {:api-key "k"})]
+    (doseq [[client opts type data]
+            [[(ts/client {:api-key "k" :base-url "http://SECRET host"}) nil :tools.agents.typesafe/invalid-options {:option :base-url}]
+             [(assoc client :base-url "SECRET/x") nil :tools.agents.typesafe/invalid-options {:option :base-url}]
+             [(assoc client :timeout-ms ##Inf) nil :tools.agents.typesafe/invalid-options {:option :timeout-ms}]
+             [client {:headers {"x-a" "SECRET\n"}} :tools.agents.typesafe/invalid-request {:header "x-a"}]
+             [client {:headers {"Host" "SECRET"}} :tools.agents.typesafe/invalid-request {:header "host"}]
+             [client {:headers {"Authorization" "SECRET\n"}} :tools.agents.typesafe/invalid-credentials {:header "authorization"}]]]
+      (let [sleeps (atom 0)
+            e      (binding [ts/*sleep-fn* (fn [_] (swap! sleeps inc))]
+                     (thrown #(ts/decide client {"model" "m"} opts)))]
+        (is (= [type data 0] [(:type (ex-data e)) (select-keys (ex-data e) [:option :header]) @sleeps]))
+        (is (not (str/includes? (texts e) "SECRET")))))))
+
+(defn- with-env [env f]
+  (with-redefs [tools.agents.typesafe/getenv env] (f)))
+
+(deftest a-blank-variable-is-unset-and-a-blank-option-is-refused
+  (doseq [blank ["" "  "]]
+    (with-env {"TYPESAFE_BASE_URL" blank "TYPESAFE_API_KEY" "k"}
+      #(is (= ["k" ts/default-base-url] ((juxt :api-key :base-url) (ts/client)))))
+    (with-env (constantly blank)
+      #(is (= :tools.agents.typesafe/missing-credentials (:type (ex-data (thrown ts/client))))))
+    (is (= :tools.agents.typesafe/invalid-credentials (:type (ex-data (thrown #(ts/client {:api-key blank}))))))
+    (is (= {:type :tools.agents.typesafe/invalid-options :option :base-url}
+           (ex-data (thrown #(ts/client {:api-key "k" :base-url blank})))))))
+
+(deftest user-information-in-the-base-url-is-refused
+  (let [bad "https://us:SECRET@fake.example"]
+    (doseq [f [#(ts/client {:api-key "k" :base-url bad})
+               #(with-env {"TYPESAFE_BASE_URL" bad} (fn [] (ts/client {:api-key "k"})))]]
+      (let [e (thrown f)]
+        (is (= {:type :tools.agents.typesafe/invalid-options :option :base-url} (ex-data e)))
+        (is (not (str/includes? (texts e) "SECRET")))))
+    (is (= [:tools.agents.typesafe/invalid-options 0 0]
+           (refused (assoc (ts/client {:api-key "k"}) :base-url bad))))))
+
+(deftest max-retries-is-normalised-or-refused
+  (doseq [[n sent] {0 1, 3 4, -3 1, 1.9 2, nil 3, "2" 3}]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status 529 :headers {} :body ""}))]
+      (no-sleep (fn []
+                  (thrown #(ts/decide (ts/client {:api-key "k" :http http :max-retries n}) {}))
+                  (is (= sent (count @calls)) (pr-str n))
+                  (reset! calls [])
+                  (thrown #(ts/decide (assoc (ts/client {:api-key "k" :http http}) :max-retries n) {}))
+                  (is (= sent (count @calls)) (str "after assoc: " (pr-str n)))))))
+  (doseq [n [##NaN ##Inf ##-Inf 1e300 10000000000000000000N]]
+    (is (= {:type :tools.agents.typesafe/invalid-options :option :max-retries}
+           (ex-data (thrown #(ts/client {:api-key "k" :max-retries n})))) (pr-str n))
+    (is (= [:tools.agents.typesafe/invalid-options 0 0]
+           (refused (assoc (ts/client {:api-key "k"}) :max-retries n))) (pr-str n))))
+
+(deftest a-body-no-transport-may-return-is-a-connection-error
+  (doseq [status [200 500] body [42 {}]]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status status :headers {} :body body}))
+          e (no-sleep (fn [] (thrown #(ts/decide (ts/client {:api-key "k" :http http :max-retries 1}) {}))))]
+      (is (= [:tools.agents.typesafe/api-connection-error 2] [(:type (ex-data e)) (count @calls)]) (pr-str status body)))))
+
+(deftest probabilities-only-for-choice-and-score
+  (let [response {"answers" (into {} (for [t ["noul" "box" "choice" "score" "other"]]
+                                       [t {"type" t "probabilities" {"a" 0.5}}]))}]
+    (is (= {"noul" nil "box" nil "choice" {"a" 0.5} "score" {"a" 0.5} "other" nil}
+           (into {} (map #(vector % (ts/probabilities response %))) (keys (get response "answers")))))))
+
+;; ---------------------------------------------------------------------------
+;; The rest of the TypeSafe table in docs/qa/core.md
+;; ---------------------------------------------------------------------------
+
+(deftest a-header-of-the-call-wins-whatever-its-case
+  (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))
+        c (ts/client {:api-key "k" :base-url "http://x" :http http :headers {"X-Trace" "client" "x-only" "client"}})]
+    (ts/decide c {} {:headers {"x-TRACE" "call"}})
+    (is (= {"x-trace" "call" "x-only" "client" "authorization" "Bearer k"}
+           (select-keys (:headers (first @calls)) ["x-trace" "X-Trace" "x-TRACE" "x-only" "authorization"])))))
+
+(deftest every-status-has-its-type-message-and-retry-rule
+  (doseq [[status type retried?]
+          [[302 "api-status-error"] [400 "bad-request-error"] [401 "authentication-error"] [403 "permission-denied-error"]
+           [404 "not-found-error"] [422 "unprocessable-entity-error"] [429 "rate-limit-error" true]
+           [500 "internal-server-error"] [503 "internal-server-error"] [529 "overloaded-error" true]]
+          [body message] [["{\"detail\":\"text\"}" "text"] ["{\"error\":{\"message\":\"gateway\"}}" "gateway"] ["" (str status)]]]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status status :headers {"retry-after" "30"} :body body}))
+          sleeps (atom [])
+          client (ts/client {:api-key "k" :base-url "http://x" :http http :max-retries 1})
+          e      (binding [ts/*sleep-fn* #(swap! sleeps conj %)]
+                   (try (ts/decide client {}) nil (catch Exception e e)))]
+      (is (= [(keyword "tools.agents.typesafe" type) status] ((juxt :type :status) (ex-data e))))
+      (is (str/includes? (ex-message e) message) (str status " " (pr-str body)))
+      (is (= (if retried? [2 1] [1 0]) [(count @calls) (count @sleeps)]) (str status))
+      (is (every? #(<= 374 % 500) @sleeps) "the computed delay, not the 30 s of the header"))))
+
+(deftest an-empty-2xx-is-nil
+  (doseq [body ["" nil]]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body body}))]
+      (is (nil? (ts/decide (ts/client {:api-key "k" :base-url "http://x" :http http}) {})))
+      (is (= 1 (count @calls))))))

@@ -76,8 +76,10 @@ does not send it.
             :api-key  (System/getenv "EXPERIENTIAL_API_KEY")})
 ```
 
-`:base-url` is the host only, and the library appends `/v1/...` itself. It
-also resolves from `TYPESAFE_BASE_URL`, a name this library made up. The
+`:base-url` is the host only, and the library appends `/v1/...` itself. One with
+user information (`https://user:password@host`) is refused. It also resolves
+from `TYPESAFE_BASE_URL`, a name this library made up; a blank variable counts
+as unset. The
 client never falls back to `EXPERIENTIAL_API_KEY` on its own. If it did, a
 missing `:base-url` would send that key to `api.typesafe.ai`.
 
@@ -124,11 +126,17 @@ reads `HTTP 422 body.questions.x.criteria: Field required`.
 | no response (a timeout adds `:timeout? true`) | `:tools.agents.typesafe/api-connection-error` |
 | malformed JSON | `:tools.agents.typesafe/json-parse-error` / `json-encode-error` |
 | no key | `:tools.agents.typesafe/missing-credentials` |
-| bad `:http`, `:json` or timeout option | `:tools.agents.typesafe/invalid-options` |
+| a key that is blank or cannot be sent in a header, such as one ending in a line break; it is not shown | `:tools.agents.typesafe/invalid-credentials` |
+| bad `:http`, `:json`, `:base-url` or timeout, `:max-retries` NaN, infinite or beyond a long (`:option` in `ex-data`) | `:tools.agents.typesafe/invalid-options` |
+| another header that cannot be sent (its name in `:header`) | `:tools.agents.typesafe/invalid-request` |
+
+The last three are thrown before any I/O, have only the keys named here, and are
+never retried.
 
 The client retries 429, 529 and transport failures up to `:max-retries`
 times (default 2). The backoff is `min(8 s, 0.5 s × 2^n) × (1 − 0.25·rand)`.
-It does not honor `Retry-After`, because none is documented. Tests rebind
+It does not honor `Retry-After`, because none is documented. An interruption is
+not retried and propagates as `InterruptedException`. Tests rebind
 `*sleep-fn*`.
 
 Only the 422 shape is documented. The 401, 429 and 529 bodies are

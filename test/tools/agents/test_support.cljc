@@ -301,3 +301,26 @@
     (reify token/TokenSource
       (-token [_] (str "call-" (swap! n inc)))
       (-invalidate [_ _] false))))
+
+(defn start-raw-server!
+  "Raw-socket server on an OS-assigned port that answers every request with
+   the exact String `answer`, then closes the connection: for bytes that no
+   HTTP server would send. Identical code on both runtimes. Returns {:port
+   :stop! :heads atom}; :heads holds the header lines of each request as they
+   came."
+  [answer]
+  (let [ss      (java.net.ServerSocket. 0 50 (java.net.InetAddress/getByName "127.0.0.1"))
+        running (atom true)
+        heads   (atom [])]
+    (future
+      (while @running
+        (try
+          (with-open [sock (.accept ss)]
+            (let [rdr  (java.io.BufferedReader. (java.io.InputStreamReader. (.getInputStream sock) "ISO-8859-1"))
+                  head (loop [lines []] (let [line (.readLine rdr)] (if (seq line) (recur (conj lines line)) lines)))
+                  len  (some #(second (re-matches #"(?i)content-length:\s*(\d+)\s*" %)) head)]
+              (dotimes [_ (if len (parse-long len) 0)] (.read rdr))
+              (swap! heads conj head)
+              (doto (.getOutputStream sock) (.write (chunk-bytes answer)) (.flush))))
+          (catch java.io.IOException _ nil))))
+    {:port (.getLocalPort ss) :heads heads :stop! (fn [] (reset! running false) (.close ss))}))

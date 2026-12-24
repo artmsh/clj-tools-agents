@@ -187,3 +187,9 @@
                    (retry/with-retries (status-policy [{:status 500} {:status 200}] calls (atom [])
                                                       :sleep! (fn [_] (throw (InterruptedException.)))))))
       (is (= 1 (count @calls))))))
+
+(deftest max-retries-normalises-the-option
+  (doseq [[n expected] [[nil 2] ["3" 2] [:x 2] [0 0] [5 5] [-1 0] [Long/MIN_VALUE 0] [1.9 1] [-0.5 0] [7/2 3]
+                        [Long/MAX_VALUE Long/MAX_VALUE] [3N 3] [1e3M 1000]
+                        [##NaN nil] [##Inf nil] [##-Inf nil] [1e300 nil] [9223372036854775808N nil]]]
+    (is (= expected (retry/max-retries n 2)) (pr-str n))))

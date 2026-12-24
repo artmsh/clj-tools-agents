@@ -98,7 +98,10 @@ Successful result shape:
  :response {...}}
 ```
 
-Failed provider calls are captured instead of aborting multi-provider flows:
+Whatever a provider call throws, an `Error` such as `StackOverflowError` too, is
+captured instead of aborting multi-provider flows. Only an interruption
+propagates: interrupting the thread that waits in `parallel` or `fuse` also
+stops the provider calls that still run.
 
 ```clojure
 {:id :primary
@@ -151,8 +154,10 @@ Fused result shape:
            {:id :reviewer ...}]}
 ```
 
-If every provider fails, `:status` is `:error`, `:answer` is `nil`, and
-`:results` still contains one error result per provider.
+A provider that succeeds without a text (`nil` or blank, a tool call for
+example) keeps its `:ok` result but adds nothing to `:answer` or `:texts`. If no
+provider gives a text, `:status` is `:error`, `:answer` is `nil`, and `:results`
+still contains one result per provider.
 
 ## Cheatsheet
 
@@ -169,17 +174,17 @@ Normalized result fields:
 | `:id` | provider `:id`, or `:provider` if no id was supplied |
 | `:provider` | provider kind |
 | `:status` | `:ok` or `:error` |
-| `:text` | successful extracted text |
+| `:text` | extracted text; may be `nil` or blank |
 | `:response` | raw provider response map |
-| `:error` | captured provider exception |
+| `:error` | captured `Throwable` of the provider |
 
 Fused result fields:
 
 | Field | Meaning |
 | --- | --- |
-| `:status` | `:ok` when at least one provider succeeded, else `:error` |
-| `:answer` | successful texts joined with newlines, or `nil` |
-| `:texts` | vector of successful provider texts |
+| `:status` | `:ok` when at least one provider gave a text, else `:error` |
+| `:answer` | those texts joined with newlines, or `nil` |
+| `:texts` | vector of the texts that are not blank |
 | `:results` | all normalized provider results in provider spec order |
 
 Provider behavior:
@@ -198,5 +203,6 @@ Provider behavior:
 - Provider retries and tool-call helpers are supplied by
   `tools.agents.openai`/`tools.agents.anthropic`. `tools.agents.fusion`
   itself only normalizes and coordinates provider calls.
-- An unsupported `:provider` (without a `:call` hook) throws `ex-info` with
+- An unsupported `:provider` (without a `:call` hook) gives an `:error` result
+  whose `:error` is an `ex-info` with
   `{:type :tools.agents.fusion/unsupported-provider}`.

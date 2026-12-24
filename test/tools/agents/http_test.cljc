@@ -4,7 +4,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [clojure.string :as str]
             [tools.agents.http :as http]
-            [tools.agents.test-support :refer [start-abort-server! start-server! start-stall-server!]]))
+            [tools.agents.test-support :refer [start-abort-server! start-raw-server! start-server! start-stall-server!]]))
 
 (defn- url [port path] (str "http://127.0.0.1:" port path))
 
@@ -426,3 +426,118 @@
       (finally (stop!))))
   (is (= :tools.agents.http/invalid-request
          (:type (ex-data (thrown #(http/client {:connect-timeout-ms Long/MAX_VALUE})))))))
+
+(deftest string-body-coerces-injected-bodies
+  (is (= [nil "" "ö" "ö"] (map http/string-body [nil "" "ö" (.getBytes "ö" "UTF-8")])))
+  (doseq [body [42 {} (http/stream-body "x")]]
+    (is (= :tools.agents.http/invalid-response (:type (ex-data (thrown #(http/string-body body))))))))
+
+;; ---------------------------------------------------------------------------
+;; The rest of the HTTP table in docs/qa/core.md
+;; ---------------------------------------------------------------------------
+
+(deftest a-cleartext-request-offers-no-http-2
+  (let [{:keys [port stop! heads]} (start-raw-server! "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")]
+    (try
+      (http/request! {:method :post :url (url port "/x") :body "{}" :timeout-ms 10000})
+      (is (= "POST /x HTTP/1.1" (ffirst @heads)))
+      (is (not-any? #(re-find #"(?i)upgrade|http2-settings" %) (first @heads)) (pr-str @heads))
+      (finally (stop!)))))
+
+(deftest every-status-is-returned-after-one-request
+  (doseq [[status body] [[200 ""] [204 nil] [304 nil] [404 "no"] [404 ""] [500 "boom"] [500 ""]
+                         [301 "moved"] [302 ""] [307 ""] [308 ""]]
+          method [:get :post]]
+    (let [target (start-raw-server! "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+          {:keys [port stop! heads]}
+          (start-raw-server! (str "HTTP/1.1 " status " X\r\nlocation: " (url (:port target) "/t") "\r\n"
+                                  (when body (str "content-length: " (count body) "\r\n")) "\r\n" body))]
+      (try
+        (let [resp (http/request! {:method method :url (url port "/a") :headers {"x-api-key" "k"} :timeout-ms 10000})]
+          (is (= [status (or body "")] ((juxt :status :body) resp)))
+          (is (= [1 0] [(count @heads) (count @(:heads target))]) (str status ": a redirect is not followed")))
+        (finally (stop!) ((:stop! target)))))))
+
+(deftest a-cut-answer-is-a-transport-failure-without-a-body
+  (doseq [[what answer] {"before the headers"        ""
+                         "in the headers"            "HTTP/1.1 200 OK\r\ncontent-le"
+                         "in a sized body"           "HTTP/1.1 200 OK\r\ncontent-length: 10\r\n\r\nabc"
+                         "in a chunked body"         "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n5\r\nab"
+                         "an answer that is not HTTP" "hello\r\n\r\n"}
+          as [:string :bytes]]
+    (let [{:keys [port stop!]} (start-raw-server! answer)]
+      (try
+        (let [e (thrown #(http/request! {:method :get :url (url port "/") :as as :timeout-ms 10000}))]
+          (is (instance? java.io.IOException e) what)
+          (is (not (http/timeout-exception? e)) what))
+        (finally (stop!))))))
+
+(deftest a-timed-out-body-closes-its-connection
+  (let [{:keys [port stop! closed]} (start-stall-server! {:mode :body})]
+    (try
+      (doseq [as [:string :bytes]]
+        (is (http/timeout-exception? (thrown #(http/request! {:method :get :url (url port "/") :as as :timeout-ms 300})))))
+      (loop [n 0] (when (and (< @closed 2) (< n 500)) (Thread/sleep 10) (recur (inc n))))
+      (is (= 2 @closed))
+      (finally (stop!)))))
+
+(deftest a-connect-without-an-answer-ends-at-its-own-timeout
+  ;; A listener that accepts nothing and whose queue is full leaves a connect unanswered.
+  (let [lo   (java.net.InetAddress/getByName "127.0.0.1")
+        ss   (java.net.ServerSocket. 0 1 lo)
+        port (.getLocalPort ss)
+        fill (doall (repeatedly 6 #(let [s (java.net.Socket.)]
+                                     (try (.connect s (java.net.InetSocketAddress. lo (int port)) 100)
+                                          (catch java.io.IOException _ nil))
+                                     s)))]
+    (try
+      (let [[e ms] (elapsed-ms #(http/request! {:method :get :url (url port "/") :connect-timeout-ms 200 :timeout-ms 20000}))]
+        (is (http/timeout-exception? e))
+        (is (< ms 10000) "not the timeout of the response"))
+      (finally (run! #(.close ^java.net.Socket %) fill) (.close ss)))))
+
+(defn- parse-multipart
+  "The parts of a multipart body as [header lines, content], split at the
+   delimiter lines as RFC 2046 has it. ISO-8859-1 keeps every byte."
+  [^bytes bs boundary]
+  (let [parts (str/split (str "\r\n" (String. bs "ISO-8859-1"))
+                         (re-pattern (java.util.regex.Pattern/quote (str "\r\n--" boundary))) -1)]
+    (is (= ["" "--\r\n"] [(first parts) (last parts)]))
+    (for [part (butlast (rest parts))]
+      (let [i (str/index-of part "\r\n\r\n")]
+        [(str/split (subs part 2 i) #"\r\n") (subs part (+ i 4))]))))
+
+(deftest no-name-or-content-can-add-a-part-or-a-header
+  (let [content "v\r\n--B-7\r\nx: y\r\n\r\nz"
+        names   ["a\"b" "a\r\nX-Evil: 1" "a\"; filename=\"z" "back\\slash" (str "n" (char 0xe9)) "--B-7f" "x\r\n--B-7f\r\n" "tab\there"]
+        parts   (mapcat (fn [n] [{:name n :content content} {:name "f" :filename n :content "c"}]) names)
+        parsed  (parse-multipart (concat-bytes (http/multipart-chunks parts "B-7f")) "B-7f")]
+    (is (= (take (count parts) (cycle [content "c"])) (map second parsed)))
+    (doseq [[headers _] parsed]
+      (is (= ["content-disposition"] (remove #{"content-type"} (map #(str/lower-case (first (str/split % #":"))) headers)))
+          (pr-str headers)))
+    (is (= (count parts) (count (distinct (map ffirst parsed)))) "names that differ stay different"))
+  (is (= 100 (count (set (repeatedly 100 #(http/*boundary-fn*))))) "each request has its own boundary"))
+
+(deftest a-body-that-cannot-be-sent-is-refused
+  (let [requests (atom 0)
+        {:keys [port stop!]} (start-server! 0 "/" (fn [_] (swap! requests inc) {:status 200 :body ""}))
+        dir     (.toFile (java.nio.file.Files/createTempDirectory "http-test" (make-array java.nio.file.attribute.FileAttribute 0)))
+        f       (java.io.File. dir "f.bin")
+        send!   (fn [req] (http/request! (merge {:method :post :url (url port "/") :timeout-ms 10000} req)))
+        either  (fn [x] [{:body x} {:multipart [{:name "a" :content x}]}])]
+    (try
+      (doseq [req (mapcat either [42 {} 'a [1]])]
+        (is (= :tools.agents.http/invalid-request (:type (ex-data (thrown #(send! req))))) (pr-str req)))
+      (doseq [req (mapcat either [(java.io.File. dir "missing") dir])]
+        (is (instance? Exception (thrown #(send! req))) (pr-str req)))
+      (is (zero? @requests))
+      (testing "a file that is deleted before it is sent again"
+        (doseq [req (either f)]
+          (reset! requests 0)
+          (spit f "0123456789")
+          (is (= 200 (:status (send! req))))
+          (.delete f)
+          (is (instance? Exception (thrown #(send! req))))
+          (is (= 1 @requests) "never a request with an empty file")))
+      (finally (stop!) (.delete f) (.delete dir)))))

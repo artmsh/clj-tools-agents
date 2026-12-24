@@ -279,3 +279,19 @@
         cut (subs s 0 (- (count s) 2))]
     (is (= "message_delta" (:event (last (sse/parse-string cut))))
         "message_stop without its blank line is not dispatched")))
+
+(deftest retry-beyond-a-long-is-ignored
+  (is (= [Long/MAX_VALUE Long/MAX_VALUE 7]
+         (map :retry (sse/parse-string (str "retry: 9223372036854775807\ndata: a\n\n"
+                                            "retry: 9223372036854775808\nretry: 99999999999999999999\ndata: b\n\n"
+                                            "retry: 00000000000000000000007\ndata: c\n\n"))))))
+
+(deftest large-events-and-many-events-take-seconds-at-most
+  (let [line   (apply str (repeat 10000000 "x"))
+        chunks (map #(subs line % (min (count line) (+ % 8192))) (range 0 (count line) 8192))
+        run    (fn [f] (deref (future (f)) 60000 :too-slow))]
+    (is (= [10000000] (run #(mapv (comp count :data) (sse/chunks->events (concat ["data: "] chunks ["\n\n"])))))
+        "one line of 10 MB")
+    (is (= [100000 "99999"]
+           (run #((juxt count (comp :data peek)) (vec (sse/chunks->events (map (fn [i] (str "data: " i "\n\n")) (range 100000)))))))
+        "100,000 events")))
