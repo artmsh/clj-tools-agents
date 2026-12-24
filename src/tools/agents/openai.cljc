@@ -791,10 +791,6 @@
     (and status (<= 200 status 299)) (assoc resp :body (http/stream-body body))
     :else (assoc resp :body (http/error-body resp timeout-ms))))
 
-(defn- absolute-http-url? [url]
-  (boolean (try (java.net.http.HttpRequest/newBuilder (java.net.URI/create url))
-                (catch IllegalArgumentException _ nil))))
-
 (defn- refused-request
   "The error of this namespace for a request tools.agents.http could not
    build, e. What was wrong is named, its value is not shown."
@@ -804,7 +800,7 @@
         (cond
           option
           [:invalid-options (str option " must be nil or a positive number of milliseconds up to 1e15") {:option option}]
-          (and (= :url problem) (not (absolute-http-url? base-url)))
+          (and (= :url problem) (not (http/absolute-http-url? base-url)))
           [:invalid-options ":base-url is not an absolute http(s) URL" {:option :base-url}]
           (and (= :header problem) (= "authorization" (str/lower-case (str header))))
           [:invalid-credentials "the authorization header has a character that cannot be sent" nil]
@@ -866,7 +862,8 @@
 
    req:
      :method     :get | :post | :delete | ... (default :post)
-     :path       endpoint path appended to the client's base-url, e.g. \"/files\"
+     :path       endpoint path appended to the client's base-url, e.g. \"/files\";
+                 one that does not begin with \"/\" is invalid-request
      :query      optional params map, bracket-encoded by
                  tools.agents.http/encode-params
      :body       optional JSON value (map, vector, ...), encoded by `write-json`
@@ -924,6 +921,8 @@
      (when-not (contains? #{:json :string :bytes :stream} as)
        (throw (ex-info (str label ": unsupported :as " (pr-str as) " — expected :json, :string, :bytes or :stream")
                        {:type :tools.agents.openai/invalid-request})))
+     (when-let [problem (validate/path-problem path)]
+       (throw (ex-info (str label ": the :path " problem) {:type :tools.agents.openai/invalid-request})))
      (when-not (= as :stream) (reject-streaming! label body multipart))
      (let [url         (endpoint-url (checked-base-url label (:base-url client)) path)
            codec       (client-codec client)

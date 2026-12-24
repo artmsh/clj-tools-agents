@@ -71,7 +71,8 @@
    bypasses the network entirely — the shape tests and demos use.
 
    Whatever a provider throws, an Error too, becomes its :error. Only an
-   interruption propagates: it is the wish of the caller to stop."
+   InterruptedException propagates: this runs on the thread of the caller,
+   whose wish it is to stop."
   [spec prompt]
   (try
     (let [raw (if (:call spec)
@@ -92,9 +93,11 @@
   "Call every spec in `provider-specs` concurrently against `prompt`, returning
    normalized results (see `provider-call`) in the same order as the input
    specs — not completion order. An interruption of the waiting caller
-   propagates and interrupts every provider call still running."
+   propagates and interrupts every provider call still running. An
+   InterruptedException a provider throws by itself is that provider's :error."
   [provider-specs prompt]
-  (let [futs (doall (map (fn [spec] (future (provider-call spec prompt))) provider-specs))]
+  (let [futs (doall (map (fn [spec] (future (try (provider-call spec prompt)
+                                                    (catch InterruptedException e (error-result spec e))))) provider-specs))]
     (try
       (mapv deref futs)
       (finally

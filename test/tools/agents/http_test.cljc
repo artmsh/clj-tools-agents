@@ -541,3 +541,36 @@
           (is (instance? Exception (thrown #(send! req))))
           (is (= 1 @requests) "never a request with an empty file")))
       (finally (stop!) (.delete f) (.delete dir)))))
+
+(defn- blocking-stream
+  "One byte, then neither read nor close ends before release is delivered:
+   both have to ask for the next part."
+  ^java.io.InputStream [release]
+  (java.io.SequenceInputStream.
+   (java.util.Collections/enumeration
+    (cons (java.io.ByteArrayInputStream. (.getBytes "x" "UTF-8")) (lazy-seq (deref release 30000 nil) nil)))))
+
+(deftest error-body-does-not-wait-for-a-close-that-blocks
+  (testing "when the time is up"
+    (let [release (promise)
+          [e ms]  (elapsed-ms #(http/error-body {:status 500 :body (blocking-stream release)} 200))]
+      (deliver release true)
+      (is (instance? java.net.http.HttpTimeoutException e))
+      (is (< ms 10000))))
+  (testing "after an interruption"
+    (let [release (promise) result (promise)
+          t (Thread. (fn [] (deliver result (try (http/error-body {:status 500 :body (blocking-stream release)}) (catch Throwable e e)))))]
+      (.start t)
+      (Thread/sleep 100)
+      (.interrupt t)
+      (is (instance? InterruptedException (deref result 10000 :still-waiting)))
+      (deliver release true)))
+  ;; Babashka's proxy cannot override InputStream's close.
+  #?(:bb nil
+     :clj (testing "when the body has arrived"
+            (let [release (promise)
+                  body    (proxy [java.io.FilterInputStream] [(http/stream-body "boom")] (close [] (deref release 30000 nil)))
+                  [r ms]  (elapsed-ms #(http/error-body {:status 500 :body body} 500))]
+              (deliver release true)
+              (is (= "boom" r))
+              (is (< ms 10000))))))
