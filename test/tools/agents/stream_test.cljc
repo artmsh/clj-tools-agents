@@ -285,3 +285,29 @@
         (is (instance? InterruptedException (deref result 10000 :timeout)))
         (is (= :failed (stream/outcome s))))
       (finally (stop!)))))
+
+(defn- fake-stream [text opts]
+  (stream/open-event-stream (merge {:request {:method :post :url "https://fake.example/x"}
+                                    :send!   (fn [_] {:status 200 :headers {} :body (input-stream text)})}
+                                   opts)))
+
+(deftest no-event-is-delivered-after-close!
+  ;; All of the text arrives in one read, so the later events are buffered when close! comes.
+  (doseq [[what text opts after]
+          [["an event"          "data: 1\n\ndata: 2\n\ndata: 3\n\n" {} identity]
+           ["the end"           "data: 1\n\n" {} identity]
+           ["the last event"    "data: 1\n\ndata: [DONE]\n\n" {:done? #(= "[DONE]" (:data %))} identity]
+           ["a malformed event" "data: 1\n\ndata: {\n\n" {:decode json/read-json} identity]
+           ["reduced"           "data: 1\n\ndata: 2\n\n" {} reduced]]]
+    (testing (str "close! during the first event, then " what)
+      (let [s (fake-stream text opts)]
+        (is (= 1 (reduce (fn [n _] (stream/close! s) (after (inc n))) 0 s)))
+        (is (= :cancelled (stream/outcome s))))))
+  (testing "a close! that comes after the end changes nothing"
+    (doseq [[outcome text opts f] [[:eof "data: 1\n\n" {} conj]
+                                   [:done "data: 1\n\n" {:done? (constantly true)} conj]
+                                   [:reduced "data: 1\n\n" {} (fn [acc _] (reduced acc))]]]
+      (let [s (fake-stream text opts)]
+        (reduce f [] s)
+        (stream/close! s)
+        (is (= outcome (stream/outcome s)))))))
