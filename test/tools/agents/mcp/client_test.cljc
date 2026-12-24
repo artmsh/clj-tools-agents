@@ -61,9 +61,9 @@
      {:name "t3" :handler (fn [_ _] "3")}
      {:name "t4" :handler (fn [_ _] "4")}]
     :prompts [{:name "greet" :handler (fn [_ _] [(mcp/user-message (mcp/text "hi"))])}]
-    :resources [{:name "r" :uri "test://r" :handler (fn [_ uri] "body")}]
+    :resources [{:name "r" :uri "test://r" :handler (fn [_ _uri] "body")}]
     :resource-templates [{:name "n" :uri-template "test://n/{id}"
-                          :handler (fn [_ uri vars] (str "n=" (get vars "id")))}]
+                          :handler (fn [_ _uri vars] (str "n=" (get vars "id")))}]
     :completions (fn [_ctx _ref argument _context]
                    (vec (filter #(str/starts-with? % (get argument "value" ""))
                                 ["ada" "alan"])))}))

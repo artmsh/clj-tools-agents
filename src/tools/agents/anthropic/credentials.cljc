@@ -58,7 +58,7 @@
             [tools.agents.http :as http]
             [tools.agents.json :as json]
             [tools.agents.token :as token])
-  (:import [java.nio.file CopyOption FileSystems Files LinkOption OpenOption Path
+  (:import [java.nio.file CopyOption FileSystems Files LinkOption OpenOption
             StandardCopyOption StandardOpenOption]
            [java.nio.file.attribute FileAttribute PosixFilePermission PosixFilePermissions]
            [java.nio.channels FileChannel]))
@@ -453,24 +453,23 @@
          token-file (when (seq token-file) token-file)
          literal?   (some? (getenv env-identity-token))]
      (when (and (seq rule-id) (seq org-id) (or token-file literal?))
-       (do
-         (workload-identity-source
-          (merge (select-keys opts [:http-fn :timeout-ms :refresh-skew-ms :now-ms])
-                 {:federation-rule-id rule-id
-                  :organization-id    org-id
-                  :service-account-id (getenv env-service-account-id)
-                  :workspace-id       (let [w (getenv env-workspace-id)] (when (seq w) w))
-                  :base-url           (or base-url (let [b (getenv env-base-url)] (when (seq b) b))
-                                          default-base-url)}
-                 (if token-file
-                   {:identity-token-file token-file}
-                   {:identity-token-fn
-                    (fn []
-                      (or (getenv env-identity-token)
-                          (identity-token-error!
-                           (str env-identity-token " is not set; the workload-identity chain selected "
-                                "this provider at construction time but the env var is no longer present.")
-                           nil)))}))))))))
+       (workload-identity-source
+        (merge (select-keys opts [:http-fn :timeout-ms :refresh-skew-ms :now-ms])
+               {:federation-rule-id rule-id
+                :organization-id    org-id
+                :service-account-id (getenv env-service-account-id)
+                :workspace-id       (let [w (getenv env-workspace-id)] (when (seq w) w))
+                :base-url           (or base-url (let [b (getenv env-base-url)] (when (seq b) b))
+                                        default-base-url)}
+               (if token-file
+                 {:identity-token-file token-file}
+                 {:identity-token-fn
+                  (fn []
+                    (or (getenv env-identity-token)
+                        (identity-token-error!
+                         (str env-identity-token " is not set; the workload-identity chain selected "
+                              "this provider at construction time but the env var is no longer present.")
+                         nil)))})))))))
 
 ;; ===========================================================================
 ;; Profiles (#36): configs/<profile>.json + credentials/<profile>.json

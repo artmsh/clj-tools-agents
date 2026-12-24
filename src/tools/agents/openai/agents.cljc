@@ -817,9 +817,9 @@
    turn events do not end the root turn (events guide). The event's \"turn\"
    then satisfies `turn-finished?`; only `.completed` is success."
   [event]
-  (boolean (and (map? event)
-                (contains? root-turn-terminal-types (get event "type"))
-                (nil? (get-in event ["turn" "subagent_id"])))))
+  (and (map? event)
+       (contains? root-turn-terminal-types (get event "type"))
+       (nil? (get-in event ["turn" "subagent_id"]))))
 
 (defn- event-failure
   "The ex-info the events guide's helper raises for `event`, or nil."

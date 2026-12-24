@@ -586,7 +586,7 @@
         (if (and data (keyword? (:type data)) (= "tools.agents.anthropic.error" (namespace (:type data))))
           (throw e)
           (let [timeout? (http/timeout-exception? e)]
-            (throw (ex-info (str caller-name ": " (if timeout? "request timed out" "connection failed") ": " (str e))
+            (throw (ex-info (str caller-name ": " (if timeout? "request timed out" "connection failed") ": " e)
                             (cond-> {:type :tools.agents.anthropic.error/api-connection :status nil :body nil}
                               timeout? (assoc :timeout? true))
                             e))))))))

@@ -2,7 +2,8 @@
   "Pure logic — zero I/O, zero network, identical on JVM Clojure and
    Babashka. Mock-server / transport-level coverage lives in
    tools.agents.anthropic.live-test."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.batches :as b]
             [tools.agents.stream :as stream]
@@ -376,12 +377,12 @@
         (is (= 1 @invalidations)))))
   (testing "second 401 throws; the auth retry does not consume the retry budget"
     (let [calls (atom 0) invalidations (atom 0)
-          attempt-fn (fn [] (swap! calls inc) ((throwing :tools.agents.anthropic.error/authentication 401 nil)))]
-      (let [e (try (a/request-with-retries! 3 attempt-fn {:on-unauthorized #(do (swap! invalidations inc) true)})
-                   nil (catch Exception e e))]
-        (is (= 401 (:status (ex-data e))))
-        (is (= 2 @calls))
-        (is (= 1 @invalidations)))))
+          attempt-fn (fn [] (swap! calls inc) ((throwing :tools.agents.anthropic.error/authentication 401 nil)))
+          e (try (a/request-with-retries! 3 attempt-fn {:on-unauthorized #(do (swap! invalidations inc) true)})
+                 nil (catch Exception e e))]
+      (is (= 401 (:status (ex-data e))))
+      (is (= 2 @calls))
+      (is (= 1 @invalidations))))
   (testing "a 429 after the auth retry still gets the full retry budget"
     (let [calls (atom 0)
           attempt-fn (fn [] (case (swap! calls inc)
@@ -839,9 +840,9 @@
 
 (deftest injected-http-carries-batches
   (let [{:keys [http calls]} (recording-http
-                              (fn [req]
+                              (fn [_]
                                 {:status 200 :headers {}
-                                 :body (str "{\"custom_id\":\"a\"}\n{\"custom_id\":\"b\"}\n")}))
+                                 :body "{\"custom_id\":\"a\"}\n{\"custom_id\":\"b\"}\n"}))
         c (a/client {:api-key "k" :base-url "https://fake.example" :http http})]
     (is (= ["a" "b"] (map #(get % "custom_id") (b/batches-results c "msgbatch_1"))))
     (is (= "https://fake.example/v1/messages/batches/msgbatch_1/results" (:url (first @calls))))))
@@ -982,7 +983,7 @@
     (a/messages-create c req)
     (a/messages-create (assoc c :timeout-ms 42) req)
     (a/request! c "t" {:method :get :path "/v1/models" :timeout-ms nil :connect-timeout-ms 7})
-    (into [] (a/messages-stream (assoc c :timeout-ms 9) req))
+    (run! identity (a/messages-stream (assoc c :timeout-ms 9) req))
     (is (= [[600000 5000] [42 5000] [nil 7] [9 5000]]
            (mapv (juxt :timeout-ms :connect-timeout-ms) @calls)))))
 

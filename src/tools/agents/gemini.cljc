@@ -142,7 +142,7 @@
   ((:read json-codec) s))
 
 ;; ---------------------------------------------------------------------------
-;; Process boundary — `getenv`, `sleep!` and `now-ms` are testability seams.
+;; Process boundary — `getenv` and `sleep!` are testability seams.
 ;; Network I/O is tools.agents.http/request!, called from send-json! below.
 ;; ---------------------------------------------------------------------------
 
@@ -154,8 +154,6 @@
     (when (pos? ms)
       (Thread/sleep ms)
       nil)))
-
-(defn- now-ms [] (System/currentTimeMillis))
 
 ;; Rebindable retry sleep — same pattern as tools.agents.anthropic's
 ;; *sleep-fn*: tests bind this to a no-op so the retry-loop tests below run in

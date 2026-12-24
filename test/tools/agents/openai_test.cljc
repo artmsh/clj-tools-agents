@@ -2,7 +2,9 @@
   "Pure logic — zero I/O, zero network, identical on JVM Clojure and
    Babashka. Mock-server / transport-level coverage lives in
    tools.agents.openai.live-test."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:refer-clojure :exclude [chunk])
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [tools.agents.openai :as oai]
             [tools.agents.openai.embeddings :as embeddings]
             [tools.agents.openai.files :as files]
@@ -842,7 +844,7 @@
     (oai/responses-create c {"model" "m"})
     (oai/responses-create (assoc c :timeout-ms 42) {"model" "m"})
     (oai/request! c {:method :get :path "/models" :timeout-ms nil :connect-timeout-ms 7})
-    (into [] (oai/responses-stream (fake-client http :timeout-ms 9) {"model" "m"}))
+    (run! identity (oai/responses-stream (fake-client http :timeout-ms 9) {"model" "m"}))
     (is (= [[600000 5000] [42 5000] [nil 7] [9 5000]]
            (mapv (juxt :timeout-ms :connect-timeout-ms) @calls)))))
 

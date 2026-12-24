@@ -61,7 +61,8 @@
    URL-building regression."
   [port route handler]
   #?(:bb
-     (let [server (hk/run-server
+     (let [_      route ; ignored, see above
+           server (hk/run-server
                     (fn [req]
                       (let [bs   (if (:body req)
                                    (.readAllBytes ^java.io.InputStream (:body req))

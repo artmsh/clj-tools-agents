@@ -215,7 +215,7 @@
           (is (= 3 (reduce + 0 s)))))
       (testing "a decode failure propagates and closes the stream"
         (let [s (open port "/s" :decode json/read-json)
-              e (try (into [] s) nil (catch Exception e e))]
+              e (try (run! identity s) nil (catch Exception e e))]
           (is (some? e))
           (is (= :failed (stream/outcome s)))))
       (finally (stop!)))))
@@ -247,7 +247,7 @@
           (is (= :failed (stream/outcome s)))))
       (testing ":on-read-error maps it to the client's own error"
         (let [s (open port "/s" :on-read-error (fn [ex] (ex-info "conn" {:type :client/connection} ex)))
-              e (try (into [] s) nil (catch Exception e e))]
+              e (try (run! identity s) nil (catch Exception e e))]
           (is (= :client/connection (:type (ex-data e))))
           (is (instance? java.io.IOException (ex-cause e)))))
       (finally (stop!)))))

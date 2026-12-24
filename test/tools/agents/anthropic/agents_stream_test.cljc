@@ -391,7 +391,7 @@
               ev   (ma/await-resumed r {:on-event #(swap! seen conj (get % "id"))})]
           (is (= ["e2"] (ma/blocking-event-ids ev)))
           (is (= ["e2" "e3"] @seen))
-          (is (= :cancelled (stream/outcome (do (into [] stream) stream))) "closed, never read"))))))
+          (is (= :cancelled (stream/outcome (do (run! identity stream) stream))) "closed, never read"))))))
 
 (defn- resumed [history live]
   {:history history :stream live})

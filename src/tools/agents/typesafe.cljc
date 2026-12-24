@@ -246,7 +246,7 @@
 
 (defn- own-error? [e]
   (let [t (:type (ex-data e))]
-    (boolean (and (keyword? t) (= "tools.agents.typesafe" (namespace t))))))
+    (and (keyword? t) (= "tools.agents.typesafe" (namespace t)))))
 
 (defn- two-xx? [status]
   (boolean (and status (>= status 200) (< status 300))))

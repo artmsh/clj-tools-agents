@@ -39,8 +39,7 @@
    conditional; `search!` above it is plain, portable clojure.core, and takes
    its `http-get!` as an argument so it is exact rather than approximate to
    test."
-  (:require [tools.agents.mcp :as mcp]
-            [tools.agents.schema :as schema]
+  (:require [tools.agents.schema :as schema]
             [tools.agents.mcp.server :as server]
             [tools.agents.mcp.stdio :as stdio]
             #?@(:bb [[babashka.http-client]] :clj [])))

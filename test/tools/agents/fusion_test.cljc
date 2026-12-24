@@ -1,5 +1,6 @@
 (ns tools.agents.fusion-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is]]
             [tools.agents.fusion :as fusion]
             [tools.agents.json]))
 

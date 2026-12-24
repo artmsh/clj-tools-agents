@@ -286,7 +286,7 @@
        (str (pad-right "Metric" 25) (pad-right "Without PTC" 15) "With PTC")
        (str (pad-right "API calls" 25) (pad-right (:api-calls baseline) 15) (:api-calls ptc))
        (str (pad-right "Total tokens" 25) (pad-right tokens-b 15) tokens-p)
-       (str (pad-right "Token reduction" 25) (pad-right "-" 15) (str reduction "%"))])))
+       (str (pad-right "Token reduction" 25) (pad-right "-" 15) reduction "%")])))
 
 ;; JVM-only manual entry point (needs a real Anthropic account with PTC beta
 ;; access) — never exercised by the automated cross-runtime suite, same

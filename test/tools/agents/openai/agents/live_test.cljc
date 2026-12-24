@@ -637,7 +637,7 @@
   (let [turn-hits (atom 0)
         {:keys [port stop!]}
         (start-server! 0 "/v1/agents/sessions"
-          (fn [{:keys [method path] :as req}]
+          (fn [{:keys [method path]}]
             (cond
               (and (= method "POST") (= path "/v1/agents/sessions"))
               {:status 200 :body (canned-session "sess_1" "in_progress")}
@@ -1097,7 +1097,7 @@
         (is (true? (deref gone 5000 :timeout)) "server saw the client disconnect")
         (is (= :reduced (stream/outcome s)))
         (is (= :tools.agents.stream/consumed
-               (:type (ex-data (try (into [] s) nil (catch Exception e e)))))))
+               (:type (ex-data (try (run! identity s) nil (catch Exception e e)))))))
       (finally (stop!)))))
 
 (deftest sessions-events-stream-http-error-before-the-stream-is-typed

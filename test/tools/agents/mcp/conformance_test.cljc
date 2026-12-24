@@ -73,8 +73,8 @@
     :resources
     [{:name "fixed" :uri "test://fixed" :mime-type "text/plain"
       :handler (fn [_ctx uri] (mcp/text-contents uri "fixed body" "text/plain"))}
-     {:name "second" :uri "test://second" :handler (fn [_ctx uri] "second body")}
-     {:name "third" :uri "test://third" :handler (fn [_ctx uri] "third body")}]
+     {:name "second" :uri "test://second" :handler (fn [_ctx _uri] "second body")}
+     {:name "third" :uri "test://third" :handler (fn [_ctx _uri] "third body")}]
 
     :resource-templates
     [{:name "numbered" :uri-template "test://n/{id}"

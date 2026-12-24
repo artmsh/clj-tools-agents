@@ -6,7 +6,8 @@
    them until the test has seen what it sent.
 
    Ports are ephemeral (asked of the OS per test), not a fixed range."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [tools.agents.http :as http-req]
             [tools.agents.mcp :as mcp]
             [tools.agents.mcp.client :as client]

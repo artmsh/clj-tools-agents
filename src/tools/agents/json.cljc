@@ -275,7 +275,7 @@
      (try
        (first (parse-value fail s (skip-ws s 0)))
        (catch Exception e
-         (throw (ex-info (str prefix "/read-json: malformed JSON: " (str e))
+         (throw (ex-info (str prefix "/read-json: malformed JSON: " e)
                          {:type parse-type})))))))
 
 (declare ^:private read-lines)

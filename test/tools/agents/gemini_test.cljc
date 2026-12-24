@@ -323,7 +323,7 @@
         c (fake-client http)]
     (g/generate-content c "m" {})
     (g/generate-content (assoc c :timeout-ms 42 :connect-timeout-ms nil) "m" {})
-    (into [] (g/generate-content-stream (assoc c :timeout-ms 9) "m" {}))
+    (run! identity (g/generate-content-stream (assoc c :timeout-ms 9) "m" {}))
     (is (= [[600000 5000] [42 nil] [9 5000]]
            (mapv (juxt :timeout-ms :connect-timeout-ms) @calls)))))
 

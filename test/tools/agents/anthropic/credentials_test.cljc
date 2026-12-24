@@ -155,7 +155,7 @@
 (deftest refreshes-before-expiry-and-re-reads-the-token-file
   (let [assertions (atom [])
         now        (atom 1000000)
-        f          (temp-file (str "  jwt-one\n"))]
+        f          (temp-file "  jwt-one\n")]
     (with-server
       (fn [req]
         (let [n (count (swap! assertions conj (get (a/read-json (:body req)) "assertion")))]

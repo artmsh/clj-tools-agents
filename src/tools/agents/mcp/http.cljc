@@ -692,7 +692,9 @@
   ([srv {:keys [port host path allowed-origins tools-by-name]
          :or {port 0 host "127.0.0.1" path "/mcp"}}]
    (let [opts {:allowed-origins allowed-origins :tools-by-name tools-by-name}]
+     ;; each branch has a let of its own, which clj-kondo would like merged into the outer one
      #?(:bb
+        #_{:clj-kondo/ignore [:redundant-let]}
         (let [server (hk/run-server
                       (fn [req]
                         (if (not= path (:uri req))
@@ -708,6 +710,7 @@
            :server server
            :stop! (fn [] @(hk/server-stop! server) nil)})
         :clj
+        #_{:clj-kondo/ignore [:redundant-let]}
         (let [server (com.sun.net.httpserver.HttpServer/create
                       (java.net.InetSocketAddress. ^String host (int port)) 0)]
           (.createContext

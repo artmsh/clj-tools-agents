@@ -166,10 +166,10 @@
    byte chunks are merged."
   [parts boundary]
   (let [out    (java.io.ByteArrayOutputStream.)
-        chunks (transient [])
+        chunks (volatile! [])
         flush! (fn []
                  (when (pos? (.size out))
-                   (conj! chunks (.toByteArray out))
+                   (vswap! chunks conj (.toByteArray out))
                    (.reset out)))
         write! (fn [^bytes b] (.write out b 0 (alength b)))]
     (doseq [{:keys [content filename content-type] :as part} parts]
@@ -187,14 +187,14 @@
           (or (instance? java.io.File content)
               (instance? java.nio.file.Path content)
               (instance? java.io.InputStream content))
-          (do (flush!) (conj! chunks content))
+          (do (flush!) (vswap! chunks conj content))
           :else (throw (ex-info (str "tools.agents.http/multipart-chunks: unsupported :content for part "
                                      (pr-str (:name part)) ": " (pr-str (type content)))
                                 {:type :tools.agents.http/invalid-request})))
         (write! (utf8 "\r\n"))))
     (write! (utf8 (str "--" boundary "--\r\n")))
     (flush!)
-    (persistent! chunks)))
+    @chunks))
 
 ;; ---------------------------------------------------------------------------
 ;; java.net.http plumbing
