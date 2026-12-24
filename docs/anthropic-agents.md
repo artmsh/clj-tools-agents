@@ -379,8 +379,9 @@ the `event_ids` the guide names as the calls still to answer. Otherwise it
 awaits the stream, and also when a user event that starts work (a message, a
 tool result, a confirmation; not an interrupt) follows the last idle, or was
 sent before it and is still queued, with a `processed_at` of null: a turn is
-pending then. A message queued behind a `requires_action` does not count, it waits
-for the answers to the open calls. A `session.error` the history already has for the turn in
+pending then. At a `requires_action` only a tool result or a confirmation counts:
+a message sent before or after that idle waits for the answers, so the idle is
+returned and names the calls. A `session.error` the history already has for the turn in
 progress counts as if the stream had brought it, a terminal one at once;
 `:on-event` sees only the events of the stream. `current-idle` is the bare locator (the last status event
 when it is an idle, whatever its stop reason).

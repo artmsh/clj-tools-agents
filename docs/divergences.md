@@ -130,7 +130,7 @@ HTTP-level rows of the main table apply per provider.
 | failure keywords | `:tools.agents.openai/turn-failed` (`:turn :error`), `turn-cancelled` (`:turn`), `session-failed`, `poll-timeout` (`:turn :timeout-ms`), `stream-truncated`, `stream-error` | `:tools.agents.anthropic/turn-failed` (`:event :error :stop-reason`), `budget-reached`, `turn-refused` (`:stop-details`), `session-error` (`:error`), `session-terminated`, `stream-truncated`; all `:status nil :body nil` on both sides |
 | budget | none | `budget_reached` idle; resumed only by `sessions-update` of `"budget"` |
 | stream endpoint | `GET …/events?stream=true`, plus `sessions-create-stream` | `GET …/events/stream?beta=true`; no create-and-stream: create without `initial_events`, open the stream, then `send-message`; or create with `initial_events` (the session is already running when the call returns) and catch up with `resume-stream` |
-| reconnect | documented as reconcile from `sessions-retrieve` + `sessions-items-list`; no helper | `resume-stream`: new stream, full history, tail minus seen ids; `await-resumed` settles a session already paused or terminated from the history, unless work sent after that is pending |
+| reconnect | documented as reconcile from `sessions-retrieve` + `sessions-items-list`; no helper | `resume-stream`: new stream, full history, tail minus seen ids; `await-resumed` settles a session already paused or terminated from the history, unless work sent after that is pending (at a `requires_action` only an answer is, not a message) |
 | saved output | `sessions-items-list`, `items-output-text` | the event history itself (`sessions-events-list`, `agent.message` events) |
 
 ## In-stream error events
