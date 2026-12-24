@@ -127,7 +127,9 @@ static env credential shadows configured WIF: this library has no logger.
   `ANTHROPIC_BASE_URL`) — override it to point at a local mock server or a
   third-party Anthropic-compatible gateway (see `examples/anthropic/custom_gateway.clj`).
   A blank one, or one with user information (`user:password@`), throws
-  `invalid-options`, without showing it.
+  `invalid-options`, without showing it. The base URL, the credential and
+  `:max-retries` are checked again at each request, for a client changed with
+  `assoc`.
 - `:betas` — a seq of beta-feature flag strings (e.g.
   `["advanced-tool-use-2025-11-20"]` for Programmatic Tool Calling), sent as
   a comma-joined `anthropic-beta` header. Analogous to the Python SDK's

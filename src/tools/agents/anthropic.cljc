@@ -135,6 +135,25 @@
                     {:type :tools.agents.anthropic.error/invalid-credentials})))
   value)
 
+(defn- check-base-url!
+  "url, when it is a base URL a client may have; else throws :invalid-options
+   without showing it. Like the other options it is checked when the client is
+   built and at every request, because a client may be changed with assoc."
+  [caller-name url]
+  (when-let [problem (if (and (string? url) (not (str/blank? url)))
+                       (some->> (validate/userinfo-problem url) (str "the base URL "))
+                       ":base-url must be a non-blank String")]
+    (throw (ex-info (str caller-name ": " problem)
+                    {:type :tools.agents.anthropic.error/invalid-options :option :base-url})))
+  url)
+
+(defn- check-max-retries! [caller-name max-retries]
+  (let [n (or max-retries default-max-retries)]
+    (when-not (and (integer? n) (>= n 0))
+      (throw (ex-info (str caller-name ": :max-retries must be a non-negative integer, got: " (pr-str n))
+                      {:type :tools.agents.anthropic.error/invalid-max-retries})))
+    n))
+
 (defn resolve-credentials
   "Pure credential-resolution logic, factored out for testability (mirrors
    the original Zig builtin's `resolveApiKeyValue` split — process env vars
@@ -332,12 +351,11 @@
                    {:type :tools.agents.anthropic.error/invalid-options}."
   ([] (client {}))
   ([opts]
-   (let [_           (when-not (or (nil? (:base-url opts))
-                                   (and (string? (:base-url opts)) (not (str/blank? (:base-url opts)))))
-                       (throw (ex-info "tools.agents.anthropic/client: :base-url must be a non-blank String"
-                                       {:type :tools.agents.anthropic.error/invalid-options :option :base-url})))
-         env-url     (getenv "ANTHROPIC_BASE_URL")
-         explicit    (or (:base-url opts) (when-not (str/blank? env-url) env-url))
+   (let [env-url     (getenv "ANTHROPIC_BASE_URL")
+         explicit    (if (some? (:base-url opts))
+                       (:base-url opts)
+                       (when-not (str/blank? env-url) env-url))
+         _           (when (some? explicit) (check-base-url! "tools.agents.anthropic/client" explicit))
          http-opt    (:http opts)
          _           (when (and (contains? opts :http) (not (http/request-fn? http-opt)))
                        (throw (ex-info (str "tools.agents.anthropic/client: :http must be a request fn "
@@ -353,19 +371,12 @@
                        (throw (ex-info (str "tools.agents.anthropic/client: " k " must be nil or a positive "
                                             "number of milliseconds, got: " (pr-str (get opts k)))
                                        {:type :tools.agents.anthropic.error/invalid-options :option k})))
-         _           (when-let [problem (validate/userinfo-problem explicit)]
-                       (throw (ex-info (str "tools.agents.anthropic/client: the base URL " problem)
-                                       {:type :tools.agents.anthropic.error/invalid-options :option :base-url})))
          creds       (resolve-client-credentials opts getenv (or explicit default-base-url)
                                                  (or http-opt http/request!))
          ;; kwarg > ANTHROPIC_BASE_URL > profile base_url > default (_client.py:231-240,260-274)
          base-url    (or explicit (:profile-base-url creds) default-base-url)
          creds       (dissoc creds :profile-base-url)
-         max-retries (or (:max-retries opts) default-max-retries)]
-     (when-not (and (integer? max-retries) (>= max-retries 0))
-       (throw (ex-info (str "tools.agents.anthropic/client: :max-retries must be a non-negative "
-                             "integer, got: " (pr-str max-retries))
-                        {:type :tools.agents.anthropic.error/invalid-max-retries})))
+         max-retries (check-max-retries! "tools.agents.anthropic/client" (:max-retries opts))]
      (map->AnthropicClient
       (cond-> (merge {:base-url base-url
                       :max-retries max-retries}
@@ -603,7 +614,11 @@
      (bearer-headers client (check-credential! ":auth-token" (:auth-token client)))
 
      (:credential-source client)
-     (let [tok (token/token! (:credential-source client))]
+     (let [src (:credential-source client)
+           _   (when-not (token/token-source? src)
+                 (throw (ex-info "tools.agents.anthropic: :credential-source must satisfy tools.agents.token/TokenSource"
+                                 {:type :tools.agents.anthropic.error/invalid-credentials})))
+           tok (token/token! src)]
        (on-token tok)
        (bearer-headers client (check-credential! "the token from :credential-source" tok)))
 
@@ -732,13 +747,14 @@
    `content-type: application/json` is sent on bodyless requests too, as
    anthropic-sdk-python's default_headers do."
   [client caller-name {:keys [method path query body headers as object?] :or {method :post as :json} :as opts}]
-  (let [url        (api-url (:base-url client) path)
+  (let [url        (api-url (check-base-url! caller-name (:base-url client)) path)
+        retries    (check-max-retries! caller-name (:max-retries client))
         codec      (client-codec client)
         body-str   (when (some? body) ((:write codec) body))
         src        (:credential-source client)
         used-token (volatile! nil)]
     (request-with-retries!
-     (or (:max-retries client) default-max-retries)
+     retries
      (fn [auth]
        (let [resp (send-http! client caller-name
                               (cond-> (merge (select-keys opts [:timeout-ms :connect-timeout-ms])
@@ -997,7 +1013,8 @@
    `stream-complete?` on the accumulated message."
   [client request]
   (let [caller-name "tools.agents.anthropic/messages-stream"
-        url         (api-url (:base-url client) "/v1/messages")
+        url         (api-url (check-base-url! caller-name (:base-url client)) "/v1/messages")
+        retries     (check-max-retries! caller-name (:max-retries client))
         codec       (client-codec client)
         body-str    ((:write codec) (-> (if (contains? request :stream) (dissoc request :stream) request)
                                     (assoc "stream" true)))
@@ -1007,7 +1024,7 @@
         resp-hdrs   (volatile! nil)
         open!       (fn [attempt]
                       (let [resp (request-with-retries!
-                                  (or (:max-retries client) default-max-retries)
+                                  retries
                                   (fn [auth]
                                     (vreset! headers auth)
                                     (let [resp (attempt)]
