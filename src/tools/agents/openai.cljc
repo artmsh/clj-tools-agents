@@ -58,7 +58,8 @@
             [tools.agents.json :as json]
             [tools.agents.retry :as retry]
             [tools.agents.stream :as stream]
-            [tools.agents.token :as token]))
+            [tools.agents.token :as token]
+            [tools.agents.validate :as validate]))
 
 ;; openai-python's default base_url INCLUDES the /v1 path segment (unlike
 ;; anthropic-sdk-python's host-only base_url) — endpoints are appended to it
@@ -142,6 +143,15 @@
 ;; Credentials / client construction
 ;; ---------------------------------------------------------------------------
 
+(defn- checked-credential
+  "s when it can be sent as a bearer credential, else throws
+   :tools.agents.openai/invalid-credentials saying what is wrong with `what`
+   and never showing its value."
+  [label what s]
+  (if-let [problem (validate/credential-problem s)]
+    (throw (ex-info (str label ": " what " " problem) {:type :tools.agents.openai/invalid-credentials}))
+    s))
+
 (defn resolve-credentials
   "Pure credential-resolution logic, factored out for testability (process env
    vars can't be reliably unset mid-test-run, so tests inject a fake getenv-fn
@@ -150,13 +160,16 @@
    openai-python's chain here collapses to a single auth mechanism: unlike
    anthropic-sdk-python's api_key-vs-auth_token split, every OpenAI request is
    authenticated with `Authorization: Bearer <api-key>`. Precedence: explicit
-   :api-key > OPENAI_API_KEY env var > throw. Returns {:api-key s}."
+   :api-key > OPENAI_API_KEY env var > throw. Returns {:api-key s}. A key
+   that cannot be sent (blank, not a String, or with a character no header
+   value may have, such as the line break at the end of a file) throws
+   :tools.agents.openai/invalid-credentials, without the key."
   [{:keys [api-key]} getenv-fn]
-  (if api-key
-    {:api-key api-key}
+  (if (some? api-key)
+    {:api-key (checked-credential "tools.agents.openai/client" ":api-key" api-key)}
     (let [env-key (getenv-fn "OPENAI_API_KEY")]
       (if (seq env-key)
-        {:api-key env-key}
+        {:api-key (checked-credential "tools.agents.openai/client" "OPENAI_API_KEY" env-key)}
         (throw (ex-info (str "tools.agents.openai/client: no credentials found — pass :api-key, "
                               "or set the OPENAI_API_KEY environment variable")
                          {:type :tools.agents.openai/missing-credentials}))))))
@@ -224,7 +237,12 @@
 
    opts:
      :api-key      explicit API key -> sent as `Authorization: Bearer <key>`
-                   (falls back to OPENAI_API_KEY). May be a zero-arg fn
+                   (falls back to OPENAI_API_KEY). One that cannot be sent
+                   (blank, not a String, a control character or line break,
+                   a character above U+00FF) throws
+                   {:type :tools.agents.openai/invalid-credentials}, here or,
+                   after `assoc`, before the request; the value is never
+                   shown. May be a zero-arg fn
                    returning the key (openai-python's callable `api_key`,
                    e.g. an Entra ID token provider): NOT called here, but
                    before every attempt, retries included, with no caching.
@@ -237,7 +255,10 @@
                    :api-key and OPENAI_API_KEY; passing both throws
                    {:type :tools.agents.openai/invalid-credentials}. A 401
                    invalidates the token and retries once outside
-                   :max-retries. The key is absent from the client otherwise.
+                   :max-retries. A source that returns something that cannot
+                   be sent (nil, blank, a line break) throws
+                   :tools.agents.openai/invalid-credentials before the
+                   attempt, not retried. The key is absent from the client otherwise.
      :organization optional org id -> sent as the `OpenAI-Organization` header
                    (falls back to OPENAI_ORG_ID; header omitted entirely when
                    unset, matching the SDK's Omit() behavior)
@@ -568,18 +589,21 @@
 (defn- attempt-credential
   "The bearer credential for ONE attempt: a token from the client's
    :credential-source (fetched or refreshed as needed; a fetch failure
-   propagates untyped, never retried as a connection error), else :api-key."
+   propagates untyped, never retried as a connection error), else :api-key.
+   Checked at every attempt: what cannot be a header value would otherwise
+   be quoted by the exception of the HTTP client."
   [label client]
-  (if-let [src (:credential-source client)]
-    (token/token! src)
-    (if (fn? (:api-key client))
+  (let [src (:credential-source client)
+        k   (:api-key client)]
+    (cond
+      src       (checked-credential label "the token of the :credential-source" (token/token! src))
       ;; `(assoc client :api-key f)`: same per-attempt call and validation
       ;; as a fn passed to `client`.
-      (token/token! (api-key-fn-source (:api-key client)))
-      (or (:api-key client)
-        (throw (ex-info (str label ": client has no :api-key — build it via "
-                             "tools.agents.openai/client")
-                        {:type :tools.agents.openai/missing-credentials}))))))
+      (fn? k)   (checked-credential label "the value of the :api-key fn" (token/token! (api-key-fn-source k)))
+      (some? k) (checked-credential label ":api-key" k)
+      :else     (throw (ex-info (str label ": client has no :api-key — build it via "
+                                     "tools.agents.openai/client")
+                                {:type :tools.agents.openai/missing-credentials})))))
 
 (defn- request-headers
   "Headers for ONE attempt. `request!` calls this before every attempt and
