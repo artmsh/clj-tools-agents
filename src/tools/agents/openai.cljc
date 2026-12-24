@@ -213,6 +213,15 @@
                           {:type :tools.agents.openai/invalid-api-key})))))
     (-invalidate [_ _] false)))
 
+(defn- checked-credential-source
+  "src when it is a TokenSource, else throws. Its class is named, never src
+   itself: it may be a key given under the wrong option."
+  [label src]
+  (when-not (token/token-source? src)
+    (throw (ex-info (str label ": :credential-source must satisfy tools.agents.token/TokenSource, got: " (type src))
+                    {:type :tools.agents.openai/invalid-credentials})))
+  src)
+
 (defn- resolve-client-credentials
   "The full credential chain `client` uses: an explicit :credential-source,
    else a zero-arg :api-key fn (wrapped by `api-key-fn-source`), else
@@ -225,11 +234,7 @@
   [opts getenv-fn]
   (cond
     (contains? opts :credential-source)
-    (let [src (:credential-source opts)]
-      (when-not (token/token-source? src)
-        (throw (ex-info (str "tools.agents.openai/client: :credential-source must satisfy "
-                             "tools.agents.token/TokenSource, got: " (type src))
-                        {:type :tools.agents.openai/invalid-credentials})))
+    (let [src (checked-credential-source "tools.agents.openai/client" (:credential-source opts))]
       (when (some? (:api-key opts))
         (throw (ex-info "tools.agents.openai/client: pass either :api-key or :credential-source, not both"
                         {:type :tools.agents.openai/invalid-credentials})))
@@ -261,6 +266,15 @@
   (when-not (or (nil? v) (and (string? v) (str/blank? v)))
     (when-let [problem (validate/header-value-problem v)] (invalid-option! label k problem))
     v))
+
+(defn checked-secret
+  "The webhook secret given under option k, nil when none is (nil or blank).
+   One that is not a String throws :tools.agents.openai/invalid-options,
+   without showing it. Public (not ^:private) for
+   tools.agents.openai.webhooks only."
+  [label k s]
+  (when-not (or (nil? s) (string? s)) (invalid-option! label k "is not a string"))
+  (when-not (str/blank? s) s))
 
 (defn- resolve-max-retries
   "Retries after the first attempt: a negative number is 0, a fraction is
@@ -327,7 +341,9 @@
                    here, since the client record is associative.
      :webhook-secret  secret for tools.agents.openai.webhooks verification
                    (falls back to OPENAI_WEBHOOK_SECRET; key absent when
-                   unset or blank). An explicit `:secret` passed to verify-signature /
+                   unset or blank). One that is not a String throws
+                   {:type :tools.agents.openai/invalid-options}, here or,
+                   after `assoc`, when it is used. An explicit `:secret` passed to verify-signature /
                    unwrap still wins.
      :timeout-ms   request deadline in ms, default 600000 (openai-python's
                    `DEFAULT_TIMEOUT` 600 s); nil disables it. Covers the whole
@@ -382,7 +398,7 @@
          pick  (fn [k env-name] (if (some? (get opts k)) (get opts k) (env-value getenv env-name)))
          org   (checked-header-option label :organization (pick :organization "OPENAI_ORG_ID"))
          proj  (checked-header-option label :project (pick :project "OPENAI_PROJECT_ID"))
-         whsec (or (let [s (:webhook-secret opts)] (when-not (str/blank? s) s)) (env-value getenv "OPENAI_WEBHOOK_SECRET"))]
+         whsec (or (checked-secret label :webhook-secret (:webhook-secret opts)) (env-value getenv "OPENAI_WEBHOOK_SECRET"))]
      (map->OpenAIClient
       (cond-> (merge {:base-url    (checked-base-url label (or (pick :base-url "OPENAI_BASE_URL") default-base-url))
                       :max-retries (resolve-max-retries label (:max-retries opts))}
@@ -670,7 +686,7 @@
   (let [src (:credential-source client)
         k   (:api-key client)]
     (cond
-      src       (checked-credential label "the token of the :credential-source" (token/token! src))
+      src       (checked-credential label "the token of the :credential-source" (token/token! (checked-credential-source label src)))
       ;; `(assoc client :api-key f)`: same per-attempt call and validation
       ;; as a fn passed to `client`.
       (fn? k)   (checked-credential label "the value of the :api-key fn" (token/token! (api-key-fn-source k)))
@@ -679,11 +695,31 @@
                                      "tools.agents.openai/client")
                                 {:type :tools.agents.openai/missing-credentials})))))
 
+(defn merge-headers
+  "A caller's `extra` headers over this client's `own`, a map with
+   lower-case names. Names are compared in any letter case and may be
+   keywords; the result has them in lower case. An extra header replaces the
+   own one, nil leaves it out, and a vector is one header per element. Only
+   an `openai-beta` in own is a flag the request needs: it stays, and the
+   caller's flags are joined to it with commas. Public (not ^:private) for
+   the sibling namespaces only."
+  [own extra]
+  (let [extra  (into {} (map (fn [[k v]] [(str/lower-case (if (keyword? k) (name k) (str k))) v])) extra)
+        needed (get own "openai-beta")
+        given  (get extra "openai-beta")]
+    (cond-> (merge own extra)
+      needed (assoc "openai-beta" (->> (cons needed (if (sequential? given) given [given]))
+                                       (mapcat #(str/split (str %) #","))
+                                       (map str/trim)
+                                       (remove str/blank?)
+                                       distinct
+                                       (str/join ","))))))
+
 (defn- request-headers
   "Headers for ONE attempt. `request!` calls this before every attempt and
    never reuses a previous attempt's map, so credentials that change between
-   attempts (a refreshed token) land on the retry. `extra` is merged
-   last and may override any default."
+   attempts (a refreshed token) land on the retry. `extra` may override any
+   default (`merge-headers`)."
   [label credential client multipart? extra]
   ;; OpenAI-Organization / OpenAI-Project must be ABSENT (not empty-valued)
   ;; when unset — the SDK emits Omit() for them, never assoc-of-nil.
@@ -691,11 +727,11 @@
   ;; tools.agents.http/request!, so the JSON one is not set there.
   (let [org  (checked-header-option label :organization (:organization client))
         proj (checked-header-option label :project (:project client))]
-    (merge (cond-> {"authorization" (str "Bearer " credential)}
-             (not multipart?) (assoc "content-type" "application/json")
-             org              (assoc "openai-organization" org)
-             proj             (assoc "openai-project" proj))
-           extra)))
+    (merge-headers (cond-> {"authorization" (str "Bearer " credential)}
+                     (not multipart?) (assoc "content-type" "application/json")
+                     org              (assoc "openai-organization" org)
+                     proj             (assoc "openai-project" proj))
+                   extra)))
 
 (defn- streaming-requested? [body multipart]
   (boolean
@@ -776,11 +812,20 @@
           [:invalid-request (str/replace-first (ex-message e) #"^tools\.agents\.http/[^:]*: " "") (when header {:header header})])]
     (ex-info (str label ": " msg) (merge {:type (keyword "tools.agents.openai" (name type))} extra))))
 
-(defn- decode-success [codec as body]
-  (case as
-    :json   (when (seq body) ((:read codec) body))
-    :string body
-    :bytes  body))
+(defn- decode-success
+  "What `request!` returns for a 2xx response that is no stream."
+  [codec label as object? retries-taken {:keys [status headers body]}]
+  (if (= as :json)
+    (when (seq body)
+      (let [value ((:read codec) body)]
+        (when (and object? (not (map? value)))
+          (let [rid (header-value headers "x-request-id")]
+            (throw (ex-info (str label ": the response body is JSON, but not an object")
+                            (cond-> {:type :tools.agents.openai/invalid-response :status status :body body
+                                     :headers headers :retries-taken retries-taken}
+                              rid (assoc :request-id rid))))))
+        value))
+    body))
 
 (defn- out-of-time
   "The deadline `poll-until` put on the client has passed. Never leaves
@@ -831,12 +876,18 @@
                  and the first failure surfaces. Pass a byte[], File or Path
                  to have retries
      :headers    extra headers merged over the defaults on every attempt,
-                 e.g. {\"openai-beta\" \"agents=v1\"}
+                 e.g. {\"openai-beta\" \"agents=v1\"}. One replaces the
+                 default of the same name in any letter case, nil leaves it
+                 out, and a vector sends one header per element
      :as         :json (default: decode a 2xx body, empty body -> nil) |
                  :string (raw String, no decode) | :bytes (raw byte[]) |
                  :stream (return the whole 2xx response {:status :headers
                  :body InputStream}; the caller owns and must close the body;
                  a non-2xx body is read, within :timeout-ms, and closed here)
+     :object?    true when the caller needs a JSON object: with :as :json, a
+                 2xx body that is other JSON throws
+                 :tools.agents.openai/invalid-response. By default whatever
+                 was decoded is returned. An empty body is nil either way
      :timeout-ms / :connect-timeout-ms
                  per-request override of the client's values (nil disables)
                  a distinct :connect-timeout-ms selects a cached shared
@@ -866,7 +917,7 @@
    :max-retries and without backoff; a second 401 throws. A static :api-key
    401 is never retried."
   ([client req] (request! client "request!" req))
-  ([client fn-name {:keys [method path query body multipart headers as]
+  ([client fn-name {:keys [method path query body multipart headers as object?]
                     :or   {method :post as :json}
                     :as   req}]
    (let [label (fn-label fn-name)]
@@ -927,7 +978,7 @@
                                                     error))
                                     (let [{:keys [status] resp-body :body} response]
                                       (if (and status (>= status 200) (< status 300))
-                                        (if (= as :stream) response (decode-success codec as resp-body))
+                                        (if (= as :stream) response (decode-success codec label as object? retries-taken response))
                                         (throw (status-error codec label (assoc response :body (body->string resp-body))
                                                              {:retries-taken retries-taken}))))))})))))
 
@@ -967,12 +1018,13 @@
                                 (if (time-up?) (throw (timed-out answer)) (recur answer))))))))
 
 (defn post-json!
-  "POST a JSON request map to path and decode the JSON response: a thin
-   wrapper over `request!`, kept public for sibling namespaces
-   (tools.agents.openai.embeddings, tools.agents.openai.realtime). Same
-   retries, error typing and ex-data as `request!`."
+  "POST a JSON request map to path and decode the JSON object of the
+   response (`:object? true`): a thin wrapper over `request!`, kept public
+   for sibling namespaces (tools.agents.openai.embeddings,
+   tools.agents.openai.realtime). Same retries, error typing and ex-data as
+   `request!`."
   [client fn-name path request]
-  (request! client fn-name {:method :post :path path :body request}))
+  (request! client fn-name {:method :post :path path :body request :object? true}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — resource methods
@@ -1067,7 +1119,7 @@
    base-url carries /v1, so against a router base such as
    `https://router.example/v1` this is `https://router.example/v1/models`."
   [client]
-  (request! client "models-list" {:method :get :path "/models"}))
+  (request! client "models-list" {:method :get :path "/models" :object? true}))
 
 (defn models-retrieve
   "GET {base-url}/models/{model} — the analogue of
@@ -1075,7 +1127,7 @@
    throws :tools.agents.openai/not-found-error; an empty one
    :tools.agents.openai/invalid-request before any I/O."
   [client model]
-  (request! client "models-retrieve" {:method :get :path (model-path "models-retrieve" model)}))
+  (request! client "models-retrieve" {:method :get :path (model-path "models-retrieve" model) :object? true}))
 
 (defn models-delete
   "DELETE {base-url}/models/{model} — the analogue of
@@ -1083,7 +1135,7 @@
    role in the model's organization. Returns
    {\"id\" model \"object\" \"model\" \"deleted\" true}."
   [client model]
-  (request! client "models-delete" {:method :delete :path (model-path "models-delete" model)}))
+  (request! client "models-delete" {:method :delete :path (model-path "models-delete" model) :object? true}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — streaming

@@ -48,13 +48,17 @@
                                          {"model" "m"}))]
     {:e e :type (:type (ex-data e)) :requests (count @calls)}))
 
+(def ^:private refused-as
+  "The exchange itself refuses such a token, so that it is not cached."
+  {"an exchanged token" :tools.agents.openai/token-exchange-error})
+
 (deftest a-credential-that-cannot-be-a-header-value-is-refused-unseen
   (doseq [[way make] ways
           [what end] {"a line feed" "\n" "a carriage return" "\r" "a tab" "\t" "NUL" (char 0) "DEL" (char 127)
                       "a character above U+00FF" (char 0x20ac)}]
     (testing (str way " with " what)
       (let [{:keys [e type requests]} (outcome make (str "sk-MARKER" end))]
-        (is (= :tools.agents.openai/invalid-credentials type))
+        (is (= (get refused-as way :tools.agents.openai/invalid-credentials) type))
         (is (zero? requests))
         (is (not (str/includes? (text-of e) "MARKER")))))))
 
