@@ -133,6 +133,24 @@
         (is (= [:tools.agents.openai/invalid-response 200 body] ((juxt :type :status :body) (ex-data e))))
         (is (= 1 (count @calls)))))))
 
+(deftest a-conflict-in-the-agents-api-is-openais-conflict-error
+  (doseq [[fname path f] (concat id-fns
+                                 [["agents-create" "/agents" #(agents/agents-create % {"name" "n"})]
+                                  ["sessions-create" "/agents/sessions" #(agents/sessions-create % {"input" "hi"})]
+                                  ["sessions-create-stream" "/agents/sessions" #(agents/sessions-create-stream % {"input" "hi"})]
+                                  ["environments-templates-create" "/agents/environments/templates" #(agents/environments-templates-create % {})]
+                                  ["vaults-create" "/vaults" #(agents/vaults-create % {})]])
+          :when (re-find #"^/(agents|vaults)\b" path)]
+    (testing fname
+      (let [{:keys [http calls]} (recording-http (fn [_] {:status 409 :headers {"retry-after-ms" "1"}
+                                                          :body "{\"error\":{\"message\":\"busy\"}}"}))
+            c   (oai/client {:api-key "k" :base-url "https://fake.example/v1" :http http :max-retries 1})
+            ids (repeat (count (places (str/split path #"/"))) "ID")
+            e   (try (apply f c ids) nil (catch Exception e e))]
+        (is (= [:tools.agents.openai/conflict-error 409 1] ((juxt :type :status :retries-taken) (ex-data e))))
+        (is (= (str "tools.agents.openai.agents/" (get sent-by fname fname) ": HTTP 409 busy") (ex-message e)))
+        (is (= 2 (count @calls)) "retried like every 409")))))
+
 (defn- decode [segment]
   (java.net.URLDecoder/decode ^String (str/replace segment "+" "%2B") "UTF-8"))
 

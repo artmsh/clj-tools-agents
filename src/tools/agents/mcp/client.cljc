@@ -117,8 +117,13 @@
 (defn result-of
   "The result of a response, or throw. Also the one place the backward
    compatibility rule lives: a result from an earlier-protocol server that
-   omits `resultType` MUST be treated as \"complete\"."
+   omits `resultType` MUST be treated as \"complete\". Any other type than
+   \"complete\" and \"input_required\" is ::error/protocol-violation: this
+   client declares no extension that defines one."
   [response]
+  (when (nil? response)
+    (throw (ex-info "tools.agents.mcp.client: no response: the request was cancelled, or the transport was closed"
+                    {:type :tools.agents.mcp.error/protocol-violation :response nil})))
   (when-not (map? response)
     (throw (ex-info "tools.agents.mcp.client: transport returned a non-map response"
                     {:type :tools.agents.mcp.error/protocol-violation :response response})))
@@ -128,18 +133,42 @@
     (when-not (map? r)
       (throw (ex-info "tools.agents.mcp.client: response has neither \"result\" nor \"error\""
                       {:type :tools.agents.mcp.error/protocol-violation :response response})))
+    (when-not (contains? #{mcp/result-type-complete mcp/result-type-input-required}
+                         (get r "resultType" mcp/result-type-complete))
+      (throw (ex-info (str "tools.agents.mcp.client: unknown resultType " (pr-str (get r "resultType")))
+                      {:type :tools.agents.mcp.error/protocol-violation :response response})))
     (if (contains? r "resultType") r (assoc r "resultType" mcp/result-type-complete))))
 
 (defn send!
-  "Send one request through the transport and return its result map."
+  "Send one request through the transport and return its result map. A
+   response with the id of another request is ::error/protocol-violation."
   [c req]
-  (result-of ((:send! c) req)))
+  (let [response ((:send! c) req)
+        id (get response "id")]
+    (when (and (some? id) (not= id (get req "id")))
+      (throw (ex-info "tools.agents.mcp.client: the response has the id of another request"
+                      {:type :tools.agents.mcp.error/protocol-violation :request req :response response})))
+    (result-of response)))
+
+(def ^:private mrtr-methods
+  "The methods whose result may be an InputRequiredResult."
+  #{"tools/call" "resources/read" "prompts/get"})
+
+(defn- mrtr-unsupported! [caller method]
+  (throw (ex-info (str "tools.agents.mcp.client/" caller ": " method " does not support multi round-trip requests")
+                  {:type :tools.agents.mcp.error/mrtr-unsupported-method :method method})))
 
 (defn call!
-  "Build, send, and unwrap one request."
+  "Build, send, and unwrap one request. A server that answers
+   `input_required` to a method that cannot have it is in violation:
+   ::error/mrtr-unsupported-method."
   ([c method] (call! c method nil nil))
   ([c method params] (call! c method params nil))
-  ([c method params opts] (send! c (request c method params opts))))
+  ([c method params opts]
+   (let [res (send! c (request c method params opts))]
+     (when (and (mcp/input-required? res) (not (mrtr-methods method)))
+       (mrtr-unsupported! "call!" method))
+     res)))
 
 ;; ---------------------------------------------------------------------------
 ;; Multi Round-Trip Requests
@@ -179,14 +208,18 @@
 
    Only `tools/call`, `resources/read` and `prompts/get` may receive an
    InputRequiredResult; a server sending one on any other method is in
-   violation and this raises rather than looping."
+   violation and this raises rather than looping. An `:id` in `opts` is the
+   id of the first request; the retries get their own."
   ([c method params] (with-mrtr c method params nil))
   ([c method params opts]
-   (when-not (contains? #{"tools/call" "resources/read" "prompts/get"} method)
-     (throw (ex-info (str "tools.agents.mcp.client/with-mrtr: " method " does not support multi round-trip requests")
-                     {:type :tools.agents.mcp.error/mrtr-unsupported-method :method method})))
+   (when-not (mrtr-methods method)
+     (mrtr-unsupported! "with-mrtr" method))
    (loop [params params round 0]
-     (let [res (call! c method params opts)]
+     (let [id (if (zero? round)
+                (:id opts)
+                ;; never the caller's own id a second time
+                (first (remove #{(:id opts)} (repeatedly #(next-request-id c)))))
+           res (call! c method params (assoc opts :id id))]
        (if-not (mcp/input-required? res)
          res
          (if (>= round (:max-rounds c))
@@ -231,13 +264,29 @@
 (defn list-all!
   "Follow `nextCursor` to the end and return every item under `k`. The list
    results also carry `ttlMs`/`cacheScope`; a client that wants to honour
-   them should use the single-page calls and read those fields."
+   them should use the single-page calls and read those fields.
+
+   A cursor that was followed before would lead round in a circle, so it is
+   ::error/protocol-violation, as are a cursor that is no string (the empty
+   one is) and items that are no array."
   [c method k]
-  (loop [cursor nil acc []]
+  (loop [cursor nil followed #{} acc []]
     (let [res (call! c method (when cursor {"cursor" cursor}))
-          acc (into acc (get res k []))
-          next-cursor (get res "nextCursor")]
-      (if next-cursor (recur next-cursor acc) acc))))
+          items (get res k)
+          next-cursor (get res "nextCursor")
+          violation! (fn [problem]
+                       (throw (ex-info (str "tools.agents.mcp.client/list-all!: " method " returned " problem)
+                                       {:type :tools.agents.mcp.error/protocol-violation :method method :result res})))]
+      (when-not (or (nil? items) (sequential? items))
+        (violation! (str "a \"" k "\" that is no array")))
+      (when-not (or (nil? next-cursor) (string? next-cursor))
+        (violation! "a nextCursor that is no string"))
+      (when (contains? followed next-cursor)
+        (violation! "a nextCursor that it had returned before"))
+      (let [acc (into acc items)]
+        (if next-cursor
+          (recur next-cursor (conj followed next-cursor) acc)
+          acc)))))
 
 (defn list-all-tools! [c] (list-all! c "tools/list" "tools"))
 (defn list-all-prompts! [c] (list-all! c "prompts/list" "prompts"))
@@ -288,9 +337,10 @@
    every notification on the stream goes to that transport's
    `:on-notification` as it arrives, and the call returns the closure
    response when the server closes the stream gracefully. So a caller who
-   also wants to issue ordinary requests dedicates a thread (or a second
-   connection) to the subscription. On HTTP, `cancel!` or the transport's
-   `:close!` closes the stream and the pending send returns nil.
+   also wants to issue ordinary requests dedicates a thread to the
+   subscription; both transports take requests from other threads meanwhile.
+   `cancel!` or the transport's `:close!` ends the subscription and the
+   pending send returns nil.
 
    `notifications` is the SubscriptionFilter: any of \"toolsListChanged\",
    \"promptsListChanged\", \"resourcesListChanged\",
@@ -328,6 +378,8 @@
   [c]
   (try
     {:era :modern :result (discover! c)}
+    ;; the caller's own wish to stop, not an answer
+    (catch InterruptedException e (throw e))
     (catch Exception e
       (let [d (ex-data e)]
         (if (= mcp/unsupported-protocol-version (:code d))

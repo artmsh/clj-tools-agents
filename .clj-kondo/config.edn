@@ -1,4 +1,4 @@
-;; Lint configuration, used by script/lint.sh (one of the checks of script/gate.sh).
+;; Lint configuration, used by script/lint.sh (one of the checks of script/check.sh).
 ;;
 ;; The .cljc files here run on JVM Clojure and Babashka, never on ClojureScript, so only the :clj
 ;; reader branches are linted. clj-kondo does not know the :bb feature: script/lint.sh therefore

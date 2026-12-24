@@ -5,8 +5,10 @@
    Test files are found by their names, never listed: every test/**/*_test.clj or .cljc belongs to
    exactly one suite, so a new file is run without being registered anywhere. A suite owns
    test/tools/agents/<suite>_test.cljc and everything under test/tools/agents/<suite>/; whatever no
-   other suite owns is core. Fails on a failure or an error, and also when a file has no tests, or
-   when a deftest sits in a file whose name would hide it."
+   other suite owns is core. Fails on a failure or an error, and also when a file has no tests, when
+   a deftest sits in a file whose name would hide it, when fewer tests ran than there are (a fixture
+   that does not call its function, a test-ns-hook), or when a test file changed clojure.test, whose
+   counts decide here."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :as t]))
@@ -41,10 +43,15 @@
   "Files with a deftest whose name does not end in _test.clj or _test.cljc."
   [paths]
   (filter #(and (not (test-file? %))
-                (re-find #"(?m)^\s*\((?:\w+/)?deftest\s" (slurp (str root %))))
+                (re-find #"(?m)^\s*\((?:[\w.-]+/)?deftest\s" (slurp (str root %))))
           paths))
 
 (defn- tests-in [ns-sym] (filter (comp :test meta) (vals (ns-interns ns-sym))))
+
+(defn- clojure-test
+  "What clojure.test consists of at the moment: the values of its vars and its report methods."
+  []
+  [(update-vals (ns-interns 'clojure.test) deref) (methods t/report)])
 
 (defn- fail! [& message]
   (binding [*out* *err*] (println (apply str "test-runner: " message)))
@@ -61,10 +68,14 @@
   (let [paths (source-files)]
     (when-let [hidden (seq (hidden-tests paths))]
       (fail! "rename to *_test.clj[c], these tests would never run: " (str/join ", " hidden)))
-    (let [nses (->> paths (filter test-file?) (filter #(= suite (suite-of %))) (mapv path->ns))]
+    (let [original (clojure-test)
+          nses (->> paths (filter test-file?) (filter #(= suite (suite-of %))) (mapv path->ns))]
       (when (empty? nses) (fail! "no test files in suite " suite))
       (apply require nses)
       (when-let [empties (seq (remove (comp seq tests-in) nses))]
         (fail! "no tests in " (str/join ", " empties)))
-      (let [{:keys [test fail error]} (apply t/run-tests nses)]
+      (let [{:keys [test fail error]} (apply t/run-tests nses)
+            all (count (mapcat tests-in nses))]
+        (when (not= original (clojure-test)) (fail! "a test file changes clojure.test"))
+        (when (< test all) (fail! "only " test " of " all " tests ran"))
         (System/exit (if (and (pos? test) (zero? (+ fail error))) 0 1))))))

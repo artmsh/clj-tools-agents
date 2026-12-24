@@ -139,7 +139,7 @@ The optional final `opts` map provides:
 | Option | Meaning |
 |---|---|
 | `:workspace-id` | SDK `workspace_id`; sends `anthropic-workspace-id`, overriding the profile workspace for this request |
-| `:headers` | SDK `extra_headers`; merged over workspace and auth headers, whatever the case of their names; an `anthropic-beta` is joined with the flags the request needs |
+| `:headers` | SDK `extra_headers`; merged over workspace and auth headers, whatever the case of their names; a vector sends its header once per element; an `anthropic-beta`, a string or a vector, is joined with the flags the request needs |
 | `:query` | SDK `extra_query`; merged over list parameters; string, snake_case keyword and kebab-case keyword spellings address the same wire parameter |
 | `:timeout-ms`, `:connect-timeout-ms` | Per-request transport deadlines; nil disables either |
 | `:as` | Default `:json` returns keywordized fields; `:response` returns the successful raw response map, `:stream` returns a response with an InputStream the caller must close |

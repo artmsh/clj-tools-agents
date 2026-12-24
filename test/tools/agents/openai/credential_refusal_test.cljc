@@ -5,9 +5,10 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [tools.agents.openai :as oai]
+            [tools.agents.openai.agents :as agents]
             [tools.agents.openai.credentials :as creds]
             [tools.agents.token :as token]
-            [tools.agents.test-support :refer [recording-http]]))
+            [tools.agents.test-support :refer [closed-port recording-http start-server!]]))
 
 (defn- thrown [f] (try (f) nil (catch Exception e e)))
 
@@ -78,6 +79,40 @@
     (testing (str "after assoc: " (pr-str k))
       (is (= [:tools.agents.openai/invalid-credentials 0]
              ((juxt :type :requests) (outcome (ways "assoc on the client") k)))))))
+
+(def ^:private callers
+  "One function per path to the API: JSON, a stream, the agents."
+  {"responses-create"       #(oai/responses-create % {"model" "m"})
+   "responses-stream"       #(oai/responses-stream % {"model" "m"})
+   "sessions-events-stream" #(agents/sessions-events-stream % "s")
+   "sessions-create"        #(agents/sessions-create % {"input" "hi"})})
+
+(deftest a-usable-credential-is-in-no-error-of-a-request-that-failed
+  (let [seen (atom [])
+        {:keys [port stop!]} (start-server! 0 "/v1"
+                               (fn [{:keys [headers path]}]
+                                 (swap! seen conj (get headers "authorization"))
+                                 {:status (parse-long (second (re-find #"^/v1/(\d+)/" path)))
+                                  :body   "{\"error\":{\"message\":\"no\"}}"}))
+        refusing (str "http://127.0.0.1:" (closed-port) "/v1")]
+    (try
+      (with-redefs-fn {#'oai/sleep! (fn [_])}
+        #(doseq [[way make] ways
+                 [cname call] callers
+                 [url type] (into [[refusing :tools.agents.openai/api-connection-error]]
+                                  (map (fn [[status type]] [(str "http://127.0.0.1:" port "/v1/" status) type]))
+                                  {400 :tools.agents.openai/bad-request-error
+                                   401 :tools.agents.openai/authentication-error
+                                   429 :tools.agents.openai/rate-limit-error
+                                   500 :tools.agents.openai/internal-server-error})]
+           (testing (str way ", " cname ", " url)
+             (reset! seen [])
+             (let [e (thrown (fn [] (call (make {:base-url url :max-retries 1} "sk-MARKER"))))]
+               (is (= type (:type (ex-data e))))
+               (is (every? #{"Bearer sk-MARKER"} @seen))
+               (is (= (= url refusing) (empty? @seen)) "the key was sent wherever a server answered")
+               (is (not (str/includes? (text-of e) "MARKER")))))))
+      (finally (stop!)))))
 
 (deftest a-usable-credential-is-sent-every-way
   (doseq [[way make] ways]
