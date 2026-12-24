@@ -180,12 +180,19 @@
 
 (deftest text-the-codec-cannot-read-is-a-parse-error
   (let [deep (fn [open close] (str (str/join (repeat 20000 open)) (str/join (repeat 20000 close))))
-        broken (hostile/hostile-server {:json {:read (fn [_] (assert false "codec")) :write mcp/write-json}})]
+        broken (hostile/hostile-server {:json {:read (fn [_] (assert false "codec")) :write mcp/write-json}})
+        ;; a call that is served when text is fine
+        call-with (fn [text] (str/replace good-line "\"echo\"" (str "\"echo\",\"arguments\":{\"m\":\"" text "\"}")))]
+    (is (= ["fine"] (map #(mcp/output-text (get % "result")) (stdio-replies (call-with "fine")))))
     (doseq [[label srv line] [["not JSON" srv "{not json"] ["cut off" srv "{\"jsonrpc\":\"2.0\",\"id\":1"]
                               ["20,000 arrays" srv (deep "[" "]")] ["20,000 objects" srv (str (deep "{\"a\":" "") "1")]
                               ["20,000 arrays as an argument" srv
                                (str "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"m\":" (deep "[" "]") "}}}")]
-                              ["a codec that fails with an Error" broken "{}"]]
+                              ["a codec that fails with an Error" broken "{}"]
+                              ["an unknown escape" srv (call-with "\\x41")]
+                              ["an escape without its digits" srv (call-with (str (char 92) "u12"))]
+                              ["an escape with other letters" srv (call-with (str (char 92) "u12g4"))]
+                              ["an escaped closing quote" srv (call-with "\\")]]
             [mode reply] {:plain  #(stdio-replies srv stdio/handle-line! line)
                           :legacy #(stdio-replies srv stdio/handle-line-legacy! line)
                           :http   #(let [r (http/handle-http srv {:request-method :post :headers {} :body line})]
