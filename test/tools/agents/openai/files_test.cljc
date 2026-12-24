@@ -246,13 +246,15 @@
         (testing "gives up after max-wait with wait-timeout, the sleep cut to what is left"
           (reset! hits 0)
           (reset! statuses ["uploaded"])
+          ;; The clock is injected but the request is real and gets what is left
+          ;; of the deadline as its timeout, so what is left must be plenty.
           (let [clock (atom 0)
                 e     (thrown #(files/files-wait-for-processing
-                                c "file-abc" {:max-wait-ms 10 :poll-interval-ms 7
+                                c "file-abc" {:max-wait-ms 100000 :poll-interval-ms 70000
                                               :sleep-fn (fn [ms] (swap! clock + ms))
                                               :now-fn (fn [] @clock)}))]
             (is (= :tools.agents.openai/wait-timeout (:type (ex-data e))))
-            (is (= 10 @clock))
+            (is (= 100000 @clock))
             (is (= 2 @hits))))
         (testing "error and deleted are terminal"
           (doseq [s ["error" "deleted"]]
