@@ -8,7 +8,7 @@
             [tools.agents.openai.agents :as agents]
             [tools.agents.openai.files :as files]
             [tools.agents.openai.webhooks :as webhooks]
-            [tools.agents.test-support :refer [recording-http]]
+            [tools.agents.test-support :refer [closed-port recording-http]]
             [tools.agents.token :as token]))
 
 (defn- thrown [f] (try (f) nil (catch Exception e e)))
@@ -65,12 +65,21 @@
             e      (with-redefs-fn {#'oai/sleep! (fn [_] (throw (Error. "retried")))}
                      #(try (f (assoc client k bad)) nil (catch Throwable e e)))]
         (is (= {:type :tools.agents.openai/invalid-options :option k} (ex-data e)))
-        (is (zero? @calls) "no token fetched, nothing sent"))))
-  (testing "nil on a client is the built-in one"
-    (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))
-          client (oai/client {:api-key "k" :base-url "http://127.0.0.1:1/v1" :http http :json {:read oai/read-json :write oai/write-json}})]
-      (is (= {} (oai/responses-create (assoc client :json nil) {})))
-      (is (= 1 (count @calls))))))
+        (is (zero? @calls) "no token fetched, nothing sent")))))
+
+(deftest nil-transport-or-codec-on-a-client-is-the-built-in-one ; R116
+  (doseq [[what f] {"create" #(oai/responses-create % {:a 1}) "stream" #(into [] (oai/responses-stream % {"a" 1}))}]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body (if (= "stream" what) "data: {\"b\":2}\n\n" "{\"b\":2}")}))
+          mine   (fn [_] (throw (Error. "the codec of the client")))
+          client (oai/client {:api-key "k" :base-url (str "http://127.0.0.1:" (closed-port) "/v1") :max-retries 0
+                              :http http :json {:read mine :write mine}})
+          e      (thrown #(f (assoc client :http nil :json nil)))]
+      ;; Nothing listens there: the built-in transport tried.
+      (is (= :tools.agents.openai/api-connection-error (:type (ex-data e))) what)
+      (is (instance? java.net.ConnectException (some-> e ex-cause)) (str what " " e))
+      (is (empty? @calls) what)
+      (is (= (if (= "stream" what) [{"b" 2}] {"b" 2}) (f (assoc client :json nil))) what)
+      (is (= [(if (= "stream" what) {"a" 1 "stream" true} {"a" 1})] (map (comp oai/read-json :body) @calls)) what))))
 
 (deftest a-blank-variable-is-unset
   (doseq [blank ["" "  " "\t"]]

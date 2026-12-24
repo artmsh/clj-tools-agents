@@ -301,10 +301,19 @@
             client (assoc (ts/client {:api-key "k" :base-url "http://127.0.0.1:1" :http http}) option bad)
             e      (binding [ts/*sleep-fn* (fn [_] (throw (Error. "retried")))] (thrown #(ts/decide client {"model" "m"})))]
         (is (= {:type :tools.agents.typesafe/invalid-options :option option} (ex-data e)) "after assoc")
-        (is (empty? @calls)))))
-  (testing "nil on a client is the built-in one"
-    (let [{:keys [http]} (recording-http (fn [_] (ok "{}")))]
-      (is (= {} (ts/decide (assoc (ts/client {:api-key "k" :base-url "http://127.0.0.1:1" :http http}) :json nil) {}))))))
+        (is (empty? @calls))))))
+
+(deftest nil-transport-or-codec-on-a-client-is-the-built-in-one ; R116
+  (let [{:keys [http calls]} (recording-http (fn [_] (ok "{\"b\":2}")))
+        mine   (fn [_] (throw (Error. "the codec of the client")))
+        client (ts/client {:api-key "k" :base-url (base-url (closed-port)) :max-retries 0 :http http :json {:read mine :write mine}})
+        e      (thrown #(ts/decide (assoc client :http nil :json nil) {:a 1}))]
+    ;; Nothing listens there: the built-in transport tried.
+    (is (= :tools.agents.typesafe/api-connection-error (:type (ex-data e))))
+    (is (instance? java.net.ConnectException (some-> e ex-cause)) (str e))
+    (is (empty? @calls))
+    (is (= {"b" 2} (ts/decide (assoc client :json nil) {:a 1})))
+    (is (= ["{\"a\":1}"] (map :body @calls)))))
 
 (deftest a-request-that-cannot-be-built-is-not-retried
   ;; The built-in transport, so an address where nobody listens: a case that

@@ -437,10 +437,20 @@
               client (assoc (g/client {:api-key "k" :base-url "http://127.0.0.1:1" :http http}) option bad)
               e      (binding [g/*sleep-fn* (fn [_] (throw (Error. "retried")))] (thrown #(f client)))]
           (is (= {:type :tools.agents.gemini/invalid-options :option option} (ex-data e)) (str "after assoc, " what))
-          (is (empty? @calls))))))
-  (testing "nil on a client is the built-in one"
-    (let [{:keys [http]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))]
-      (is (= {} (g/generate-content (assoc (g/client {:api-key "k" :base-url "http://127.0.0.1:1" :http http}) :json nil) "m" {}))))))
+          (is (empty? @calls)))))))
+
+(deftest nil-transport-or-codec-on-a-client-is-the-built-in-one ; R116
+  (doseq [[what f] {"generate" #(g/generate-content % "m" {:a 1}) "stream" #(into [] (g/generate-content-stream % "m" {:a 1}))}]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body (if (= "stream" what) "data: {\"b\":2}\n\n" "{\"b\":2}")}))
+          mine   (fn [_] (throw (Error. "the codec of the client")))
+          client (g/client {:api-key "k" :base-url (str "http://127.0.0.1:" (closed-port)) :max-retries 0 :http http :json {:read mine :write mine}})
+          e      (thrown #(f (assoc client :http nil :json nil)))]
+      ;; Nothing listens there: the built-in transport tried.
+      (is (= :tools.agents.gemini/api-connection-error (:type (ex-data e))) what)
+      (is (instance? java.net.ConnectException (some-> e ex-cause)) (str what " " e))
+      (is (empty? @calls) what)
+      (is (= (if (= "stream" what) [{"b" 2}] {"b" 2}) (f (assoc client :json nil))) what)
+      (is (= ["{\"a\":1}"] (map :body @calls)) what))))
 
 (deftest a-blank-variable-is-unset-and-a-blank-option-is-refused
   (doseq [blank ["" "  "]]
