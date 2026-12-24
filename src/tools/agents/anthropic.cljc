@@ -456,9 +456,9 @@
 (defn- parse-retry-after
   "Anthropic sends `retry-after` as an integer/decimal seconds count (never
    the HTTP-date form) — parse it if present, nil otherwise (never throws).
-   The number is decimal digits with an optional fraction and exponent. Any
-   other spelling `parse-double` reads (5d, 0x1p3, Infinity) or a sign is
-   ignored, as is every text that is no number. A response header is attacker-
+   The number is decimal digits with an optional sign, fraction and exponent.
+   Any other spelling `parse-double` reads (5d, 0x1p3, Infinity) is ignored, as
+   is a negative value and every text that is no number. A response header is attacker-
    reachable data (compromised/malicious gateway, MITM'd plaintext hop —
    this library talks to arbitrary :base-urls, not just api.anthropic.com),
    so never `read-string`, whose default `*read-eval*` executes `#=(...)`
@@ -485,8 +485,9 @@
   [headers]
   (when-let [v0 (or (get headers "retry-after") (get headers "Retry-After"))]
     (let [v (str/trim (str (if (coll? v0) (first v0) v0)))]
-      (when (re-matches #"(?:\d++\.?+\d*+|\.\d++)(?:[eE][+-]?+\d++)?+" v)
-        (min (parse-double v) max-retry-after-seconds)))))
+      (when (re-matches #"[+-]?+(?:\d++\.?+\d*+|\.\d++)(?:[eE][+-]?+\d++)?+" v)
+        (let [n (parse-double v)]
+          (when (>= n 0) (min n max-retry-after-seconds)))))))
 
 (defn- backoff-seconds
   "Exponential backoff with jitter, capped at 8s — same shape as

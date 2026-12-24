@@ -383,7 +383,7 @@ A `Retry-After` response header, when present, wins outright — but is
 treated as attacker-reachable data (this library talks to arbitrary
 `:base-url`s, not just `api.anthropic.com`, so a compromised/malicious
 gateway or a MITM'd plaintext hop controls this value): only decimal digits
-with an optional fraction and exponent (`7`, `0.5`, `1e1`) count, never
+with an optional `+`, fraction and exponent (`7`, `0.5`, `1e1`) count, never
 `read-string` (whose default `*read-eval*` would execute a hostile
 `#=(...)` reader-eval form at parse time), and the value is capped at 60
 seconds. Anything else, such as a negative value, a date or a spelling only
