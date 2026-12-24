@@ -530,11 +530,24 @@
                             (* 3600 hh) (* 60 mm) ss)
                          off)))))))))
 
+(def ^:private max-wait-header-length
+  "Characters of a retry-after or retry-after-ms that is read at all."
+  64)
+
+(defn- wait-header
+  "The retry header k, trimmed, or nil when there is none or it is too long.
+   Nothing the server may send is longer, and it is read outside every
+   timeout, so no text of any length may get to the parsers below."
+  [headers k]
+  (when-some [v (header-value headers k)]
+    (let [s (str v)]
+      (when (<= (count s) max-wait-header-length) (str/trim s)))))
+
 (defn- parse-decimal
   "The double a header value spells in decimal, else nil. `parse-double` alone
    also reads Java's `5d`, `0x1p3` and `Infinity`. May overflow to ##Inf."
   [s]
-  (when (re-matches #"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?" s) (parse-double s)))
+  (when (re-matches #"[+-]?(\d++(\.\d*+)?|\.\d++)([eE][+-]?\d++)?" s) (parse-double s)))
 
 (defn- wait-ms
   "A wait of x ms (a double) as a long. A wait over the two-minute limit stays
@@ -554,20 +567,16 @@
    number of seconds (decimal, fractions and exponents accepted), then `retry-after` as
    an HTTP-date relative to now-ms. May legitimately return a zero or negative
    value — the caller applies the SDK's `0 < v <= MAX_RETRY_AFTER_DELAY` gate.
-   Never throws: a value that is neither a number nor a date is ignored."
+   Never throws: a value that is neither a number nor a date is ignored, and
+   so is one of more than 64 characters."
   [headers now-ms]
-  (let [ms-header (header-value headers "retry-after-ms")
-        ms-val    (when (some? ms-header) (parse-decimal (str/trim (str ms-header))))]
-    (if (some? ms-val)
-      (wait-ms ms-val)
-      (let [ra (header-value headers "retry-after")]
-        (when (some? ra)
-          (let [s    (str/trim (str ra))
-                secs (parse-decimal s)]
-            (if (some? secs)
-              (wait-ms (* 1000.0 secs))
-              (let [epoch-ms (parse-http-date-ms s)]
-                (when epoch-ms (- epoch-ms now-ms))))))))))
+  (if-some [ms-val (some-> (wait-header headers "retry-after-ms") parse-decimal)]
+    (wait-ms ms-val)
+    (when-some [s (wait-header headers "retry-after")]
+      (if-some [secs (parse-decimal s)]
+        (wait-ms (* 1000.0 secs))
+        (when-some [epoch-ms (parse-http-date-ms s)]
+          (- epoch-ms now-ms))))))
 
 (defn should-retry?
   "openai-python's `_should_retry`: a `Retry-After` beyond two minutes vetoes
