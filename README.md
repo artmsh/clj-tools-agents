@@ -66,9 +66,9 @@ small hand-written codec in `tools.agents.json` (`src/tools/agents/json.cljc`):
 - `read-json` decodes objects into maps with **string** keys, arrays into
   vectors, and keeps integers as integers. It accepts one value and white
   space, nothing else: text after the value, numbers JSON does not have
-  (`010`, `1.`, `NaN`), numbers a double cannot hold (`1e400`), numbers of more
-  than 4,300 digits (Python's limit for an integer) and raw control characters
-  in strings are parse errors. Of two equal keys the last counts.
+  (`010`, `1.`, `NaN`), numbers a double cannot hold (`1e400`), integers of more
+  than 4,300 digits (Python's limit too) and raw control characters in strings
+  are parse errors. Of two equal keys the last counts.
 - Arrays and objects may be nested **1,000 levels** deep, for reading and
   writing, on every thread of both runtimes. One more is a typed error, not a
   `StackOverflowError`.
