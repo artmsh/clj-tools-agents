@@ -288,9 +288,10 @@
    every notification on the stream goes to that transport's
    `:on-notification` as it arrives, and the call returns the closure
    response when the server closes the stream gracefully. So a caller who
-   also wants to issue ordinary requests dedicates a thread (or a second
-   connection) to the subscription. On HTTP, `cancel!` or the transport's
-   `:close!` closes the stream and the pending send returns nil.
+   also wants to issue ordinary requests dedicates a thread to the
+   subscription; both transports take requests from other threads meanwhile.
+   `cancel!` or the transport's `:close!` ends the subscription and the
+   pending send returns nil.
 
    `notifications` is the SubscriptionFilter: any of \"toolsListChanged\",
    \"promptsListChanged\", \"resourcesListChanged\",

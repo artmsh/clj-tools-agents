@@ -375,6 +375,160 @@
 ;; Client side — launches the server as a subprocess (JVM Clojure / Babashka)
 ;; ---------------------------------------------------------------------------
 
+(def default-close-timeout-ms
+  "Default `:close-timeout-ms` of `connect!`."
+  2000)
+
+(def ^:private max-unread
+  "How many notifications the reader keeps for a caller that does not wait at
+   the moment. Then it stops reading, and the pipe fills, until one does."
+  1024)
+
+(defn- daemon!
+  "Run f on a DAEMON thread, not `future`: clojure.core/future runs on the
+   agent send-off pool, whose non-daemon threads keep a JVM alive for a full
+   minute after main returns. A transport must not hold its host open."
+  [f]
+  (doto (Thread. ^Runnable f) (.setDaemon true) (.start)))
+
+(defn- invalid-connect-option! [option problem]
+  (throw (ex-info (str "tools.agents.mcp.stdio/connect!: " problem)
+                  {:type :tools.agents.mcp.error/invalid-options :option option})))
+
+(defn- transport-error
+  ([problem request] (transport-error problem request nil))
+  ([problem request cause]
+   (ex-info (str "tools.agents.mcp.stdio: " problem)
+            {:type :tools.agents.mcp.error/transport :request request}
+            cause)))
+
+(defn- start-process ^Process [command env]
+  (when-not (and (sequential? command) (seq command) (every? string? command))
+    (invalid-connect-option! :command "the command must be a non-empty vector of strings"))
+  (let [pb (java.lang.ProcessBuilder. ^java.util.List (vec command))]
+    (when (seq env)
+      (let [m (.environment pb)]
+        (doseq [[k v] env] (.put m (str (if (keyword? k) (name k) k)) (str v)))))
+    (try (.start pb)
+         (catch java.io.IOException e
+           (throw (transport-error (str "the server cannot be started: " (ex-message e)) nil e))))))
+
+(defn- end-process!
+  "Ends proc as the specification asks: wait for it, SIGTERM, wait, SIGKILL.
+   The signals go to everything it started as well. Its exit code."
+  [^Process proc timeout-ms]
+  (let [exited? (fn [] (.waitFor proc (long timeout-ms) java.util.concurrent.TimeUnit/MILLISECONDS))]
+    (when-not (exited?)
+      (let [family (into [(.toHandle proc)] (iterator-seq (.iterator (.descendants (.toHandle proc)))))
+            alive (fn [] (filter #(.isAlive ^java.lang.ProcessHandle %) family))]
+        (run! #(.destroy ^java.lang.ProcessHandle %) family)
+        (loop [polls (quot timeout-ms 10)]
+          (when (and (seq (alive)) (pos? polls))
+            (Thread/sleep 10)
+            (recur (dec polls))))
+        (run! #(.destroyForcibly ^java.lang.ProcessHandle %) (alive))))
+    (.waitFor proc)))
+
+;; What the reader and the callers share, in one atom that is changed under
+;; its own lock. Every change replaces :signal and delivers the old one, which
+;; is how those who wait for a change notice it.
+;;
+;;   :waiting    {request id -> nil, or the outcome [:answer m] / [:throw e]}
+;;   :abandoned  ids whose caller has gone (cancelled, interrupted): a late
+;;               answer is expected and dropped
+;;   :unread     messages for :on-notification, oldest first
+;;   :ended      nil, or why no more will come: {:cause e}
+;;   :closed?    close! was called
+(defn- new-state []
+  (atom {:waiting {} :abandoned #{} :unread clojure.lang.PersistentQueue/EMPTY
+         :ended nil :closed? false :signal (promise)}))
+
+(defn- change! [state f]
+  (locking state
+    (let [{:keys [signal] :as before} @state]
+      (reset! state (assoc (f before) :signal (promise)))
+      (deliver signal true))))
+
+(defn- abandon
+  "Nobody waits for the answer to id any more."
+  [s id]
+  (if (contains? (:waiting s) id)
+    (-> s (update :waiting dissoc id) (update :abandoned conj id))
+    s))
+
+(defn- settle [s outcome ids]
+  (update s :waiting #(reduce (fn [m id] (assoc m id outcome)) % ids)))
+
+(defn- received
+  "The state after message m from the server."
+  [{:keys [waiting abandoned] :as s} m]
+  (let [id (get m "id")
+        pending (keep (fn [[id outcome]] (when-not outcome id)) waiting)]
+    (cond
+      (or (contains? m "method") (not (or (contains? m "result") (contains? m "error"))))
+      (update s :unread conj m)
+
+      (contains? abandoned id) (update s :abandoned disj id)
+      (some #{id} pending)     (settle s [:answer m] [id])
+
+      ;; The server could not read the id: with one request under way it is
+      ;; clear which one that was.
+      (and (nil? id) (contains? m "error") (= 1 (count pending)))
+      (settle s [:answer m] pending)
+
+      :else
+      (settle s [:throw (ex-info "tools.agents.mcp.stdio: the server answered a request that was not made"
+                                 {:type :tools.agents.mcp.error/protocol-violation :response m})]
+              pending))))
+
+(defn- read-loop!
+  "Reads the server's messages into state until its output ends. A line that
+   is no JSON object is no message: a server that logs to stdout breaks the
+   specification, but no request."
+  [state ^java.io.BufferedReader reader read-json]
+  (let [cause (try
+                (loop []
+                  (let [{:keys [unread signal closed?]} @state]
+                    (cond
+                      closed? nil
+                      (<= max-unread (count unread)) (do @signal (recur))
+                      :else (when-let [line (.readLine reader)]
+                              (let [m (try (read-json line) (catch Throwable _ nil))]
+                                (when (map? m) (change! state #(received % m)))
+                                (recur))))))
+                (catch java.io.IOException e e))]
+    (change! state #(assoc % :ended {:cause cause}))))
+
+(defn- next-step
+  "What the caller waiting for id does next, taken out of the state."
+  [state id]
+  (locking state
+    (let [{:keys [waiting unread ended signal]} @state
+          outcome (get waiting id)]
+      (cond
+        ;; cancelled, or the transport was closed
+        (not (contains? waiting id)) [:return nil]
+        (seq unread) (do (change! state #(update % :unread pop)) [:notify (peek unread)])
+        outcome (do (change! state (if (= :answer (first outcome))
+                                     #(update % :waiting dissoc id)
+                                     #(abandon % id)))
+                    outcome)
+        ended [:throw nil]
+        :else [:wait signal]))))
+
+(defn- await-answer
+  [state msg on-notification]
+  (let [id (get msg "id")]
+    (loop []
+      (let [[step x] (next-step state id)]
+        (case step
+          :return nil
+          :answer x
+          :throw  (throw (or x (transport-error "server closed its output stream before responding"
+                                                msg (:cause (:ended @state)))))
+          :notify (do (on-notification x) (recur))
+          :wait   (do (deref x) (recur)))))))
+
 (defn connect!
   "Launch `command` (a vector of program + args) as an MCP server subprocess
    and return a transport map:
@@ -382,66 +536,104 @@
      {:send! f  :process p  :close! f}
 
    `:send!` goes straight into `tools.agents.mcp.client/client`. It writes
-   the request, then reads lines until the one whose `id` matches — handing
-   every other line (notifications, and responses to other in-flight
-   requests) to `:on-notification`. A notification is not an error and never
-   terminates the wait.
+   the message and, for a request, waits for the response with its id. It may
+   be called from several threads at once, a `subscriptions/listen` among
+   them, which waits as long as its stream is open.
 
-   The server's stderr is drained on its own thread into `:on-stderr`
-   (default: discard). The spec says a client SHOULD NOT treat stderr output
-   as indicating an error.
+   Everything else the server writes is handed to `:on-notification`, in
+   order, on a thread that waits in `:send!` (any one of them), and before the
+   answer that follows it. What it throws, that `:send!` throws; the other
+   requests go on. A line that is no JSON object is skipped.
+
+   ENDING. Sending `notifications/cancelled` (`client/cancel!`) makes the
+   `:send!` of the request it names return nil at once, and a late answer to it
+   is dropped. `:close!` makes every waiting `:send!` return nil, closes the
+   server's stdin and waits `:close-timeout-ms` (default 2000) for it to exit;
+   then it sends SIGTERM to the server and all it started, waits as long
+   again, and sends SIGKILL to what is left. It returns the exit code, and may
+   be called at any time and again.
+
+   ERRORS. ::error/transport, with the IOException as cause, when the server
+   cannot be started, does not read, or ends before it has answered, and for a
+   `:send!` after `:close!`. ::error/protocol-violation when it answers a request
+   that was not made: every request that waits gets it, because the answer may
+   have been theirs. ::error/invalid-options for a command that is no vector
+   of strings, a bad option, and an id that is already waiting. An
+   InterruptedException reaches the caller as it is.
+
+   The server's stderr is drained on its own thread into `:on-stderr`, line
+   by line (default: discard; what it throws is ignored). The spec says a
+   client SHOULD NOT treat stderr output as indicating an error.
+
+   `:env` is a map added to the environment of the server.
 
    `:json` is the codec {:read (fn [s]) :write (fn [v])} for the framed
    messages; default the built-in codec. Its :write must never emit a raw
    newline (the framing). A non-codec throws ::error/invalid-options."
-  [command {:keys [on-notification on-stderr env]
-            :or {on-notification (fn [_])}
+  [command {:keys [on-notification on-stderr env close-timeout-ms]
+            :or {on-notification (fn [_]) close-timeout-ms default-close-timeout-ms}
             :as opts}]
   (mcp/validate-json-option! "tools.agents.mcp.stdio/connect!" opts)
+  (when-not (nat-int? close-timeout-ms)
+    (invalid-connect-option! :close-timeout-ms ":close-timeout-ms must be a number of milliseconds, zero or more"))
   (let [codec (mcp/codec-of opts)
-        pb (java.lang.ProcessBuilder. ^java.util.List (vec command))
-        _ (when (seq env)
-            (let [m (.environment pb)]
-              (doseq [[k v] env] (.put m (str (if (keyword? k) (name k) k)) (str v)))))
-        proc (.start pb)
-        w (java.io.BufferedWriter. (java.io.OutputStreamWriter. (.getOutputStream proc) "UTF-8"))
-        r (java.io.BufferedReader. (java.io.InputStreamReader. (.getInputStream proc) "UTF-8"))
-        e (java.io.BufferedReader. (java.io.InputStreamReader. (.getErrorStream proc) "UTF-8"))
-        lock (Object.)]
-    ;; A DAEMON thread, not `future`: clojure.core/future runs on the agent
-    ;; send-off pool, whose non-daemon threads keep a JVM alive for a full
-    ;; minute after main returns. A transport must not hold its host open.
-    (doto (Thread. ^Runnable (fn [] (loop []
-                                      (when-let [l (.readLine e)]
-                                        (when on-stderr (on-stderr l))
-                                        (recur)))))
-      (.setDaemon true)
-      (.start))
+        proc (start-process command env)
+        writer (java.io.BufferedWriter. (java.io.OutputStreamWriter. (.getOutputStream proc) "UTF-8"))
+        reader (java.io.BufferedReader. (java.io.InputStreamReader. (.getInputStream proc) "UTF-8"))
+        errors (java.io.BufferedReader. (java.io.InputStreamReader. (.getErrorStream proc) "UTF-8"))
+        state (new-state)
+        write-lock (Object.)
+        close-lock (Object.)
+        exit-code (atom nil)
+        write! (fn [msg]
+                 (let [^String line ((:write codec) msg)]
+                   (try
+                     (locking write-lock
+                       (.write writer line)
+                       (.newLine writer)
+                       (.flush writer))
+                     (catch java.io.IOException e
+                       ;; close! while this was being written: as if cancelled
+                       (when-not (:closed? @state)
+                         (throw (transport-error "the server does not read any more" msg e)))))))]
+    (daemon! (fn []
+               (try
+                 (loop []
+                   (when-let [line (.readLine errors)]
+                     ;; The pipe has to be drained whatever becomes of a line,
+                     ;; or the server blocks when it is full.
+                     (when on-stderr (try (on-stderr line) (catch Throwable _ nil)))
+                     (recur)))
+                 (catch java.io.IOException _ nil))))
+    (daemon! (fn [] (read-loop! state reader (:read codec))))
     {:process proc
-     :reader r
-     :writer w
-     ;; Shutdown as the spec defines it: close the child's stdin and wait.
-     ;; A conforming server exits on EOF, so no signal is needed.
-     :close! (fn [] (.close w) (.waitFor proc))
+     :close!
+     (fn []
+       (change! state #(assoc % :closed? true :waiting {} :abandoned #{}))
+       (locking close-lock
+         (or @exit-code
+             (do
+               ;; Not here: it waits for a write that the server does not take.
+               (daemon! (fn [] (try (.close writer) (catch java.io.IOException _ nil))))
+               (reset! exit-code (end-process! proc close-timeout-ms))))))
      :send!
      (fn [msg]
-       ;; Write and read under one lock: this transport is synchronous
-       ;; request/response. A `subscriptions/listen` stream never produces
-       ;; the response this would wait for, so drive one off :reader
-       ;; directly rather than through :send!.
-       (locking lock
-         (.write w ^String ((:write codec) msg))
-         (.newLine w)
-         (.flush w)
-         (when (mcp/request? msg)
-           (loop []
-             (let [line (.readLine r)]
-               (when (nil? line)
-                 (throw (ex-info "tools.agents.mcp.stdio: server closed its output stream before responding"
-                                 {:type :tools.agents.mcp.error/transport :request msg})))
-               (let [m ((:read codec) line)]
-                 (if (and (map? m)
-                          (= (get m "id") (get msg "id"))
-                          (or (contains? m "result") (contains? m "error")))
-                   m
-                   (do (on-notification m) (recur)))))))))}))
+       (let [id (get msg "id")]
+         (when (:closed? @state)
+           (throw (transport-error "the transport is closed" msg)))
+         (if-not (mcp/request? msg)
+           (do (when (= "notifications/cancelled" (get msg "method"))
+                 (change! state #(abandon % (get-in msg ["params" "requestId"]))))
+               (write! msg)
+               nil)
+           (do
+             (locking state
+               (when (contains? (:waiting @state) id)
+                 (invalid-connect-option! :id (str "a request with the id " (pr-str id) " is still waiting")))
+               (change! state #(-> % (assoc-in [:waiting id] nil) (update :abandoned disj id))))
+             (try
+               (write! msg)
+               (await-answer state msg on-notification)
+               (finally
+                 ;; still there only when something was thrown
+                 (change! state #(abandon % id))))))))}))
