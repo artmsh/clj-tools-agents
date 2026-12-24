@@ -138,23 +138,47 @@
     (symbol? k) (name k)
     :else k))
 
+(defn- wire-keyed
+  "m as a map with wire keys. Throws :invalid-argument, before any request,
+   for a namespaced keyword and for two spellings of one field in m: one of
+   the values would get lost."
+  [m]
+  (let [refuse! (fn [k problem]
+                  (throw (ex-info (str "tools.agents.anthropic.agents: field " (pr-str k) " " problem)
+                                  {:type :tools.agents.anthropic.error/invalid-argument :status nil :body nil})))]
+    (reduce (fn [acc [k v]]
+              (let [wire-key (resource-field-key k)]
+                (when (and (or (keyword? k) (symbol? k)) (namespace k))
+                  (refuse! k "has a namespace"))
+                (when (contains? acc wire-key)
+                  (refuse! wire-key "is given twice, in different spellings"))
+                (assoc acc wire-key v)))
+            {} m)))
+
 (defn- resource-body [value]
   (cond
     (map? value)
-    (into {} (for [[k v] value
-                  :let [wire-key (resource-field-key k)]]
+    (into {} (for [[k v] (wire-keyed value)]
                ;; User metadata and JSON Schema are opaque payloads, including
                ;; their property names and keyword keys.
-               [wire-key (if (#{"metadata" "input_schema" "output_schema"} wire-key) v (resource-body v))]))
+               [k (if (#{"metadata" "input_schema" "output_schema"} k) v (resource-body v))]))
     (sequential? value) (mapv resource-body value)
     :else value))
+
+(defn- response-field
+  "The keyword for wire key k; k itself when the keyword would not turn back
+   into it in a request."
+  [k]
+  (if (and (string? k) (seq k) (not (re-find #"[-/]" k)))
+    (keyword (str/replace k "_" "-"))
+    k))
 
 (defn- resource-response [value]
   (cond
     (map? value)
     (with-meta
       (into {} (for [[k v] value
-                    :let [field (if (string? k) (keyword (str/replace k "_" "-")) k)]]
+                    :let [field (response-field k)]]
                  [field (if (#{:metadata :input-schema :output-schema} field) v (resource-response v))]))
       (meta value))
     (sequential? value) (mapv resource-response value)
@@ -163,9 +187,7 @@
 (defn- merge-query [& maps]
   ;; Keyword and string spellings address the same wire parameter. Normalize
   ;; before merging so an extra query override cannot send two page cursors.
-  (apply merge (for [m maps]
-                 (into {} (for [[k v] m]
-                            [(str (resource-field-key k)) v])))))
+  (apply merge (map wire-keyed maps)))
 
 (defn- send-resource-request! [client fn-name request opts]
   (let [response (send-request! client fn-name

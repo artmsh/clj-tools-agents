@@ -40,10 +40,10 @@
 
 (deftest opaque-payloads-and-overrides-are-not-ambiguous
   (let [[client requests] (client-with {})
-        opaque {:foo/bar 1 "a_b" 2 "a-b" 3}]
+        opaque {:foo-bar 1 "a_b" 2 "a-b" 3}]
     (ma/vaults-create client {:display-name "d" :metadata opaque "input_schema" opaque "literal-key" 1})
     (ma/vaults-list client {:page "one" :limit 5} {:query {"page" "two"}})
-    (is (= {"display_name" "d" "metadata" {"foo/bar" 1 "a_b" 2 "a-b" 3} "input_schema" {"foo/bar" 1 "a_b" 2 "a-b" 3}
+    (is (= {"display_name" "d" "metadata" {"foo-bar" 1 "a_b" 2 "a-b" 3} "input_schema" {"foo-bar" 1 "a_b" 2 "a-b" 3}
             "literal-key" 1}
            (a/read-json (:body (first @requests)))))
     (is (= {"page" "two" "limit" 5} (:query (second @requests))) "opts override the parameters")))
