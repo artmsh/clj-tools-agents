@@ -181,6 +181,22 @@
     (invalid-options! fn-name :base-url problem))
   url)
 
+(defn- check-http-and-json!
+  "Throws `invalid-options` for an :http in opts that is no fn and a :json that
+   is no codec."
+  [fn-name opts]
+  (when (and (contains? opts :json) (not (json/codec-map? (:json opts))))
+    (invalid-options! fn-name :json (str "must be a map {:read (fn [s]) :write (fn [v])}, got: " (pr-str (:json opts)))))
+  (when (and (contains? opts :http) (not (http/request-fn? (:http opts))))
+    (invalid-options! fn-name :http (str "must be a request fn with tools.agents.http/request!'s contract, got: "
+                                         (pr-str (type (:http opts)))))))
+
+(defn- check-client!
+  "The checks of :http and :json again before a request, since `assoc` on a
+   client is documented. nil there is the built-in one."
+  [fn-name client]
+  (check-http-and-json! fn-name (into {} (remove (comp nil? val)) (select-keys client [:http :json]))))
+
 (defn- resolve-max-retries [fn-name {:keys [max-retries]}]
   (or (retry/max-retries max-retries default-max-retries)
       (invalid-options! fn-name :max-retries "must be a finite number that fits a long")))
@@ -299,14 +315,7 @@
                    {:type :tools.agents.gemini/invalid-options}."
   ([] (client {}))
   ([opts]
-   (when (and (contains? opts :json) (not (json/codec-map? (:json opts))))
-     (throw (ex-info (str "tools.agents.gemini/client: :json must be a map {:read (fn [s]) :write (fn [v])}, got: "
-                          (pr-str (:json opts)))
-                     {:type :tools.agents.gemini/invalid-options :option :json})))
-   (when (and (contains? opts :http) (not (http/request-fn? (:http opts))))
-     (throw (ex-info (str "tools.agents.gemini/client: :http must be a request fn with "
-                          "tools.agents.http/request!'s contract, got: " (pr-str (type (:http opts))))
-                     {:type :tools.agents.gemini/invalid-options :option :http})))
+   (check-http-and-json! "client" opts)
    (doseq [k [:timeout-ms :connect-timeout-ms]
            :when (and (contains? opts k) (not (http/timeout-option? (get opts k))))]
      (throw (ex-info (str "tools.agents.gemini/client: " k " must be nil or a positive number of milliseconds, got: "
@@ -541,6 +550,7 @@
    the token it sent and retries once outside the budget; a static key's 401
    is never retried."
   [client fn-name {:keys [method url query body] :or {method :post}}]
+  (check-client! fn-name client)
   (let [codec       (client-codec client)
         body-str    (when (some? body) ((:write codec) body))
         max-retries (resolve-max-retries fn-name client)]
@@ -747,6 +757,7 @@
   [client model request]
   (let [fn-name     "generate-content-stream"
         url         (str (endpoint-url client fn-name model "streamGenerateContent") "?alt=sse")
+        _           (check-client! fn-name client)
         codec       (client-codec client)
         body-str    ((:write codec) request)
         max-retries (resolve-max-retries fn-name client)
