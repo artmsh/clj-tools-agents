@@ -400,3 +400,23 @@
     (let [{:keys [http calls]} (recording-http (fn [_] (throw (IllegalArgumentException. "mine"))))
           e (binding [g/*sleep-fn* (fn [_])] (thrown #(g/generate-content (fake-client http :max-retries 1) "m" {})))]
       (is (= [:tools.agents.gemini/api-connection-error 2] [(:type (ex-data e)) (count @calls)])))))
+
+(deftest a-model-name-cannot-change-the-endpoint
+  (let [with-model {"generate" #(g/generate-content %1 %2 {})
+                    "count"    #(g/count-tokens %1 %2 {})
+                    "stream"   #(g/generate-content-stream %1 %2 {})
+                    "get"      g/models-get}]
+    (doseq [[what f] with-model]
+      (testing (str what ": refused, as python-genai's t_model refuses some of them")
+        (doseq [m [nil "" 42 :m "." ".." "a..b" "a?b" "a&b" "models/" "tunedModels/" "models/." "models/.." "tunedModels/a?b"]]
+          (is (= [:tools.agents.gemini/invalid-request 0 0]
+                 (refused (g/client {:api-key "k"}) #(f % m))) (pr-str m))))
+      (testing (str what ": encoded after the prefix")
+        (doseq [[m path] {"gemini-2.5-flash" "models/gemini-2.5-flash"
+                          "a/b#c d%"         "models/a%2Fb%23c%20d%25"
+                          "models/a/b"       "models/a%2Fb"
+                          "tunedModels/a b"  "tunedModels/a%20b"}]
+          (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))]
+            (f (fake-client http) m)
+            (is (str/starts-with? (:url (first @calls)) (str "https://fake.example/v1beta/" path)) m)
+            (is (re-matches #"[^#?]*(\?alt=sse)?" (:url (first @calls))))))))))
