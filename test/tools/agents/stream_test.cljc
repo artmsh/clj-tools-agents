@@ -4,7 +4,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [tools.agents.json :as json]
             [tools.agents.stream :as stream]
-            [tools.agents.test-support :refer [start-server! start-abort-server!]]))
+            [tools.agents.test-support :refer [input-stream start-server! start-abort-server! start-stall-server!]]))
 
 (defn- url [port path] (str "http://127.0.0.1:" port path))
 
@@ -269,3 +269,19 @@
              :on-error (fn [resp] (reset! seen (:body resp)))})
            (catch Exception _ nil))
       (is (= "boom" @seen)))))
+
+(deftest an-interrupted-reduce-throws-the-interruption
+  (let [{:keys [port stop!]}
+        (start-abort-server! 0 {:headers sse-headers :chunks ["data: 1\n\n"] :close-delay-ms 20000})]
+    (try
+      (let [s       (open port "/s" :on-read-error (fn [e] (ex-info "conn" {:type :client/connection} e)))
+            got-one (promise)
+            result  (promise)
+            t       (Thread. (fn [] (deliver result (try (reduce (fn [_ _] (deliver got-one true)) nil s)
+                                                         (catch Throwable e e)))))]
+        (.start t)
+        (is (true? (deref got-one 10000 :timeout)))
+        (.interrupt t)
+        (is (instance? InterruptedException (deref result 10000 :timeout)))
+        (is (= :failed (stream/outcome s))))
+      (finally (stop!)))))
