@@ -307,7 +307,7 @@ list.
 ## Testing
 
 ```
-./script/check.sh          # everything main is gated by, 35 to 60 s; also: bb check
+./script/check.sh          # everything main is gated by, about a minute, two or more on a busy machine; also: bb check
 ./script/check.sh lint     # one or more of the stages lint, static, test, gate
 ./script/test-all.sh       # the suites alone, on both runtimes
 ```
@@ -352,7 +352,8 @@ bb gate [REV]              # check a commit now (HEAD by default), so that movin
 
 - The hook runs the checks on a temporary clone of the commit, not on the working tree. A pass is recorded in
   `.git/gate` for the same files, checks and tool versions; the last 20 logs are there too. One run at a time,
-  600 seconds at most (`GATE_LIMIT`).
+  1800 seconds at most (`GATE_LIMIT`), so that a busy machine does not refuse a good commit. Git holds the lock on
+  `main` during the run; `bb gate` beforehand avoids that.
 - Moving `main` back to one of its ancestors is not checked. Deleting or renaming `main`, renaming a branch onto it
   and making it a symbolic ref are refused.
 - A commit that changes the checks (`script/`, `.clj-kondo/config.edn`, the test runner) must pass `main`'s version

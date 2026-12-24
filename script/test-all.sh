@@ -2,9 +2,8 @@
 # script/test-all.sh   run every suite on every supported runtime. Any failure fails the script, and so
 # does a suite that ran no tests.
 #
-# Three lanes run side by side, at most two of them JVMs: the anthropic suite on the JVM, which takes as
-# long as the other JVM suites together; those others; and everything on Babashka. The output of a suite
-# is printed when it ends. The suites are the ones test/tools/agents/test_runner.clj knows.
+# Two lanes run side by side: the suites on the JVM, one JVM at a time, and the same on Babashka. The output of
+# a suite is printed when it ends. The suites are the ones test/tools/agents/test_runner.clj knows.
 # BB_PROPS: Java properties (-Dname=value ...) for bb, as JAVA_OPTS is for clojure; script/check.sh sets both.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -39,14 +38,12 @@ bb_() { local rc=0 s; for s in "$@"; do run Babashka "$s" bb ${BB_PROPS-} "test-
 
 suites=$(bb -cp test -m tools.agents.test-runner --list)
 [ -n "$suites" ] || { echo "the test runner names no suites" >&2; exit 1; }
-others=$(grep -vx anthropic <<<"$suites")
 
 set -m
 # `clojure`, not `clj`: the latter wraps the former in rlwrap, which aborts
 # with "My terminal reports width=0" when there is no TTY — i.e. under CI.
-jvm anthropic & pids+=($!)
 # shellcheck disable=SC2086 # lists of names
-jvm $others & pids+=($!)
+jvm $suites & pids+=($!)
 # shellcheck disable=SC2086
 bb_ $suites & pids+=($!)
 
