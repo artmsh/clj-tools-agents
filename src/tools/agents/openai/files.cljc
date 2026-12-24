@@ -32,20 +32,12 @@
   (throw (ex-info (str ns-prefix fn-name ": " msg)
                   {:type :tools.agents.openai/invalid-request})))
 
-(defn- path-segment
-  "URL-encode a caller-supplied file id before splicing it into a URL, so an
-   id containing `/`, `?`, `#` or `%` cannot reroute the request."
-  [id]
-  (http/url-encode id))
-
 (defn- file-path
-  "\"/files/{file_id}\" plus `suffix`. An empty or nil id throws
-   :tools.agents.openai/invalid-request before any I/O, as the SDK raises
-   `ValueError(\"Expected a non-empty value for `file_id`\")`."
+  "\"/files/{file_id}\" plus `suffix`, the id percent-encoded as one
+   segment. An id that is empty, not a String, \".\" or \"..\" throws
+   :tools.agents.openai/invalid-request before any I/O."
   [fn-name file-id suffix]
-  (when (or (nil? file-id) (= "" (str file-id)))
-    (invalid! fn-name (str "expected a non-empty file-id, got " (pr-str file-id))))
-  (str "/files/" (path-segment file-id) suffix))
+  (str "/files/" (http/encode-path-segment (oai/checked-path-id (str ns-prefix fn-name) "file-id" file-id)) suffix))
 
 (defn- send! [client fn-name req]
   (oai/request! client (str ns-prefix fn-name) req))

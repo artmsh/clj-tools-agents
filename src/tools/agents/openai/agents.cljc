@@ -124,9 +124,17 @@
   "URL-encode a caller-supplied path segment (a session or environment id)
    before splicing it into a URL — an id containing `/`, `?`, `#` or `%`
    (corrupted, or echoed from an untrusted source) must not silently reroute
-   the request to a different path or endpoint."
+   the request to a different path or endpoint. `url-encode` is form
+   encoding, where a space is `+`; in a path that is a plus sign."
   [id]
-  (http/url-encode id))
+  (str/replace (http/url-encode id) "+" "%20"))
+
+(defn- id-segment
+  "`path-segment` of an id the caller gave as `arg`. One that is empty, not a
+   String, \".\" or \"..\" throws :tools.agents.openai/invalid-request before
+   any I/O (`tools.agents.openai/checked-path-id`)."
+  [fn-name arg id]
+  (path-segment (oai/checked-path-id (str "tools.agents.openai.agents/" fn-name) arg id)))
 
 (defn- reject-streaming!
   "Runs before tools.agents.openai/request!'s own streaming check so this
@@ -206,7 +214,7 @@
    `client.beta.agents.retrieve(agent_id)`. Returns the `Agent`. An unknown
    id throws `:tools.agents.openai/not-found-error`."
   [client agent-id]
-  (send-request! client "agents-retrieve" :get (str "/agents/" (path-segment agent-id)) nil))
+  (send-request! client "agents-retrieve" :get (str "/agents/" (id-segment "agents-retrieve" "agent-id" agent-id)) nil))
 
 (defn agents-update
   "POST {base-url}/agents/{agent-id} — the analogue of
@@ -217,7 +225,7 @@
    \"metadata\" REPLACES all metadata (nil or {} clears it). Returns the
    updated `Agent`."
   [client agent-id request]
-  (send-request! client "agents-update" :post (str "/agents/" (path-segment agent-id)) request))
+  (send-request! client "agents-update" :post (str "/agents/" (id-segment "agents-update" "agent-id" agent-id)) request))
 
 (defn agents-list
   "GET {base-url}/agents — the project's reusable agents, the analogue of
@@ -236,7 +244,7 @@
    {\"id\" ... \"deleted\" true \"object\" \"agent.deleted\"}. The reference
    does not document deleting an agent that sessions still reference."
   [client agent-id]
-  (send-request! client "agents-delete" :delete (str "/agents/" (path-segment agent-id)) nil))
+  (send-request! client "agents-delete" :delete (str "/agents/" (id-segment "agents-delete" "agent-id" agent-id)) nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — sessions
@@ -280,7 +288,7 @@
    \"required_actions\" (a function call awaiting its result, or a
    self-hosted environment awaiting its executor)."
   [client session-id]
-  (send-request! client "sessions-retrieve" :get (str "/agents/sessions/" (path-segment session-id)) nil))
+  (send-request! client "sessions-retrieve" :get (str "/agents/sessions/" (id-segment "sessions-retrieve" "session-id" session-id)) nil))
 
 (defn sessions-list
   "GET {base-url}/agents/sessions — the analogue of
@@ -302,7 +310,7 @@
    not yet \"durably idle\" (e.g. just after a turn ended). To stop the current turn while
    KEEPING the session and its history, use `cancel-turn` instead."
   [client session-id]
-  (send-request! client "sessions-delete" :delete (str "/agents/sessions/" (path-segment session-id)) nil))
+  (send-request! client "sessions-delete" :delete (str "/agents/sessions/" (id-segment "sessions-delete" "session-id" session-id)) nil))
 
 (defn sessions-update
   "POST {base-url}/agents/sessions/{session-id} — update session metadata,
@@ -316,7 +324,7 @@
    <= 64, values <= 512 chars). Returns the updated session, the same
    `AgentSession` shape as `sessions-retrieve`."
   [client session-id request]
-  (send-request! client "sessions-update" :post (str "/agents/sessions/" (path-segment session-id)) request))
+  (send-request! client "sessions-update" :post (str "/agents/sessions/" (id-segment "sessions-update" "session-id" session-id)) request))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — turn input (events)
@@ -332,7 +340,7 @@
    this directly only for a shape those helpers don't cover."
   [client session-id request]
   (send-request! client "sessions-events-create" :post
-                 (str "/agents/sessions/" (path-segment session-id) "/events") request))
+                 (str "/agents/sessions/" (id-segment "sessions-events-create" "session-id" session-id) "/events") request))
 
 (defn send-message
   "Send a follow-up `text` message to `session-id` — an
@@ -393,7 +401,7 @@
   ([client session-id] (sessions-items-list client session-id nil))
   ([client session-id params]
    (send-request! client "sessions-items-list" :get
-                  (str "/agents/sessions/" (path-segment session-id) "/items" (query-string params)) nil)))
+                  (str "/agents/sessions/" (id-segment "sessions-items-list" "session-id" session-id) "/items" (query-string params)) nil)))
 
 (defn items-output-text
   "Concatenate every assistant `output_text` content block across every
@@ -458,7 +466,7 @@
   ([client session-id] (sessions-turns-list client session-id nil))
   ([client session-id params]
    (send-request! client "sessions-turns-list" :get
-                  (str "/agents/sessions/" (path-segment session-id) "/turns" (query-string params)) nil)))
+                  (str "/agents/sessions/" (id-segment "sessions-turns-list" "session-id" session-id) "/turns" (query-string params)) nil)))
 
 (defn sessions-turns-retrieve
   "GET {base-url}/agents/sessions/{session-id}/turns/{turn-id} — one turn's
@@ -468,7 +476,7 @@
    `required_actions` entry."
   [client session-id turn-id]
   (send-request! client "sessions-turns-retrieve" :get
-                 (str "/agents/sessions/" (path-segment session-id) "/turns/" (path-segment turn-id)) nil))
+                 (str "/agents/sessions/" (id-segment "sessions-turns-retrieve" "session-id" session-id) "/turns/" (id-segment "sessions-turns-retrieve" "turn-id" turn-id)) nil))
 
 (def ^:private finished-turn-statuses #{"completed" "failed" "cancelled"})
 
@@ -608,8 +616,8 @@
 ;; "after" = the previous page's "last_id" while "has_more" is true.
 ;; ---------------------------------------------------------------------------
 
-(defn- subagent-path [session-id subagent-id]
-  (str "/agents/sessions/" (path-segment session-id) "/subagents/" (path-segment subagent-id)))
+(defn- subagent-path [fn-name session-id subagent-id]
+  (str "/agents/sessions/" (id-segment fn-name "session-id" session-id) "/subagents/" (id-segment fn-name "subagent-id" subagent-id)))
 
 (defn sessions-subagents-list
   "GET {base-url}/agents/sessions/{session-id}/subagents — the session's
@@ -627,14 +635,14 @@
   ([client session-id] (sessions-subagents-list client session-id nil))
   ([client session-id params]
    (send-request! client "sessions-subagents-list" :get
-                  (str "/agents/sessions/" (path-segment session-id) "/subagents") nil {:query params})))
+                  (str "/agents/sessions/" (id-segment "sessions-subagents-list" "session-id" session-id) "/subagents") nil {:query params})))
 
 (defn sessions-subagents-retrieve
   "GET {base-url}/agents/sessions/{session-id}/subagents/{subagent-id} — one
    `Subagent` (shape in `sessions-subagents-list`), the analogue of
    `client.beta.agents.sessions.subagents.retrieve(subagent_id, session_id=)`."
   [client session-id subagent-id]
-  (send-request! client "sessions-subagents-retrieve" :get (subagent-path session-id subagent-id) nil))
+  (send-request! client "sessions-subagents-retrieve" :get (subagent-path "sessions-subagents-retrieve" session-id subagent-id) nil))
 
 (defn sessions-subagents-items-list
   "GET {base-url}/agents/sessions/{session-id}/subagents/{subagent-id}/items
@@ -645,7 +653,7 @@
   ([client session-id subagent-id] (sessions-subagents-items-list client session-id subagent-id nil))
   ([client session-id subagent-id params]
    (send-request! client "sessions-subagents-items-list" :get
-                  (str (subagent-path session-id subagent-id) "/items") nil {:query params})))
+                  (str (subagent-path "sessions-subagents-items-list" session-id subagent-id) "/items") nil {:query params})))
 
 (defn sessions-subagents-turns-list
   "GET {base-url}/agents/sessions/{session-id}/subagents/{subagent-id}/turns
@@ -659,7 +667,7 @@
   ([client session-id subagent-id] (sessions-subagents-turns-list client session-id subagent-id nil))
   ([client session-id subagent-id params]
    (send-request! client "sessions-subagents-turns-list" :get
-                  (str (subagent-path session-id subagent-id) "/turns") nil {:query params})))
+                  (str (subagent-path "sessions-subagents-turns-list" session-id subagent-id) "/turns") nil {:query params})))
 
 (defn sessions-subagents-turns-retrieve
   "GET {base-url}/agents/sessions/{session-id}/subagents/{subagent-id}/turns/{turn-id}
@@ -667,7 +675,7 @@
    analogue of `client.beta.agents.sessions.subagents.turns.retrieve(turn_id, session_id=, subagent_id=)`."
   [client session-id subagent-id turn-id]
   (send-request! client "sessions-subagents-turns-retrieve" :get
-                 (str (subagent-path session-id subagent-id) "/turns/" (path-segment turn-id)) nil))
+                 (str (subagent-path "sessions-subagents-turns-retrieve" session-id subagent-id) "/turns/" (id-segment "sessions-subagents-turns-retrieve" "turn-id" turn-id)) nil))
 
 (defn sessions-subagents-turns-items-list
   "GET {base-url}/agents/sessions/{session-id}/subagents/{subagent-id}/turns/{turn-id}/items
@@ -678,7 +686,7 @@
    (sessions-subagents-turns-items-list client session-id subagent-id turn-id nil))
   ([client session-id subagent-id turn-id params]
    (send-request! client "sessions-subagents-turns-items-list" :get
-                  (str (subagent-path session-id subagent-id) "/turns/" (path-segment turn-id) "/items") nil
+                  (str (subagent-path "sessions-subagents-turns-items-list" session-id subagent-id) "/turns/" (id-segment "sessions-subagents-turns-items-list" "turn-id" turn-id) "/items") nil
                   {:query params})))
 
 ;; ---------------------------------------------------------------------------
@@ -790,7 +798,7 @@
   ([client session-id params]
    (open-stream client "sessions-events-stream"
                 {:method :get
-                 :path   (str "/agents/sessions/" (path-segment session-id) "/events")
+                 :path   (str "/agents/sessions/" (id-segment "sessions-events-stream" "session-id" session-id) "/events")
                  :query  (assoc (dissoc params :stream) "stream" "true")})))
 
 (defn sessions-create-stream
@@ -922,7 +930,7 @@
    \"skills\" (metadata only). It does not carry a failure reason: read
    `environment.error` off the `agent.session.environment.failed` event."
   [client environment-id]
-  (send-request! client "environments-retrieve" :get (str "/agents/environments/" (path-segment environment-id)) nil))
+  (send-request! client "environments-retrieve" :get (str "/agents/environments/" (id-segment "environments-retrieve" "environment-id" environment-id)) nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — session artifacts
@@ -933,8 +941,8 @@
 ;; src/openai/resources/beta/agents/sessions/artifacts.py.
 ;; ---------------------------------------------------------------------------
 
-(defn- artifacts-path [session-id]
-  (str "/agents/sessions/" (path-segment session-id) "/artifacts"))
+(defn- artifacts-path [fn-name session-id]
+  (str "/agents/sessions/" (id-segment fn-name "session-id" session-id) "/artifacts"))
 
 (defn sessions-artifacts-list
   "GET {base-url}/agents/sessions/{session-id}/artifacts — the immutable
@@ -953,7 +961,7 @@
    path is a new artifact: match on both \"turn_id\" and \"path\"."
   ([client session-id] (sessions-artifacts-list client session-id nil))
   ([client session-id params]
-   (send-request! client "sessions-artifacts-list" :get (artifacts-path session-id) nil
+   (send-request! client "sessions-artifacts-list" :get (artifacts-path "sessions-artifacts-list" session-id) nil
                   {:query params})))
 
 (defn sessions-artifacts-retrieve
@@ -963,7 +971,7 @@
    `client.beta.agents.sessions.artifacts.retrieve(artifact_id, session_id=...)`."
   [client session-id artifact-id]
   (send-request! client "sessions-artifacts-retrieve" :get
-                 (str (artifacts-path session-id) "/" (path-segment artifact-id)) nil))
+                 (str (artifacts-path "sessions-artifacts-retrieve" session-id) "/" (id-segment "sessions-artifacts-retrieve" "artifact-id" artifact-id)) nil))
 
 (defn sessions-artifacts-content
   "GET {base-url}/agents/sessions/{session-id}/artifacts/{artifact-id}/content
@@ -990,7 +998,7 @@
    verified against the live API."
   [client session-id artifact-id]
   (send-request! client "sessions-artifacts-content" :get
-                 (str (artifacts-path session-id) "/" (path-segment artifact-id) "/content") nil
+                 (str (artifacts-path "sessions-artifacts-content" session-id) "/" (id-segment "sessions-artifacts-content" "artifact-id" artifact-id) "/content") nil
                  {:as :bytes :headers {"accept" "application/octet-stream"}}))
 
 (defn sessions-artifacts-delete
@@ -1002,7 +1010,7 @@
    \"agent.session.artifact.deleted\"}."
   [client session-id artifact-id]
   (send-request! client "sessions-artifacts-delete" :delete
-                 (str (artifacts-path session-id) "/" (path-segment artifact-id)) nil))
+                 (str (artifacts-path "sessions-artifacts-delete" session-id) "/" (id-segment "sessions-artifacts-delete" "artifact-id" artifact-id)) nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — environment files
@@ -1012,8 +1020,8 @@
 ;; The API has no retrieve, delete or content endpoint for environment files.
 ;; ---------------------------------------------------------------------------
 
-(defn- environment-files-path [environment-id]
-  (str "/agents/environments/" (path-segment environment-id) "/files"))
+(defn- environment-files-path [fn-name environment-id]
+  (str "/agents/environments/" (id-segment fn-name "environment-id" environment-id) "/files"))
 
 (defn environments-files-list
   "GET {base-url}/agents/environments/{environment-id}/files — live files on
@@ -1032,7 +1040,7 @@
    \"size_bytes\"."
   ([client environment-id] (environments-files-list client environment-id nil))
   ([client environment-id params]
-   (send-request! client "environments-files-list" :get (environment-files-path environment-id) nil
+   (send-request! client "environments-files-list" :get (environment-files-path "environments-files-list" environment-id) nil
                   {:query params})))
 
 (defn- base64-data
@@ -1073,7 +1081,7 @@
    `EnvironmentFile`: \"environment_id\", \"object\"
    \"agent.environment.file\", \"path\", \"size_bytes\"."
   [client environment-id request]
-  (send-request! client "environments-files-create" :post (environment-files-path environment-id)
+  (send-request! client "environments-files-create" :post (environment-files-path "environments-files-create" environment-id)
                  (cond-> request
                    (contains? request "data") (update "data" base64-data))))
 
@@ -1086,7 +1094,7 @@
 
 (defn- templates-path
   ([] "/agents/environments/templates")
-  ([template-id] (str (templates-path) "/" (path-segment template-id))))
+  ([fn-name template-id] (str (templates-path) "/" (id-segment fn-name "template-id" template-id))))
 
 (defn environments-templates-create
   "POST {base-url}/agents/environments/templates — create reusable
@@ -1128,7 +1136,7 @@
    of `client.beta.agents.environments.templates.retrieve(environment_template_id)`.
    Returns the `EnvironmentTemplate` without confidential values."
   [client template-id]
-  (send-request! client "environments-templates-retrieve" :get (templates-path template-id) nil))
+  (send-request! client "environments-templates-retrieve" :get (templates-path "environments-templates-retrieve" template-id) nil))
 
 (defn environments-templates-update
   "POST {base-url}/agents/environments/templates/{template-id} — the analogue
@@ -1139,7 +1147,7 @@
    clearing the name; it does not say what an omitted field does. Returns
    the updated `EnvironmentTemplate`."
   [client template-id request]
-  (send-request! client "environments-templates-update" :post (templates-path template-id) request))
+  (send-request! client "environments-templates-update" :post (templates-path "environments-templates-update" template-id) request))
 
 (defn environments-templates-list
   "GET {base-url}/agents/environments/templates — the analogue of
@@ -1158,7 +1166,7 @@
    Returns {\"id\" ... \"deleted\" true \"object\"
    \"agent.environment.template.deleted\"}."
   [client template-id]
-  (send-request! client "environments-templates-delete" :delete (templates-path template-id) nil))
+  (send-request! client "environments-templates-delete" :delete (templates-path "environments-templates-delete" template-id) nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — vaults and vault credentials
@@ -1176,11 +1184,11 @@
 ;; tools.agents.openai/request! puts only the RESPONSE body in ex-data.
 ;; ---------------------------------------------------------------------------
 
-(defn- vault-path [vault-id]
-  (str "/vaults/" (path-segment vault-id)))
+(defn- vault-path [fn-name vault-id]
+  (str "/vaults/" (id-segment fn-name "vault-id" vault-id)))
 
-(defn- credentials-path [vault-id]
-  (str (vault-path vault-id) "/credentials"))
+(defn- credentials-path [fn-name vault-id]
+  (str (vault-path fn-name vault-id) "/credentials"))
 
 (defn vaults-create
   "POST {base-url}/vaults — create a vault for the current project, the
@@ -1202,7 +1210,7 @@
   "GET {base-url}/vaults/{vault-id} — the analogue of
    `client.beta.agents.vaults.retrieve(vault_id)`. Returns the `Vault`."
   [client vault-id]
-  (send-request! client "vaults-retrieve" :get (vault-path vault-id) nil))
+  (send-request! client "vaults-retrieve" :get (vault-path "vaults-retrieve" vault-id) nil))
 
 (defn vaults-list
   "GET {base-url}/vaults — the analogue of
@@ -1225,7 +1233,7 @@
    credentials, the analogue of `client.beta.agents.vaults.delete(vault_id)`.
    Returns {\"id\" ... \"deleted\" true \"object\" \"vault.deleted\"}."
   [client vault-id]
-  (send-request! client "vaults-delete" :delete (vault-path vault-id) nil))
+  (send-request! client "vaults-delete" :delete (vault-path "vaults-delete" vault-id) nil))
 
 (defn vaults-credentials-create
   "POST {base-url}/vaults/{vault-id}/credentials — store an MCP server
@@ -1254,7 +1262,7 @@
    This function never logs `request` and never puts it in an exception; a
    non-2xx error carries only the server's response body."
   [client vault-id request]
-  (send-request! client "vaults-credentials-create" :post (credentials-path vault-id) request))
+  (send-request! client "vaults-credentials-create" :post (credentials-path "vaults-credentials-create" vault-id) request))
 
 (defn vaults-credentials-retrieve
   "GET {base-url}/vaults/{vault-id}/credentials/{credential-id} — credential
@@ -1262,7 +1270,7 @@
    `client.beta.agents.vaults.credentials.retrieve(credential_id, vault_id=)`."
   [client vault-id credential-id]
   (send-request! client "vaults-credentials-retrieve" :get
-                 (str (credentials-path vault-id) "/" (path-segment credential-id)) nil))
+                 (str (credentials-path "vaults-credentials-retrieve" vault-id) "/" (id-segment "vaults-credentials-retrieve" "credential-id" credential-id)) nil))
 
 (defn vaults-credentials-update
   "POST {base-url}/vaults/{vault-id}/credentials/{credential-id} — ROTATE a
@@ -1287,7 +1295,7 @@
    guarantee as `vaults-credentials-create`."
   [client vault-id credential-id request]
   (send-request! client "vaults-credentials-update" :post
-                 (str (credentials-path vault-id) "/" (path-segment credential-id)) request))
+                 (str (credentials-path "vaults-credentials-update" vault-id) "/" (id-segment "vaults-credentials-update" "credential-id" credential-id)) request))
 
 (defn vaults-credentials-list
   "GET {base-url}/vaults/{vault-id}/credentials — the analogue of
@@ -1296,7 +1304,7 @@
    \"limit\", \"order\", \"status\"."
   ([client vault-id] (vaults-credentials-list client vault-id nil))
   ([client vault-id params]
-   (send-request! client "vaults-credentials-list" :get (credentials-path vault-id) nil
+   (send-request! client "vaults-credentials-list" :get (credentials-path "vaults-credentials-list" vault-id) nil
                   {:query params})))
 
 (defn vaults-credentials-delete
@@ -1305,7 +1313,7 @@
    Returns {\"id\" ... \"deleted\" true \"object\" \"vault.credential.deleted\"}."
   [client vault-id credential-id]
   (send-request! client "vaults-credentials-delete" :delete
-                 (str (credentials-path vault-id) "/" (path-segment credential-id)) nil))
+                 (str (credentials-path "vaults-credentials-delete" vault-id) "/" (id-segment "vaults-credentials-delete" "credential-id" credential-id)) nil))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — self-hosted sandboxes

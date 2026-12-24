@@ -49,13 +49,10 @@
 
 (defn- batch-path
   "\"/batches/{batch_id}\" plus `suffix`, the id encoded as openai-python's
-   `path_template` does. An empty or nil id throws
-   :tools.agents.openai/invalid-request before any I/O, as the SDK raises
-   `ValueError(\"Expected a non-empty value for `batch_id`\")`."
+   `path_template` does. An id that is empty, not a String, \".\" or \"..\"
+   throws :tools.agents.openai/invalid-request before any I/O."
   [fn-name batch-id suffix]
-  (when (or (nil? batch-id) (= "" (str batch-id)))
-    (invalid! fn-name (str "expected a non-empty batch-id, got " (pr-str batch-id))))
-  (str "/batches/" (http/encode-path-segment batch-id) suffix))
+  (str "/batches/" (http/encode-path-segment (oai/checked-path-id (str ns-prefix fn-name) "batch-id" batch-id)) suffix))
 
 (defn- send! [client fn-name req]
   (oai/request! client (str ns-prefix fn-name) req))

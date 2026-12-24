@@ -858,18 +858,31 @@
 ;; Public API — Models (client.models.*, resources/models.py)
 ;; ---------------------------------------------------------------------------
 
+(defn checked-path-id
+  "id when it can be one segment of a URL path, else throws
+   :tools.agents.openai/invalid-request before any I/O. An empty id would
+   address the collection, and \".\" or \"..\" the resource above once
+   something on the way normalises the path (openai-python refuses the
+   same). `arg` names the id in the message. The caller percent-encodes.
+   Public (not ^:private) for the sibling namespaces only."
+  [label arg id]
+  (when-let [problem (validate/path-id-problem id)]
+    (throw (ex-info (str label ": "
+                         (if (or (nil? id) (= "" id))
+                           (str "expected a non-empty " arg ", got " (pr-str id))
+                           (str arg " " problem ", got " (pr-str id))))
+                    {:type :tools.agents.openai/invalid-request})))
+  id)
+
 (defn- model-path
   "\"/models/{model}\", the id encoded as the SDK's `path_template`
    (tools.agents.http/encode-path-segment), so a fine-tuned id such as
    `ft:gpt-4o-mini:org::abc` keeps its `:`s while `/`, `?`, `#` and `%`
-   cannot reroute the request. An empty or nil id throws
-   :tools.agents.openai/invalid-request before any I/O, as the SDK raises
-   `ValueError(\"Expected a non-empty value for `model`\")`."
+   cannot reroute the request. An id that is empty, not a String, \".\" or
+   \"..\" throws (`checked-path-id`)."
   [fn-name model]
-  (when (or (nil? model) (= "" (str model)))
-    (throw (ex-info (str "tools.agents.openai/" fn-name ": expected a non-empty model, got " (pr-str model))
-                    {:type :tools.agents.openai/invalid-request})))
-  (str "/models/" (http/encode-path-segment model)))
+  (str "/models/" (http/encode-path-segment
+                   (checked-path-id (str "tools.agents.openai/" fn-name) "model" model))))
 
 (defn models-list
   "GET {base-url}/models — the analogue of `client.models.list()`. Not

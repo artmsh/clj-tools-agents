@@ -47,14 +47,10 @@
 (def ^:private ns-prefix "tools.agents.openai.fine-tuning/")
 
 (defn- segment
-  "`id` as an encoded path segment. An empty or nil id throws
-   :tools.agents.openai/invalid-request before any I/O, as the SDK raises
-   `ValueError(\"Expected a non-empty value for `<arg>`\")`."
+  "`id` as an encoded path segment. An id that is empty, not a String, \".\"
+   or \"..\" throws :tools.agents.openai/invalid-request before any I/O."
   [fn-name arg id]
-  (when (or (nil? id) (= "" (str id)))
-    (throw (ex-info (str ns-prefix fn-name ": expected a non-empty " arg ", got " (pr-str id))
-                    {:type :tools.agents.openai/invalid-request})))
-  (http/encode-path-segment id))
+  (http/encode-path-segment (oai/checked-path-id (str ns-prefix fn-name) arg id)))
 
 (defn- job-path [fn-name job-id suffix]
   (str "/fine_tuning/jobs/" (segment fn-name "fine-tuning-job-id" job-id) suffix))

@@ -71,6 +71,13 @@
    ["vaults-credentials-update" "/vaults/ID/credentials/ID" #(agents/vaults-credentials-update %1 %2 %3 {"name" "n"})]
    ["vaults-credentials-delete" "/vaults/ID/credentials/ID" agents/vaults-credentials-delete]])
 
+(def ^:private sent-by
+  "Functions whose request another function sends, which the message names."
+  {"files-wait-for-processing" "files-retrieve"
+   "send-message" "sessions-events-create"
+   "cancel-turn" "sessions-events-create"
+   "send-tool-result" "sessions-events-create"})
+
 (defn- places
   "Positions of the ID segments in a path split on /."
   [segments]
@@ -94,7 +101,7 @@
       (let [{:keys [type message paths]} (call f (assoc (vec (repeat n "id")) pos bad))]
         (is (= :tools.agents.openai/invalid-request type))
         (is (= [] paths))
-        (is (str/includes? (str message) (str "/" fname ": ")))))))
+        (is (str/includes? (str message) (str "/" (get sent-by fname fname) ": ")))))))
 
 (defn- decode [segment]
   (java.net.URLDecoder/decode ^String (str/replace segment "+" "%2B") "UTF-8"))
