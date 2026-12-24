@@ -7,7 +7,8 @@
    - every namespace under src loads, under the name its path implies; on the JVM the compiler must
      have nothing to say about it (reflection, boxed loop arguments);
    - every namespace under examples loads (their -main, which would need a key, is not called);
-   - deps.edn names no runtime dependency but Clojure itself (checked on the JVM run);
+   - deps.edn names no runtime dependency but Clojure itself (checked on the JVM run), and neither does
+     .proposed-deps.edn, the deps.edn of a commit that the merge gate judges by main's checks;
    - under script/check.sh, the Java properties that keep the checks away from the user's home directory and
      from the network have reached this process.
 
@@ -56,11 +57,16 @@
            :when (not= "127.0.0.1" (System/getProperty property))]
        (str property " is not set, so the checks could reach the network")))))
 
-(let [deps     (keys (:deps (edn/read-string (slurp "deps.edn"))))
-      problems (concat
+(defn- dependency-problems []
+  (for [file ["deps.edn" ".proposed-deps.edn"]
+        :when (.exists (io/file file))
+        :let [deps (keys (:deps (edn/read-string (slurp file))))]
+        :when (not= '[org.clojure/clojure] deps)]
+    (str file " has runtime dependencies: " (str/join ", " deps))))
+
+(let [problems (concat
                 (isolation-problems)
-                (when (and (not babashka?) (not= '[org.clojure/clojure] deps))
-                  [(str "deps.edn has runtime dependencies: " (str/join ", " deps))])
+                (when-not babashka? (dependency-problems))
                 (binding [*warn-on-reflection* (not babashka?)]
                   (doall (check! "src" (namespaces "src/" "tools"))))
                 (doall (check! "examples" (namespaces "" "examples"))))]

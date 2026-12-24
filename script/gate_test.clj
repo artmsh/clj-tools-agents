@@ -68,7 +68,7 @@
   (git "checkout" "-q" "main"))
 
 (defn- runs
-  "How often the checks ran: each run lints the :clj branches once."
+  "How often the checks ran, as far as the static checks: each run starts them once on the JVM."
   []
   (let [f (fs/path *tmp* "runs")]
     (if (fs/exists? f) (count (fs/read-all-lines f)) 0)))
@@ -86,21 +86,25 @@
   (doseq [tool ["git" "bash" "perl"]]
     (fs/create-sym-link (fs/path (stubs) tool) (or (fs/which tool) (throw (ex-info (str "no " tool) {})))))
   (stub! "java")
-  (let [tests ["[ ! -e red-test ] || { echo 'FAIL in (a-test)'; exit 1; }"
+  (let [tests ["[ ! -e early-exit ] || exit 0"
+               "[ ! -e red-test ] || { echo 'FAIL in (a-test)'; exit 1; }"
                "[ ! -e no-tests ] || { echo 'Ran 0 tests containing 0 assertions.'; exit 0; }"
                "echo 'Ran 3 tests containing 4 assertions.'"]]
     (stub! "clj-kondo"
-           (str "[ ! -e hooks ] || echo run >>'" (fs/path *tmp* "runs") "'")
-           (str "[ ! -e hang ] || { sleep 600 & echo $! >'" (fs/path *tmp* "sleeper") "'; wait; }")
+           "[ ! -e .clj-kondo/imports ] || echo 'imported configuration in force'"
+           (str "[ ! -e src/hang ] || { sleep 600 & echo $! >'" (fs/path *tmp* "sleeper") "'; wait; }")
            "[ ! -e src/lint ] || { echo 'src/lint: warning'; exit 2; }")
     (apply stub! "clojure"
            "[ -z \"$OPENAI_API_KEY$ANTHROPIC_LIVE$GOOGLE_GEMINI_BASE_URL$GIT_DIR$GIT_INDEX_FILE\" ] || { echo 'the environment leaks'; exit 1; }"
            (str "[ \"$HOME\" != '" (fs/path *tmp* "home") "' ] || { echo 'HOME is not temporary'; exit 1; }")
-           "case $* in *static_check.clj*) [ ! -e red-static ]; exit ;; esac"
+           (str "case $* in *static_check.clj*) echo run >>'" (fs/path *tmp* "runs") "'")
+           "[ ! -e red-static ] && ! grep -qs a-dependency deps.edn .proposed-deps.edn; exit ;; esac"
+           "grep -qs switched-off deps.edn && { echo 'Ran 1 tests'; exit 0; }"
            tests)
     (apply stub! "bb"
            "case $* in *--list*) echo core; echo anthropic; exit 0 ;; *gate_test.clj*) [ ! -e red-gate ] && echo 'Ran 1 tests'; exit ;;"
            "*static_check.clj*) exit 0 ;; esac"
+           "grep -qs switched-off bb.edn && { echo 'Ran 1 tests'; exit 0; }"
            tests)))
 
 (defn- with-repo [f]
@@ -112,8 +116,8 @@
       (fs/copy-tree (fs/path here "hooks") (fs/path (repo) "hooks"))
       (fs/create-dirs (fs/path (repo) "script"))
       (doseq [s ["check.sh" "lint.sh" "test-all.sh"]] (fs/copy (fs/path here "script" s) (fs/path (repo) "script" s)))
-      (doseq [d ["src" "test" "examples"]] (spit-in (str d "/a.cljc") "(ns a)\n"))
-      (spit-in ".clj-kondo/config.edn" "{}")
+      (doseq [f ["src/tools/agents/a.cljc" "test/tools/agents/b.cljc" "examples/c.clj"]] (spit-in f "(ns a)\n"))
+      (doseq [f [".clj-kondo/config.edn" "deps.edn" "bb.edn"]] (spit-in f "{}"))
       (commit! "base")
       (is (zero? (:exit (run (repo) "hooks/install"))))
       (f)
@@ -197,7 +201,7 @@
 
 (deftest every-check-refuses-on-its-own
   (doseq [[file says] {"src/lint" "FAILED lint" "red-static" "FAILED static" "red-test" "FAILED test"
-                       "no-tests" "no tests ran" "red-gate" "FAILED gate"}]
+                       "no-tests" "no tests ran" "early-exit" "no tests ran" "red-gate" "FAILED gate"}]
     (branch! file file)
     (refused says "merge" "-q" "--ff-only" file)
     (tidy!))
@@ -218,7 +222,7 @@
   (refused "clj-kondo is not on PATH" "merge" "-q" "--ff-only" "work"))
 
 (deftest a-run-that-hangs-is-ended-with-all-it-started
-  (branch! "work" "hang")
+  (branch! "work" "src/hang")
   (binding [*env* {"GATE_LIMIT" "15"}] ; enough to reach the hang, in the first check, on a loaded machine
     (refused "did not end within 15 s" "update-ref" "refs/heads/main" "work"))
   (let [pid (str/trim (slurp (str (fs/path *tmp* "sleeper"))))]
@@ -235,9 +239,20 @@
     (git "gc" "-q")
     (is (= before (head))))
   (is (zero? (runs)) "packing refs is no deletion of main")
-  (commit! "green")
-  (git "reset" "-q" "--hard" "HEAD~1")
-  (git "update-ref" "refs/heads/main" "main@{1}")
+  (let [base (head)
+        loose (fs/path (repo) ".git/refs/heads/main")]
+    (commit! "green")
+    (testing "the ways to pack refs, each with a loose main to delete"
+      (doseq [[to & args] [[base "gc" "-q"]
+                           ["main@{1}" "-C" "." "-c" "a.b=c" "--no-pager" "pack-refs" "--all"]
+                           [base "--git-dir" ".git" "pack-refs" "--all"]
+                           ["main@{1}" "maintenance" "run" "--quiet" "--task=pack-refs"]]]
+        (git "update-ref" "refs/heads/main" to)
+        (let [before (head)]
+          (is (fs/exists? loose))
+          (apply git args)
+          (is (not (fs/exists? loose)) (str args))
+          (is (= before (head)))))))
   (is (= 1 (runs))))
 
 (deftest what-would-leave-main-unchecked-is-refused
@@ -258,6 +273,97 @@
   (let [{:keys [exit out]} (git* "symbolic-ref" "refs/heads/main" "refs/heads/work")]
     ;; git before 2.46 calls no hook for a symbolic ref
     (when-not (zero? exit) (is (str/includes? out "another name for") out))))
+
+(deftest a-rename-onto-main-is-not-taken-for-packing-refs
+  (branch! "pack-refs-fix" "red-test")
+  (git "branch" "pack-refs" "pack-refs-fix")
+  (git "checkout" "-q" "--detach")
+  (fs/create-dirs (fs/path (repo) "pack-refs"))
+  (doseq [args [["branch" "-M" "pack-refs-fix" "main"]
+                ["-C" "pack-refs" "branch" "-M" "pack-refs" "main"]]]
+    (fs/delete-if-exists (fs/path (repo) ".git/logs/refs/.tmp-renamed-log"))
+    (apply refused "main is not deleted" args)))
+
+(deftest main-in-another-spelling-is-refused
+  (branch! "work" "red-test")
+  (git "checkout" "-q" "--detach")
+  (doseq [ref ["refs/HEADS/main" "refs/Heads/main" "refs/heads/MAIN" "refs/HeadS/Main"]]
+    (refused "gate: REFUSED" "update-ref" ref "work")
+    (refused "" "push" "-q" "." (str "work:" ref)))) ; git itself may refuse it first
+
+(deftest replacement-objects-are-ignored
+  (branch! "work" "red-test")
+  (testing "a failing commit that looks like main"
+    (git "replace" "work" "main")
+    (refused "FAILED test" "update-ref" "refs/heads/main" "work")
+    (git "replace" "-d" (head "work")))
+  (testing "a main that looks as if its hook did nothing"
+    (git "checkout" "-q" "-b" "hookless" "main")
+    (spit-in "hooks/reference-transaction" "#!/bin/sh\nexit 0\n")
+    (commit! "weak")
+    (git "checkout" "-q" "--detach" "main")
+    (git "replace" "main" "hookless")
+    (refused "FAILED test" "update-ref" "refs/heads/main" "work")))
+
+(deftest the-files-that-say-what-runs-are-judged-too
+  (doseq [file ["deps.edn" "bb.edn"]]
+    (testing (str "suites switched off in " file)
+      (git "checkout" "-q" "-b" file "main")
+      (spit-in file "{} ; switched-off")
+      (commit! "red-test")
+      (git "checkout" "-q" "main")
+      (refused "did not pass main's checks" "merge" "-q" "--ff-only" file)
+      (tidy!)))
+  (testing "a dependency, together with checks that allow it: main's checks see the new deps.edn"
+    (git "checkout" "-q" "-b" "dependency" "main")
+    (spit-in "deps.edn" "{:deps {a-dependency 1}}")
+    (spit-in "script/check.sh" "#!/bin/sh\necho checks passed\n")
+    (commit! "weak")
+    (git "checkout" "-q" "main")
+    (refused "did not pass main's checks" "merge" "-q" "--ff-only" "dependency")))
+
+(deftest files-that-clojure-would-load-by-itself-or-instead-of-another-are-refused
+  (let [check #(run (repo) "bash" "script/check.sh" "static")]
+    (is (zero? (:exit (check))))
+    (doseq [f ["user.clj" "src/user.cljc" "test/data_readers.clj" "test/clojure/test.clj" "tools/agents/a.clj"
+               "src/tools/agents/b.clj" "test/tools/agents/b.bb" ".cpcache/1.cp"]]
+      (spit-in f "")
+      (git "add" "-f" f)
+      (let [{:keys [exit out]} (check)]
+        (is (= 1 exit) f)
+        (is (str/includes? out (str/replace f #"^(src|test)/(tools/.*)\.\w+$" "$2")) out))
+      (git "rm" "-q" "-f" f))))
+
+(deftest lint-reads-no-configuration-but-the-tracked-one
+  (spit-in ".clj-kondo/imports/a/b/config.edn" "{}")
+  (let [{:keys [exit out]} (run (repo) "bash" "script/check.sh" "lint")]
+    (is (zero? exit) out)
+    (is (not (str/includes? out "imported")) out)))
+
+(def real-bb "The bb this test runs on; the others use the stub." (str (fs/which "bb")))
+
+(deftest the-runner-counts-what-ran
+  (let [dir    (fs/path *tmp* "suite")
+        file   (fs/path dir "test/tools/agents/x_test.clj")
+        runner "test/tools/agents/test_runner.clj"
+        core   (fn [& forms]
+                 (spit (str file) (str "(ns tools.agents.x-test (:require [clojure.test :as t :refer [deftest is]]))\n"
+                                       (str/join "\n" forms)))
+                 (run dir real-bb "-cp" "test" "-m" "tools.agents.test-runner" "core"))]
+    (fs/create-dirs (fs/parent file))
+    (fs/copy (fs/path here runner) (fs/path dir runner))
+    (is (zero? (:exit (core "(deftest a (is true))"))))
+    (is (= 1 (:exit (core "(deftest a (is false))"))))
+    (doseq [[says & forms] [["only 1 of 2 tests ran" "(deftest a (is true))" "(deftest b (is false))" "(defn test-ns-hook [] (a))"]
+                            ["only 0 of 1 tests ran" "(t/use-fixtures :once (fn [_run]))" "(deftest a (is false))"]
+                            ["changes clojure.test" "(defmethod t/report :fail [_])" "(deftest a (is false))"]
+                            ["changes clojure.test" "(alter-var-root #'t/do-report (constantly (fn [_])))" "(deftest a (is false))"]]]
+      (let [{:keys [exit out]} (apply core forms)]
+        (is (= 1 exit) out)
+        (is (str/includes? out says) out)))
+    (testing "a test in a file with another name, however deftest is written"
+      (spit (str (fs/path dir "test/tools/agents/other.clj")) "(ns tools.agents.other (:require clojure.test))\n(clojure.test/deftest a)")
+      (is (str/includes? (:out (core "(deftest a (is true))")) "would never run")))))
 
 (deftest a-refused-fast-forward-or-merge-is-undone-by-the-printed-command
   (branch! "work" "src/lint" "new")

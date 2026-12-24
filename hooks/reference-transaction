@@ -3,7 +3,7 @@
 # into .git/hooks; a non-zero exit in the state "prepared" stops git before a ref moves. main moves only
 # to files that passed script/check.sh, by commit, merge, fast-forward, rebase, reset, pull, push,
 # branch -f and update-ref alike, and --no-verify does not skip it. Going back to an ancestor of main is
-# always allowed.
+# always allowed, also to one that came in with a merged branch and was never checked itself.
 #
 #   reference-transaction check [REV]    the same check by hand (bb gate): a later merge is then immediate
 #
@@ -14,12 +14,16 @@
 # <git dir>/gate holds passed/, the last 20 logs, lock (one run at a time) and last-deleted (see below).
 #
 # main's present checks judge, and the new ones as well when they differ, so that a branch cannot get in by
-# dropping a check. A check is therefore retired, or loosened for code that needs it, in two moves of main:
+# dropping a check. deps.edn and bb.edn are among them, because they say what "clojure -M:test-core" and
+# "bb test-core" run; main's checks also read the commit's own deps.edn, as .proposed-deps.edn. hooks/ is not:
+# main's script/gate_test.clj tests the new hook. A check is therefore retired, or loosened for code that needs it, in two moves of main:
 # first the change to the checks, then the rest.
 #
 # For the gate's own test: GATE_PATH replaces PATH, GATE_LIMIT is the seconds a run may take.
 main=refs/heads/main
-judges='script .clj-kondo/config.edn test/tools/agents/test_runner.clj'
+judges='script .clj-kondo/config.edn deps.edn bb.edn test/tools/agents/test_runner.clj'
+# git replace shows other files under a commit's name; what counts is what the commit holds.
+export GIT_NO_REPLACE_OBJECTS=1
 # Long on purpose: at a load of 100 on 10 cores a good commit needs many times the usual minute.
 limit=${GATE_LIMIT:-1800}
 
@@ -69,6 +73,7 @@ judged_by() {
     { git -c core.hooksPath=/dev/null clone -q --shared --no-checkout "$common" "$tmp/src" &&
       cd "$tmp/src" && git read-tree --reset -u "$1"; } >&2 || { say "cannot export $2"; exit 125; }
     if [ "$4" = "main's" ]; then
+      [ ! -e deps.edn ] || cp deps.edn .proposed-deps.edn || exit 125
       # shellcheck disable=SC2086 # a list of paths
       rm -rf $judges
       # shellcheck disable=SC2086
@@ -127,6 +132,22 @@ passes() {
   fi
 }
 
+# The subcommand in a git command line as ps shows it. A space inside an option's value ends the value here, so
+# such a command is not recognised, and what needs a certain subcommand is refused.
+subcommand() (
+  set -f
+  # shellcheck disable=SC2086 # split into words
+  set -- $1
+  case ${1:-} in git | */git) shift ;; *) exit ;; esac
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -c | -C | --git-dir | --work-tree | --namespace | --config-env | --attr-source) shift; [ $# = 0 ] || shift ;;
+      -*) shift ;;
+      *) echo "$1"; exit ;;
+    esac
+  done
+)
+
 case ${1:-} in
   check) passes "${2:-HEAD}"; exit ;;
   prepared) ;;
@@ -142,7 +163,7 @@ while read -r from value ref; do
         *[!0]*) new=$value ;;
         *) deleted=1 ;;
       esac ;;
-    refs/heads/[Mm][Aa][Ii][Nn])
+    [Rr][Ee][Ff][Ss]/[Hh][Ee][Aa][Dd][Ss]/[Mm][Aa][Ii][Nn])
       say "REFUSED: on a disk that ignores case, $ref is main's file"
       exit 1 ;;
     refs/heads/*)
@@ -153,11 +174,11 @@ while read -r from value ref; do
       esac ;; esac ;;
   esac
 done
-parent=$(ps -o args= -p "$PPID" 2>/dev/null)
+command=$(subcommand "$(ps -o args= -p "$PPID" 2>/dev/null)")
 # git pack-refs (gc runs it too) writes main to packed-refs and then deletes its loose file, which arrives here as
 # a deletion. A real one, or a branch renamed onto main, puts the name back past this hook.
 if [ -n "$deleted" ]; then
-  case $parent in *pack-refs*) ;; *)
+  case $command in pack-refs) ;; *)
     say "REFUSED: main is not deleted or renamed, and no branch is renamed onto it: what comes back under the name is not checked"
     common=$(git rev-parse --path-format=absolute --git-common-dir)
     if read -r was name 2>/dev/null <"$common/gate/last-deleted" && ! git rev-parse -q --verify "refs/heads/$name" >/dev/null; then
@@ -187,7 +208,7 @@ if [ -d "$dir/rebase-merge" ] || [ -d "$dir/rebase-apply" ]; then
 elif [ -e "$dir/MERGE_HEAD" ]; then
   say "'git merge --abort' puts the files back"
 else
-  if printf '%s\n' "$parent" | grep -qE '^[^ ]*git( -c [^ ]+| -C [^ ]+| -[^ ]+)* commit( |$)'; then
+  if [ "$command" = commit ]; then
     say "the changes are still staged"
   else
     say "after a merge, fast-forward, pull or reset the working tree already has the refused files; put them back with"
