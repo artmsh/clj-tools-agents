@@ -117,7 +117,7 @@
    :agents? (one-in? r 2)
    :betas  (many r 0 3 #(pick r (conj flags "b1,b3" " b2 " "")))
    :header (pick r ["anthropic-beta" "Anthropic-Beta" :anthropic-beta])
-   :extra  (when (one-in? r 2) (str/join (pick r ["," ", " " , " ",,"]) (many r 0 3 #(pick r flags))))})
+   :extra  (when (one-in? r 2) ((pick r [vec (partial str/join (pick r ["," ", " " , " ",,"]))]) (many r 0 3 #(pick r flags))))})
 
 (defn- check-betas [{:keys [auth agents? betas header extra]}]
   (let [seen    (atom nil)
@@ -127,7 +127,7 @@
                   (ma/vaults-retrieve client "vlt_1" {:headers headers})
                   (a/request! client "caller" {:method :get :path "/v1/x" :headers headers}))
         split   (fn [s] (remove str/blank? (map str/trim (str/split (str s) #","))))
-        want    (into #{} (concat (mapcat split betas) (split extra) (when agents? [ma/beta]) (when (= :auth-token auth) ["oauth-2025-04-20"])))
+        want    (into #{} (concat (mapcat split betas) (mapcat split (if (vector? extra) extra [extra])) (when agents? [ma/beta]) (when (= :auth-token auth) ["oauth-2025-04-20"])))
         sent    (filter (fn [[k v]] (and (some? v) (= "anthropic-beta" (str/lower-case (name k))))) @seen)
         got     (when (seq sent) (str/split (val (first sent)) #","))]
     (cover! [auth agents? (count want)])

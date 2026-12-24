@@ -46,6 +46,9 @@
             (let [half (quot (count v) 2)] [(subvec v 0 half) (subvec v half)]))
           (map #(into (subvec v 0 %) (subvec v (inc %))) (range (count v)))))
 
+(defn shuffled "xs in a random order." [^java.util.Random r xs]
+  (vec (doto (java.util.ArrayList. ^java.util.Collection xs) (java.util.Collections/shuffle r))))
+
 (def ^:private pieces
   (into ["a" "B" "0" "_" " " "  " "\t" "\n" "\r\n" "\"" "'" "\\" "%" "%41" "&" "=" "+" "/" "?" "#" "[" "]" "{" ";" ":" "," "." ".." "--"]
         (map #(apply str (map char %)) [[0xe9] [0xd83c 0xdf89] [0x2028] [0x85] [0]])))
