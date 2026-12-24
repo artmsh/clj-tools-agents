@@ -44,3 +44,56 @@
         (is (= [:tools.agents.anthropic.error/token-exchange status] ((juxt :type :status) (ex-data e))))
         (is (every? token-request? @requests))
         (is (= [(if (= 401 status) on-401 1) 0] [(count @requests) @slept]) "[exchanges sleeps]")))))
+
+;; ---------------------------------------------------------------------------
+;; Replies and files with values that cannot be used
+;; ---------------------------------------------------------------------------
+
+(defn- refresh-with
+  "Refresh the expired default profile with a reply of m: [token exception
+   file-before file-after]."
+  [m]
+  (let [dir    (profile-dir oauth-config expired-creds)
+        file   (profile-file dir "credentials")
+        before (slurp file)
+        src    (default-source dir (constantly (json-reply m)))
+        token  (atom nil)
+        e      (thrown #(reset! token (token/token! src)))]
+    [@token e before (slurp file)]))
+
+(deftest unusable-rotated-refresh-token-never-replaces-the-stored-one
+  (doseq [bad [{"x" 1} 5 true ["ROTATEDSECRET"] "  "]]
+    (testing (pr-str bad)
+      (let [[_ e before after] (refresh-with (assoc good-reply "refresh_token" bad))]
+        (is (= :tools.agents.anthropic.error/token-exchange (err-type e)))
+        (is (not (or (leaks? e "NEWACCESSSECRET") (leaks? e "ROTATEDSECRET"))))
+        (is (= before after)))))
+  (doseq [none [good-reply (assoc good-reply "refresh_token" nil) (assoc good-reply "refresh_token" "")]]
+    (let [[token e _ after] (refresh-with none)]
+      (is (= ["NEWACCESSSECRET" nil "REFRESHSECRET"] [token e (get (a/read-json after) "refresh_token")])))))
+
+(def ^:private out-of-range
+  ["1e30" "-1e30" "9223372036854775807" "123456789012345678901234567890" "\"9223372036854775807\""])
+
+(deftest lifetime-out-of-range-is-a-token-exchange-error
+  (doseq [n           out-of-range
+          [kind [build]] sources]
+    (testing (str kind " " n)
+      (let [http (constantly (json-reply (str "{\"access_token\":\"NEWACCESSSECRET\",\"expires_in\":" n "}")))
+            e    (thrown #(token/token! (build http)))]
+        (is (= :tools.agents.anthropic.error/token-exchange (err-type e)))
+        (is (not (leaks? e "NEWACCESSSECRET"))))))
+  (let [[_ _ before after] (refresh-with "{\"access_token\":\"x\",\"expires_in\":1e30}")]
+    (is (= before after))))
+
+(deftest stored-expiry-out-of-range
+  (doseq [n out-of-range]
+    (testing (str "user_oauth: a profile error, " n)
+      (let [dir (profile-dir oauth-config (str "{\"access_token\":\"OLDACCESSSECRET\",\"refresh_token\":\"r\",\"expires_at\":" n "}"))
+            e   (thrown #(token/token! (default-source dir (constantly (json-reply good-reply)))))]
+        (is (= [:tools.agents.anthropic.error/profile (str (profile-file dir "credentials"))]
+               ((juxt :type :path) (ex-data e))))
+        (is (not (leaks? e "OLDACCESSSECRET")))))
+    (testing (str "oidc_federation: the cached token is not used, " n)
+      (let [dir (profile-dir (oidc-config) (str "{\"access_token\":\"OLDACCESSSECRET\",\"expires_at\":" n "}"))]
+        (is (= "NEWACCESSSECRET" (token/token! (default-source dir (constantly (json-reply good-reply))))))))))
