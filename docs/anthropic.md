@@ -315,7 +315,9 @@ On POSIX a symlink or any group/other permission bit is refused
   `version`, `type`, `access_token`, `expires_at` (seconds) and
   `refresh_token` updated, unknown fields kept. A temp file is created
   **0600** in the same directory (parent created 0700 if missing), written,
-  fsynced, then renamed over the target with `ATOMIC_MOVE`. On failure the
+  fsynced, then renamed over the target with `ATOMIC_MOVE`. An
+  interruption of the thread does not stop the write and is handed on
+  afterwards. On failure the
   temp file is removed, the original is untouched, and the call **throws**
   `profile`: the server may already have rotated the refresh token. No file
   lock (the SDK has none): two processes refreshing at once can invalidate

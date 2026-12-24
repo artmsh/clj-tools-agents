@@ -753,14 +753,32 @@
                           f)))
       parsed)))
 
+(defn- uninterrupted
+  "(f), channel I/O, run to its end: an interruption would close the channel.
+   One that is there before, or arrives meanwhile and makes f start again, is
+   handed on to the thread afterwards."
+  [f]
+  (let [interrupted (volatile! (Thread/interrupted))]
+    (try
+      (loop []
+        (let [result (try {:value (f)}
+                          (catch java.io.IOException e
+                            (when-not (Thread/interrupted) (throw e))
+                            (vreset! interrupted true)
+                            nil))]
+          (if result (:value result) (recur))))
+      (finally
+        (when @interrupted (.interrupt (Thread/currentThread)))))))
+
 (defn- write-credentials!
   "Atomic replace of the credentials file (_providers.py:447-487): parent
    directory created 0700 if missing, a uniquely named temp file created
    0600 in the SAME directory (no window at a wider mode), written and
    fsynced, then renamed over the target with ATOMIC_MOVE. On any failure
    the temp file is deleted and the original is untouched. Throws the
-   underlying IOException. Not done: the SDK's best-effort fsync of the
-   parent directory (no portable JVM API)."
+   underlying IOException. An interruption does not stop it: the server has
+   already replaced the refresh token this file still holds. Not done: the
+   SDK's best-effort fsync of the parent directory (no portable JVM API)."
   [^java.io.File f data]
   (let [bs     (.getBytes ^String ((:write json-codec) data) "UTF-8")
         p      (.toAbsolutePath (.toPath f))
@@ -773,10 +791,12 @@
     (Files/createDirectories parent (attrs "rwx------"))
     (let [tmp (Files/createTempFile parent (str "." (.getFileName p) ".") ".tmp" (attrs "rw-------"))]
       (try
-        (with-open [ch (FileChannel/open tmp (into-array OpenOption [StandardOpenOption/WRITE]))]
-          (let [buf (java.nio.ByteBuffer/wrap bs)]
-            (while (.hasRemaining buf) (.write ch buf)))
-          (.force ch true))
+        (uninterrupted
+         #(with-open [ch (FileChannel/open tmp (into-array OpenOption [StandardOpenOption/WRITE
+                                                                       StandardOpenOption/TRUNCATE_EXISTING]))]
+            (let [buf (java.nio.ByteBuffer/wrap bs)]
+              (while (.hasRemaining buf) (.write ch buf)))
+            (.force ch true)))
         (Files/move tmp p (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE
                                                   StandardCopyOption/REPLACE_EXISTING]))
         (catch Throwable e
