@@ -392,7 +392,8 @@ every client runs its per-SDK policy through, and `tools.agents.stream`, the
 streaming transport — see docs/openai.md's "Streaming transport") is
 documented in those namespaces' docstrings.
 
-`check.sh` needs `clojure`, `java`, `bb`, `clj-kondo`, `git` and `perl` on `PATH`; a missing one fails it.
+`check.sh` needs `clojure` (and a Java that it finds), `bb`, `clj-kondo`, `git` and `perl` on `PATH`; a missing one fails
+it. The merge gate needs `java` on `PATH` too.
 
 ### The merge gate
 

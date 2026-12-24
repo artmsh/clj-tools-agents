@@ -293,7 +293,7 @@
 ;; invocation, which turned a two-second test into a one-minute one.
 (def child-command
   #?(:bb ["bb" "-cp" "src:test:." "-m" "tools.agents.mcp.stdio-child"]
-     :clj ["java" "-cp" (System/getProperty "java.class.path")
+     :clj [(str (System/getProperty "java.home") "/bin/java") "-cp" (System/getProperty "java.class.path")
            "clojure.main" "-m" "tools.agents.mcp.stdio-child"]))
 
 (defn- with-child

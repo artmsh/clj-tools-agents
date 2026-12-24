@@ -43,7 +43,7 @@ done
 
 need() { for t in "$@"; do command -v "$t" >/dev/null || { echo "FAILED tools: $t is not on PATH"; exit 1; }; done; }
 [ -z "$lint" ] || need clj-kondo
-[ -z "$static$test" ] || need clojure java bb
+[ -z "$static$test" ] || need clojure bb # and a Java that clojure finds: a Nix wrapper brings one that is not on PATH
 [ -z "$static" ] || need git
 [ -z "$gate" ] || need bb git perl
 

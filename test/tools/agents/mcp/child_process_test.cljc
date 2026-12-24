@@ -14,7 +14,7 @@
   "Starts -main of a namespace on this runtime (see stdio-test/child-command)."
   [main & args]
   (into #?(:bb ["bb" "-cp" "src:test:." "-m" main]
-           :clj ["java" "-cp" (System/getProperty "java.class.path") "clojure.main" "-m" main])
+           :clj [(str (System/getProperty "java.home") "/bin/java") "-cp" (System/getProperty "java.class.path") "clojure.main" "-m" main])
         args))
 
 (defn- in-thread
