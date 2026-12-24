@@ -292,6 +292,15 @@
                       (instance? java.net.SocketTimeoutException %))
                  (take-while some? (iterate #(.getCause ^Throwable %) e)))))
 
+(defn interruption
+  "The InterruptedException that `e` is or has in its cause chain, or nil.
+   The JDK wraps one in an IOException when it ends a read, and a request fn
+   or a token fetch may wrap it again. It is the caller's own wish to stop,
+   not a failure of the connection: rethrow it, and send nothing again."
+  [e]
+  (some #(when (instance? InterruptedException %) %)
+        (take-while some? (iterate #(.getCause ^Throwable %) e))))
+
 (defn client
   "Build a java.net.http.HttpClient pinned to HTTP/1.1. opts:
      :connect-timeout-ms  connect timeout, default `default-connect-timeout-ms`

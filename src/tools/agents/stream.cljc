@@ -45,7 +45,9 @@
    A transport failure mid-stream (connection reset, chunked body cut off)
    propagates from `reduce` as the underlying IOException, or as whatever
    `:on-read-error` returns, so a client can map it to its own
-   connection-error type."
+   connection-error type. An interruption of the reducing thread is no such
+   failure: the InterruptedException itself propagates, and the outcome is
+   `:failed`."
   (:require [tools.agents.http :as http]
             [tools.agents.sse :as sse]))
 
@@ -125,6 +127,7 @@
                        (catch java.io.IOException e
                          (cond
                            @cancelled?  ::cancelled
+                           (http/interruption e) (throw (http/interruption e))
                            read-error   (throw (read-error e))
                            :else        (throw e))))]
             (cond
@@ -178,7 +181,7 @@
      :xform         optional transducer applied to the (decoded) events.
      :on-read-error optional (fn [IOException]) -> Throwable thrown instead
                     of an IOException from reading the body mid-stream. Not
-                    used on cancel, nor for exceptions thrown by the
+                    used on cancel or an interruption, nor for exceptions thrown by the
                     reducing fn, :decode, :done? or :xform, which propagate
                     unwrapped.
      :send!         request fn, default tools.agents.http/request!.

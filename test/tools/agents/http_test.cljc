@@ -289,6 +289,13 @@
   (is (http/timeout-exception? (ex-info "wrapped" {} (java.net.http.HttpTimeoutException. "t"))))
   (is (not (http/timeout-exception? (java.net.ConnectException. "refused")))))
 
+(deftest interruption-walks-the-cause-chain
+  (let [e (InterruptedException. "stop")]
+    (is (identical? e (http/interruption e)))
+    (is (identical? e (http/interruption (ex-info "typed" {} (java.io.IOException. e))))))
+  (is (nil? (http/interruption (java.net.SocketTimeoutException. "a timeout is an InterruptedIOException"))))
+  (is (nil? (http/interruption nil))))
+
 (deftest transport-failure-throws-unwrapped
   (let [e (try (http/request! {:method :post :url "http://127.0.0.1:1/" :body "{}"}) nil
                (catch Exception e e))]
