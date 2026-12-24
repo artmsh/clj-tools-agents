@@ -167,6 +167,15 @@
 ;; Credentials / client construction
 ;; ---------------------------------------------------------------------------
 
+(defn- check-credential!
+  "s when it can be sent as a credential, else throws `invalid-credentials`,
+   which says what is wrong with it and never shows it."
+  [fn-name what s]
+  (when-let [problem (validate/credential-problem s)]
+    (throw (ex-info (str "tools.agents.gemini/" fn-name ": " what " " problem)
+                    {:type :tools.agents.gemini/invalid-credentials})))
+  s)
+
 (defn resolve-credentials
   "Pure credential-resolution logic, factored out for testability (process env
    vars can't be reliably unset mid-test-run, so tests inject a fake getenv-fn
@@ -174,15 +183,17 @@
 
    Precedence: explicit :api-key -> GOOGLE_API_KEY env var -> GEMINI_API_KEY
    env var -> throw — same order and same two env vars as python-genai's
-   `get_env_api_key` (see ns docstring's AUTH section). Returns {:api-key s}."
+   `get_env_api_key` (see ns docstring's AUTH section). Returns {:api-key s}.
+   A key that cannot be sent as a header (blank, or with a line break or
+   another control character) throws :tools.agents.gemini/invalid-credentials."
   [{:keys [api-key]} getenv-fn]
-  (if api-key
-    {:api-key api-key}
+  (if (some? api-key)
+    {:api-key (check-credential! "client" "the :api-key" api-key)}
     (let [google-key (getenv-fn "GOOGLE_API_KEY")
           gemini-key (getenv-fn "GEMINI_API_KEY")]
       (cond
-        (seq google-key) {:api-key google-key}
-        (seq gemini-key) {:api-key gemini-key}
+        (seq google-key) {:api-key (check-credential! "client" "the key in GOOGLE_API_KEY" google-key)}
+        (seq gemini-key) {:api-key (check-credential! "client" "the key in GEMINI_API_KEY" gemini-key)}
         :else (throw (ex-info (str "tools.agents.gemini/client: no credentials found — pass :api-key, "
                                     "or set the GOOGLE_API_KEY or GEMINI_API_KEY environment variable")
                                {:type :tools.agents.gemini/missing-credentials}))))))
@@ -389,10 +400,12 @@
 
 (defn- request-headers
   "Headers for ONE attempt, plus the token they carry (nil for a static key):
-   [headers used-token]. A :credential-source fetch failure propagates as-is."
+   [headers used-token]. A :credential-source fetch failure propagates as-is;
+   a token that cannot be sent (nil, blank, with a control character) throws
+   :tools.agents.gemini/invalid-credentials."
   [fn-name client]
   (if-let [src (:credential-source client)]
-    (let [tok (token/token! src)]
+    (let [tok (check-credential! fn-name "the token of the :credential-source" (token/token! src))]
       [{"authorization" (str "Bearer " tok)
         "content-type"  "application/json"}
        tok])
@@ -401,7 +414,7 @@
         (throw (ex-info (str "tools.agents.gemini/" fn-name ": client has no :api-key — build it via "
                              "tools.agents.gemini/client")
                         {:type :tools.agents.gemini/missing-credentials})))
-      [{"x-goog-api-key" (:api-key client)
+      [{"x-goog-api-key" (check-credential! fn-name "the :api-key" (:api-key client))
         "content-type"   "application/json"}
        nil])))
 

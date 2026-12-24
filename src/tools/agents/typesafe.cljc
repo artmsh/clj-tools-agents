@@ -40,7 +40,8 @@
   (:require [clojure.string :as str]
             [tools.agents.http :as http]
             [tools.agents.json :as json]
-            [tools.agents.retry :as retry]))
+            [tools.agents.retry :as retry]
+            [tools.agents.validate :as validate]))
 
 (def default-base-url "https://api.typesafe.ai")
 
@@ -104,15 +105,27 @@
 ;; Credentials / client construction
 ;; ---------------------------------------------------------------------------
 
+(defn- check-credential!
+  "s when it can be sent as a credential, else throws `invalid-credentials`,
+   which says what is wrong with it and never shows it."
+  [fn-name what s]
+  (when-let [problem (validate/credential-problem s)]
+    (throw (ex-info (str "tools.agents.typesafe/" fn-name ": " what " " problem)
+                    {:type :tools.agents.typesafe/invalid-credentials})))
+  s)
+
 (defn resolve-credentials
   "Explicit :api-key -> TYPESAFE_API_KEY (via getenv-fn) -> throw
-   {:type :tools.agents.typesafe/missing-credentials}. Returns {:api-key s}."
+   {:type :tools.agents.typesafe/missing-credentials}. Returns {:api-key s}.
+   A key that cannot be sent as a header (blank, or with a line break or
+   another control character) throws
+   :tools.agents.typesafe/invalid-credentials."
   [{:keys [api-key]} getenv-fn]
-  (if api-key
-    {:api-key api-key}
+  (if (some? api-key)
+    {:api-key (check-credential! "client" "the :api-key" api-key)}
     (let [k (getenv-fn "TYPESAFE_API_KEY")]
       (if (seq k)
-        {:api-key k}
+        {:api-key (check-credential! "client" "the key in TYPESAFE_API_KEY" k)}
         (throw (ex-info (str "tools.agents.typesafe/client: no credentials found — pass :api-key, "
                              "or set the TYPESAFE_API_KEY environment variable")
                         {:type :tools.agents.typesafe/missing-credentials}))))))
@@ -284,6 +297,7 @@
          _        (when-not (:api-key client)
                     (throw (ex-info (str label ": client has no :api-key — build it via tools.agents.typesafe/client")
                                     {:type :tools.agents.typesafe/missing-credentials})))
+         _        (check-credential! fn-name "the :api-key" (:api-key client))
          codec    (client-codec client)
          body-str (when (some? body) ((:write codec) body))
          hdrs     (merge (cond-> {"authorization" (str "Bearer " (:api-key client))
