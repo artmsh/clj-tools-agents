@@ -304,7 +304,7 @@
      :api-key      explicit API key -> sent as `Authorization: Bearer <key>`
                    (falls back to OPENAI_API_KEY). One that cannot be sent
                    (blank, not a String, a control character or line break,
-                   a character above U+00FF) throws
+                   a character above U+007E) throws
                    {:type :tools.agents.openai/invalid-credentials}, here or,
                    after `assoc`, before the request; the value is never
                    shown. May be a zero-arg fn

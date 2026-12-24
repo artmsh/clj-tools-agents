@@ -4,6 +4,9 @@
    a hand-written schema is accepted. No validation or inference is done.
 
    Property names and required names accept strings or keywords (via name).
+   Two keys of one map with the same name, such as \"a\" and :a, throw
+   {:type :tools.agents.schema/duplicate-property :property name}, in the
+   properties of an object as in the opts of any builder.
    Trailing opts maps merge verbatim OVER generated fields; use wire keys
    such as \"description\", \"enum\", \"default\", \"minimum\", \"maximum\",
    \"title\" and arbitrary \"x-*\" annotations. Raw child schemas pass through
@@ -22,36 +25,50 @@
 ;; do not imply optionality), and there is no closed-object policy. Objects
 ;; nest via properties, keeping MCP's x-mcp-header annotations reachable.
 
+(defn- key-name [k] (if (or (keyword? k) (symbol? k)) (name k) k))
+
+(defn- distinct-names
+  "m, unless two of its keys have the same name: one of them would be lost."
+  [m]
+  (let [names (map key-name (keys m))]
+    (when-not (= (count m) (count (set names)))
+      (let [property (some (fn [[n times]] (when (< 1 times) n)) (frequencies names))]
+        (throw (ex-info (str "tools.agents.schema: two properties have the name " (pr-str property))
+                        {:type ::duplicate-property :property property}))))
+    m))
+
+(defn- with-opts [schema opts] (distinct-names (merge schema opts)))
+
 (defn string
   "A string schema, optionally merged with wire-keyed opts."
   ([] {"type" "string"})
-  ([opts] (merge (string) opts)))
+  ([opts] (with-opts (string) opts)))
 
 (defn number
   "A number schema, optionally merged with wire-keyed opts."
   ([] {"type" "number"})
-  ([opts] (merge (number) opts)))
+  ([opts] (with-opts (number) opts)))
 
 (defn integer
   "An integer schema, optionally merged with wire-keyed opts."
   ([] {"type" "integer"})
-  ([opts] (merge (integer) opts)))
+  ([opts] (with-opts (integer) opts)))
 
 (defn boolean
   "A boolean schema, optionally merged with wire-keyed opts."
   ([] {"type" "boolean"})
-  ([opts] (merge (boolean) opts)))
+  ([opts] (with-opts (boolean) opts)))
 
 (defn enum
   "An untyped enum schema. Values are preserved; opts can add a type.
    Typed enums can also use (string {\"enum\" [...]}) or another builder."
   ([values] {"enum" (vec values)})
-  ([values opts] (merge (enum values) opts)))
+  ([values opts] (with-opts (enum values) opts)))
 
 (defn array
   "An array schema whose items schema passes through verbatim."
   ([items] {"type" "array" "items" items})
-  ([items opts] (merge (array items) opts)))
+  ([items opts] (with-opts (array items) opts)))
 
 (defn object
   "An object schema. No args emits an empty properties map. Child schemas
@@ -63,7 +80,7 @@
   ([properties] (object properties nil))
   ([properties required] (object properties required nil))
   ([properties required opts]
-   (merge (cond-> {"type" "object"
-                  "properties" (into {} (map (fn [[k v]] [(name k) v])) properties)}
-            (some? required) (assoc "required" (mapv name required)))
-          opts)))
+   (with-opts (cond-> {"type" "object"
+                       "properties" (into {} (map (fn [[k v]] [(name k) v])) (distinct-names properties))}
+                (some? required) (assoc "required" (mapv name required)))
+     opts)))

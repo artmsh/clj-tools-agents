@@ -384,7 +384,7 @@ Callable `:api-key` (openai-python 3.14.0 `api_key: str | Callable[[], str]`,
 | fn throws | propagates, not retried (raised before the send's `try`) | propagates as-is, not retried |
 | empty / `None` return | no `Authorization` header → `TypeError` "Could not resolve authentication method" (`_client.py:620-623,655-665`) | **divergence:** `:tools.agents.openai/invalid-api-key`, before any I/O |
 | non-string return | f-string formatted into the header | **divergence:** `invalid-api-key`; blank strings too. `ex-data` is exactly `{:type ...}`, never the value |
-| a line break, a control character or a character above U+00FF in the key | not checked | **divergence:** `invalid-credentials` before any request, not retried, the value not shown; the same for a String `:api-key`, `OPENAI_API_KEY` and a `TokenSource` |
+| a line break, another control character or a character above U+007E in the key | not checked | **divergence:** `invalid-credentials` before any request, not retried, the value not shown; the same for a String `:api-key`, `OPENAI_API_KEY` and a `TokenSource` |
 | with `:credential-source` | n/a | `invalid-credentials` |
 
 - Auth is always `Authorization: Bearer <api-key>` — there is no `x-api-key`

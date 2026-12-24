@@ -54,7 +54,8 @@
    RESPONSE HEADERS are normalized the same way on both runtimes: names are
    lower-cased, a header sent once is a String, and a header sent more than
    once is a vector of Strings in arrival order."
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [tools.agents.validate :as validate]))
 
 ;; ---------------------------------------------------------------------------
 ;; Query strings — OpenAI-SDK-style bracket encoding
@@ -110,15 +111,18 @@
    nil values and values that render as \"\" are dropped, as in the SDK.
    Keys and keyword values render via `name`."
   [params]
-  (letfn [(item [k v]
-            (cond
-              (map? v)        (mapcat (fn [[sk sv]] (item (str k "[" (param-name sk) "]") sv)) v)
-              (sequential? v) (mapcat #(item (str k "[]") %) v)
-              :else           (let [s (cond (nil? v) ""
-                                            (or (keyword? v) (symbol? v)) (name v)
-                                            :else (str v))]
-                                (if (= "" s) [] [[k s]]))))]
-    (vec (mapcat (fn [[k v]] (item (param-name k) v)) params))))
+  ;; A list of the pairs still to do, not recursion: the stack of a thread of
+  ;; Babashka does not hold the 1,000 levels JSON may have.
+  (loop [todo (apply list (map (fn [[k v]] [(param-name k) v]) params)) pairs []]
+    (if-let [[k v] (first todo)]
+      (cond
+        (map? v)        (recur (into (rest todo) (reverse (map (fn [[sk sv]] [(str k "[" (param-name sk) "]") sv]) v))) pairs)
+        (sequential? v) (recur (into (rest todo) (reverse (map (fn [x] [(str k "[]") x]) v))) pairs)
+        :else           (let [s (cond (nil? v) ""
+                                      (or (keyword? v) (symbol? v)) (name v)
+                                      :else (str v))]
+                          (recur (rest todo) (if (= "" s) pairs (conj pairs [k s])))))
+      pairs)))
 
 (defn encode-params
   "URL-encoded query string for `params` (no leading `?`), bracket-nested as
@@ -363,10 +367,14 @@
 (defn- has-header? [headers lc-name]
   (some (fn [[k _]] (= lc-name (str/lower-case (param-name k)))) headers))
 
-(defn- with-query [url query]
+(defn- with-query
+  "url with the encoded query. A fragment is never sent, so it is dropped: what
+   came after it would be lost with it."
+  [url query]
   (let [url (str url)]
     (if-let [qs (encode-params query)]
-      (str url (if (str/includes? url "?") "&" "?") qs)
+      (let [url (first (str/split url #"#" 2))]
+        (str url (if (str/includes? url "?") "&" "?") qs))
       url)))
 
 (defn- body-handler [as]
@@ -425,7 +433,8 @@
       (cannot-build! :url "the :url is not an absolute http(s) URL")))
 
 (defn- add-header! [^java.net.http.HttpRequest$Builder builder header value]
-  (when-not (try (.header builder header (str value)) (catch IllegalArgumentException _ nil))
+  (when-not (and (nil? (validate/header-value-problem (str value)))
+                 (try (.header builder header (str value)) (catch IllegalArgumentException _ nil)))
     (cannot-build! :header (str "the header " (pr-str header) " cannot be sent: its value has a character that is not"
                                 " allowed, or its name is not allowed")
                    {:header header})))
@@ -443,9 +452,11 @@
                   it is upper-cased as the request method) — required
      :url         absolute URL string — required
      :query       optional params map, bracket-encoded by `encode-params` and
-                  appended to :url
+                  appended to :url. It goes before a #fragment of the URL,
+                  and the fragment is not sent
      :headers     optional map of name -> value (a vector value sends the
-                  header once per element; nil values are skipped)
+                  header once per element; nil values are skipped). A value
+                  has visible ASCII, spaces and tabs only
      :body        nil | String (UTF-8) | byte[] | java.io.File |
                   java.nio.file.Path | java.io.InputStream. An
                   InputStream, also in a part of :multipart, can be sent

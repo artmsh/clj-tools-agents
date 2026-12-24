@@ -1,5 +1,6 @@
 (ns tools.agents.schema-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [tools.agents.json :as json]
             [tools.agents.schema :as schema]))
 
@@ -39,6 +40,19 @@
     (is (= {"type" "object" "properties" {} "required" ["raw"]}
            (schema/object {:generated (schema/string)} [:generated]
                           {"properties" {} "required" ["raw"]})))))
+
+(deftest two-properties-with-one-name-are-refused
+  (doseq [[f property] [[#(schema/object {"a" (schema/string) :a (schema/integer)}) "a"]
+                        [#(schema/object {:x/b true :b false "c" true} ["c"]) "b"]
+                        [#(schema/object {'d true :d false} nil {"title" "t"}) "d"]
+                        [#(schema/object {} nil {"title" "t" :title "u"}) "title"]
+                        [#(schema/string {:type "x"}) "type"]
+                        [#(schema/array {} {:items {}}) "items"]
+                        [#(schema/enum [1] {"x-a" 1 :x-a 2}) "x-a"]]]
+    (let [e (try (f) nil (catch Exception e e))]
+      (is (= {:type :tools.agents.schema/duplicate-property :property property} (ex-data e)) (str e))
+      (is (str/includes? (str (some-> e ex-message)) (pr-str property)))))
+  (is (= {"type" "string" :typo-key 1 "x" 2} (schema/string {:typo-key 1 "x" 2})) "one spelling each stays as it is"))
 
 (deftest nested-arrays-enums-and-raw-schemas-compose
   (let [raw {"$ref" "#/$defs/Value" "x-custom" [false nil 0]}
