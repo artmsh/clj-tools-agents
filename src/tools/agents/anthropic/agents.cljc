@@ -1076,6 +1076,12 @@
   (let [t (when (map? ev) (get ev "type"))]
     (and (string? t) (str/starts-with? t "user.") (not= t "user.interrupt"))))
 
+(defn- queued?
+  "The server has not processed ev yet: its \"processed_at\" is there and null
+   (events-and-streaming.md). Without the field nothing is known."
+  [ev]
+  (and (map? ev) (contains? ev "processed_at") (nil? (get ev "processed_at"))))
+
 (defn resume-stream
   "Reconnect to a session without missing events — the docs' three steps:
    open a new stream, list the full event history to seed the seen ids,
@@ -1116,7 +1122,8 @@
    Settled: the history's last session status event is a
    `session.status_idle`, `session.status_terminated` or `session.deleted`,
    and no user event that starts work (a message, a tool result, a
-   confirmation; not an interrupt) follows an idle. The stream is closed and
+   confirmation; not an interrupt) follows an idle, or was sent before it and
+   is still queued (its \"processed_at\" is null). The stream is closed and
    `await-idle` runs over that turn, the history from just after the
    previous idle or termination up to this one, so the event returns or
    throws exactly as it would have live (a retries_exhausted idle throws
@@ -1139,7 +1146,8 @@
          settled (and end-i
                       (not-any? status-event? after)
                       (not (and (= "session.status_idle" (get-in history [end-i "type"]))
-                                (some starts-work? after))))
+                                (or (some starts-work? after)
+                                    (some #(and (queued? %) (starts-work? %)) history)))))
          close!  #(when (satisfies? stream/EventStream stream) (stream/close! stream))]
      (if settled
        (let [previous (last-index settled-event? (subvec history 0 end-i))]

@@ -377,7 +377,8 @@ session was rescheduled after it), a termination
 throws `session-terminated`, and a paused `requires_action` is returned with
 the `event_ids` the guide names as the calls still to answer. Otherwise it
 awaits the stream, and also when a user event that starts work (a message, a
-tool result, a confirmation; not an interrupt) follows the last idle: a turn is
+tool result, a confirmation; not an interrupt) follows the last idle, or was
+sent before it and is still queued, with a `processed_at` of null: a turn is
 pending then. A `session.error` the history already has for the turn in
 progress counts as if the stream had brought it, a terminal one at once;
 `:on-event` sees only the events of the stream. `current-idle` is the bare locator (the last status event
