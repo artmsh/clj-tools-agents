@@ -182,7 +182,7 @@
            ["a header value" {} {:headers {"x-mine" "SECRET\n"}} [:invalid-request nil "x-mine"]]
            ["a header name" {} {:headers {"x mine" "SECRET"}} [:invalid-request nil "x mine"]]
            ["a header the JDK sets itself" {} {:headers {"host" "SECRET"}} [:invalid-request nil "host"]]
-           ["a credential header" {} {:headers {"X-Api-Key" "SECRET\n"}} [:invalid-credentials nil "X-Api-Key"]]
+           ["a credential header" {} {:headers {"X-Api-Key" "SECRET\n"}} [:invalid-credentials nil "x-api-key"]]
            ["the other credential header" {} {:headers {"authorization" "SECRET\n"}} [:invalid-credentials nil "authorization"]]
            ["a method" {} {:method "GE T"} [:invalid-request nil nil]]
            ["a timeout of the request" {} {:timeout-ms ##Inf} [:invalid-options :timeout-ms nil]]]]

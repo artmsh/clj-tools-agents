@@ -611,6 +611,20 @@
                            ":auth-token — build it via tools.agents.anthropic/client")
                       {:type :tools.agents.anthropic.error/missing-credentials}))))))
 
+(defn- cannot-send!
+  "Throw this client's error for a request tools.agents.http could not build
+   (its :tools.agents.http/invalid-request, data its ex-data): the caller
+   has to change something, so it is never retried. Names the header or
+   option, never its value."
+  [caller-name msg {:keys [problem header option]}]
+  (let [[type more] (cond
+                      option           [:tools.agents.anthropic.error/invalid-options {:option option}]
+                      (= :url problem) [:tools.agents.anthropic.error/invalid-options {:option :base-url}]
+                      (and header (contains? #{"x-api-key" "authorization"} (str/lower-case (str header))))
+                      [:tools.agents.anthropic.error/invalid-credentials {:header header}]
+                      :else            [:tools.agents.anthropic.error/invalid-request (when header {:header header})])]
+    (throw (ex-info (str caller-name ": " msg) (merge {:type type :status nil :body nil} more)))))
+
 (defn- send-http!
   "One exchange for req through the client's :http fn (default
    tools.agents.http/request!), classifying a genuine
@@ -619,17 +633,31 @@
    \"tools.agents.anthropic/messages-create\") prefixes that error's message.
    A timeout adds :timeout? true; the transport exception is the cause.
    An already-typed tools.agents.anthropic.error/* ex-info surfaces verbatim
-   instead — those are permanent, not connection failures.
+   instead — those are permanent, not connection failures — and so is a
+   request that cannot be built, see cannot-send!.
+
+   With :as :stream the body of a non-2xx answer is read here, to a String and
+   within the timeout, since it is part of the exchange.
 
    req gets the client's :timeout-ms / :connect-timeout-ms unless it already
    carries them (a per-request override)."
   [client caller-name req]
   (try
-    ((or (:http client) http/request!) (http/with-timeouts req client req))
+    (let [{:keys [timeout-ms] :as req} (http/with-timeouts req client req)
+          {:keys [status] :as resp}    ((or (:http client) http/request!) req)]
+      (if (and (= :stream (:as req)) (not (and status (<= 200 status 299))))
+        (assoc resp :body (http/error-body resp timeout-ms))
+        resp))
     (catch Exception e
-      (let [data (ex-data e)]
-        (if (and data (keyword? (:type data)) (= "tools.agents.anthropic.error" (namespace (:type data))))
+      (let [{:keys [type] :as data} (ex-data e)]
+        (cond
+          (and (keyword? type) (= "tools.agents.anthropic.error" (namespace type)))
           (throw e)
+
+          (= :tools.agents.http/invalid-request type)
+          (cannot-send! caller-name (ex-message e) data)
+
+          :else
           (let [timeout? (http/timeout-exception? e)]
             (throw (ex-info (str caller-name ": " (if timeout? "request timed out" "connection failed") ": " e)
                             (cond-> {:type :tools.agents.anthropic.error/api-connection :status nil :body nil}
@@ -712,13 +740,8 @@
                                               :headers (merge-headers auth headers)
                                               :body body-str})
                                 (= as :stream) (assoc :as :stream)))]
-         (if (= as :stream)
-           (let [in (http/stream-body (:body resp))]
-             (if (and (:status resp) (<= 200 (:status resp) 299))
-               (assoc resp :body in)
-               (decode-or-throw! codec caller-name
-                                 (assoc resp :body (with-open [^java.io.InputStream in in]
-                                                     (String. (.readAllBytes in) "UTF-8"))))))
+         (if (and (= as :stream) (:status resp) (<= 200 (:status resp) 299))
+           (assoc resp :body (http/stream-body (:body resp)))
            (decode-or-throw! codec caller-name resp as object?))))
      {:prepare         #(auth-headers client (fn [tok] (vreset! used-token tok)))
       :on-unauthorized (when src #(boolean (token/invalidate! src @used-token)))})))

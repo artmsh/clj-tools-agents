@@ -304,6 +304,7 @@
                             :as         :bytes
                             :timeout-ms timeout-ms})
                   (catch Exception e
+                    (when-let [stop (http/interruption e)] (throw stop))
                     ;; The class name only: a transport message never
                     ;; carries the body, but a custom http-fn's might.
                     (exchange-error! (str "failed to reach token endpoint " url ": "
@@ -824,6 +825,7 @@
                             :as         :bytes
                             :timeout-ms timeout-ms})
                   (catch Exception e
+                    (when-let [stop (http/interruption e)] (throw stop))
                     (exchange-error! (str "user_oauth refresh failed to reach token endpoint " url ": "
                                           (.getName (class e))
                                           (when-let [m (ex-message e)] (str ": " (scrub m secrets)))))))

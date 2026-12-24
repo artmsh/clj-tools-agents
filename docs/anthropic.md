@@ -446,7 +446,8 @@ for those functions' own failures) and `ex-data` `{:type <keyword> :status
 | WIF or profile refresh token endpoint unreachable, non-2xx, or oversized/malformed response; assertion over 16 KiB; `user_oauth` with `client_id` but no `refresh_token`; `oidc_federation` profile without `federation_rule_id`/`organization_id`. `ex-data` `{:type :status :body <redacted> :request-id}` | `:tools.agents.anthropic.error/token-exchange` |
 | WIF identity token file missing, unreadable, a directory or empty; `ANTHROPIC_IDENTITY_TOKEN` removed after discovery. `ex-data` `{:type :path}` | `:tools.agents.anthropic.error/identity-token` |
 | `:max-retries` is not a non-negative integer (client construction) | `:tools.agents.anthropic.error/invalid-max-retries` |
-| `:http` is not a fn, `:json` not a `{:read :write}` codec map, `:base-url` blank or no string, or a timeout not positive (client construction; `:option` in `ex-data`) | `:tools.agents.anthropic.error/invalid-options` |
+| `:http` is not a fn, `:json` not a `{:read :write}` codec map, `:base-url` blank or no string, or a timeout not positive or too large (client construction); a base URL no request can go to (at the call). `:option` in `ex-data` | `:tools.agents.anthropic.error/invalid-options` |
+| a request that cannot be built because of a method or a header that is no credential (its name in `:header`, never its value; a credential header is `invalid-credentials`). Not retried, nothing is sent | `:tools.agents.anthropic.error/invalid-request` |
 | `:stream true` requested on `messages-create` (use `messages-stream`) | `:tools.agents.anthropic.error/streaming-unsupported` |
 | 2xx body that is JSON but no object where the function needs one (`request!` returns whatever was decoded unless it is given `:object? true`); a list page whose `data` is no list, or a repeated page cursor (`*-list-all`); stream events that break the protocol (`accumulate-event`, see Accumulating below) | `:tools.agents.anthropic.error/invalid-response` |
 | response has no `"content"` array | `:tools.agents.anthropic.error/invalid-response` |
@@ -862,7 +863,8 @@ is re-requested by the caller.
 retry policy (`request-with-retries!`: 408/409/429/5xx incl. 529, connection
 failures, `Retry-After`, `:max-retries`, `*sleep-fn*`), with headers rebuilt
 per attempt; a `:credential-source` client's first 401 invalidates the token
-and retries once outside `:max-retries`. The SDK also retries only the
+and retries once outside `:max-retries`. An error body is part of the opening exchange and
+has to arrive within `:timeout-ms`. The SDK also retries only the
 request, before its iterator starts. Nothing is retried once a 2xx body is
 being read.
 
