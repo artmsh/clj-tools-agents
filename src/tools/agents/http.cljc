@@ -159,7 +159,9 @@
                    java.nio.file.Path or java.io.InputStream
      :filename     optional; defaults to the file's own name for File/Path
      :content-type optional; defaults to application/octet-stream when the
-                   part has a filename, and is omitted otherwise
+                   part has a filename, and is omitted otherwise. With a
+                   control character, a line break for example, it throws
+                   :tools.agents.http/invalid-request: it could add a header
 
    Names are sent verbatim, so repeated names (`image[]` twice) and
    bracket-style names (`metadata[k]`) are just ordinary parts. Adjacent
@@ -175,6 +177,10 @@
     (doseq [{:keys [content filename content-type] :as part} parts]
       (let [filename     (or filename (file-name-of content))
             content-type (or content-type (when filename "application/octet-stream"))]
+        (when (re-find #"[\x00-\x1f\x7f]" (str content-type))
+          (throw (ex-info (str "tools.agents.http/multipart-chunks: the :content-type of part "
+                               (pr-str (:name part)) " contains a control character")
+                          {:type :tools.agents.http/invalid-request})))
         (write! (utf8 (str "--" boundary "\r\n"
                            "Content-Disposition: form-data; name=\"" (escape-disposition (:name part)) "\""
                            (when filename (str "; filename=\"" (escape-disposition filename) "\""))
