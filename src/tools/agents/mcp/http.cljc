@@ -182,15 +182,17 @@
        (every? (fn [c] (let [n (int c)] (or (<= 0x21 n 0x7E) (= n 0x20) (= n 0x09)))) v)
        (not (and (str/starts-with? v sentinel-prefix) (str/ends-with? v sentinel-suffix)))))
 
+(defn- header-text
+  "The text a header carries for a body value."
+  [v]
+  (if (or (keyword? v) (symbol? v)) (mcp/json-key->str v) (str v)))
+
 (defn encode-header-value
   "Encode a value for `Mcp-Name` / `Mcp-Param-{Name}`. Plain ASCII goes
    as-is; anything else — and any plain value that would be mistaken for the
    sentinel — is Base64'd inside the sentinel markers."
   [v]
-  (let [s (cond (string? v) v
-                (true? v) "true"
-                (false? v) "false"
-                :else (str v))]
+  (let [s (header-text v)]
     (if (header-safe? s) s (str sentinel-prefix (base64-encode s) sentinel-suffix))))
 
 (defn decode-header-value
@@ -211,60 +213,110 @@
 (def ^:private tchar-set
   (set "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"))
 
-(defn- statically-reachable-headers
-  "Walk `properties` chains only. An `x-mcp-header` annotation reached
-   through `items`, `oneOf`/`anyOf`/`allOf`/`not`, `if`/`then`/`else` or
-   `$ref` is invalid by the spec, so those branches are simply not walked —
-   an annotation there is never collected, and `validate-x-mcp-headers`
-   reports it as unreachable."
-  [schema path]
-  (mapcat (fn [[pname pschema]]
-            (let [p (conj path pname)]
-              (concat (when-let [h (get pschema "x-mcp-header")]
-                        [{:header h :path p :schema pschema}])
-                      (statically-reachable-headers pschema p))))
-          (get schema "properties")))
+(defn- field
+  "Member k, a String, of a map that becomes a JSON object: its keys may be
+   strings or keywords. nil for anything but a map."
+  [m k]
+  (when (map? m)
+    (if (contains? m k) (get m k) (get m (keyword k)))))
+
+(def ^:private schema-keys
+  "Keywords whose value is a schema or an array of schemas."
+  ["items" "additionalItems" "prefixItems" "contains" "propertyNames" "additionalProperties"
+   "unevaluatedItems" "unevaluatedProperties" "oneOf" "anyOf" "allOf" "not" "if" "then" "else"])
+
+(def ^:private schema-map-keys
+  "Keywords whose value is a map of name -> schema."
+  ["patternProperties" "$defs" "definitions" "dependentSchemas"])
+
+(defn- subschemas [{:keys [schema path chain?]}]
+  (concat
+   (for [[pname s] (field schema "properties")]
+     {:schema s :path (conj path (mcp/json-key->str pname)) :chain? chain? :property? true})
+   (for [k schema-keys
+         s (let [v (field schema k)] (if (sequential? v) v [v]))]
+     {:schema s :path (conj path k)})
+   (for [k schema-map-keys
+         [n s] (let [v (field schema k)] (when (map? v) v))]
+     {:schema s :path (conj path k (mcp/json-key->str n))})))
+
+(defn- annotations
+  "Every x-mcp-header in an input schema, as {:header :path :schema
+   :reachable?}. Only a chain of properties from the root reaches a property
+   (the specification excludes items, oneOf, $defs, ...). A property that is
+   named x-mcp-header, and data under default, const, enum or examples, is no
+   annotation. Loops instead of recursing, since a schema may come from a
+   server."
+  [input-schema]
+  (loop [todo (list {:schema input-schema :path [] :chain? true}) found []]
+    (if-let [{:keys [schema path chain? property?] :as node} (first todo)]
+      (if (map? schema)
+        (recur (into (rest todo) (reverse (subschemas node)))
+               (cond-> found
+                 (or (contains? schema "x-mcp-header") (contains? schema :x-mcp-header))
+                 (conj {:header (field schema "x-mcp-header") :path path :schema schema
+                        :reachable? (boolean (and chain? property?))})))
+        (recur (rest todo) found))
+      found)))
+
+(defn- annotation-problem [{:keys [header path schema reachable?]}]
+  (let [t (field schema "type")]
+    (cond
+      (not reachable?)
+      (str "x-mcp-header at " (pr-str path) " is not a property that a chain of \"properties\" from the root reaches")
+
+      (not (and (string? header) (seq header)))
+      (str "x-mcp-header at " (pr-str path) " must be a non-empty string")
+
+      (not (every? tchar-set header))
+      (str "x-mcp-header " (pr-str header) " is not a valid HTTP field-name token")
+
+      (not (contains? #{"string" "integer" "boolean"} t))
+      (str "x-mcp-header " (pr-str header) " annotates a property of type "
+           (pr-str t) "; only string, integer and boolean are permitted"
+           (when (= "number" t) " (number is explicitly excluded)")))))
+
+(defn- repeated-headers [found]
+  (->> (keep :header found) (filter string?) (map str/lower-case) frequencies
+       (keep (fn [[k n]] (when (> n 1) k)))))
 
 (defn validate-x-mcp-headers
   "Check every `x-mcp-header` annotation in a tool's inputSchema against the
    spec's constraints, returning a vector of human-readable problems (empty
-   when valid).
+   when valid). An annotation that cannot be reached through `properties`
+   alone, one under `items`, `oneOf` or `$defs` for example, is a problem too.
 
    A CLIENT using Streamable HTTP MUST reject a tool definition that
    violates any of these — 'reject' meaning exclude that one tool from
    `tools/list`, not discard the whole list — and SHOULD log why. Hence a
    vector of reasons rather than a boolean."
   [input-schema]
-  (let [found (statically-reachable-headers input-schema [])
-        names (map :header found)
-        lowered (map str/lower-case (filter string? names))
-        dupes (->> (frequencies lowered) (keep (fn [[k n]] (when (> n 1) k))))]
-    (vec
-     (concat
-      (mapcat (fn [{:keys [header path schema]}]
-                (let [t (get schema "type")]
-                  (concat
-                   (when-not (and (string? header) (seq header))
-                     [(str "x-mcp-header at " (pr-str path) " must be a non-empty string")])
-                   (when (and (string? header) (not (every? tchar-set header)))
-                     [(str "x-mcp-header " (pr-str header) " is not a valid HTTP field-name token")])
-                   (when-not (contains? #{"string" "integer" "boolean"} t)
-                     [(str "x-mcp-header " (pr-str header) " annotates a property of type "
-                           (pr-str t) "; only string, integer and boolean are permitted"
-                           (when (= "number" t) " (number is explicitly excluded)"))]))))
-              found)
-      (map (fn [d] (str "x-mcp-header " (pr-str d) " is not case-insensitively unique")) dupes)))))
+  (let [found (annotations input-schema)]
+    (into (vec (keep annotation-problem found))
+          (map (fn [d] (str "x-mcp-header " (pr-str d) " is not case-insensitively unique")))
+          (repeated-headers found))))
+
+(defn- usable-annotations
+  "The annotations that name a header: an invalid or repeated one is reported
+   by `validate-x-mcp-headers` and never becomes a header name."
+  [input-schema]
+  (let [found (annotations input-schema)
+        repeated (set (repeated-headers found))]
+    (remove #(or (annotation-problem %) (repeated (str/lower-case (:header %)))) found)))
+
+(defn- argument-at [arguments path]
+  (reduce field arguments path))
 
 (defn x-mcp-header-values
   "The `Mcp-Param-{Name}` headers a `tools/call` MUST carry, given the tool's
    inputSchema and the call arguments. A property absent from the arguments,
-   or present as null, contributes no header."
+   or present as null, contributes no header, nor does an invalid annotation
+   (see `validate-x-mcp-headers`)."
   [input-schema arguments]
   (into {} (keep (fn [{:keys [header path]}]
-                   (let [v (get-in arguments path ::absent)]
-                     (when-not (or (= ::absent v) (nil? v))
-                       [(str "Mcp-Param-" header) (encode-header-value v)])))
-                 (statically-reachable-headers input-schema []))))
+                   (when-some [v (argument-at arguments path)]
+                     [(str "Mcp-Param-" header) (encode-header-value v)])))
+        (usable-annotations input-schema)))
 
 ;; ---------------------------------------------------------------------------
 ;; Standard request headers
@@ -352,27 +404,47 @@
       (mcp/header-mismatch! (str "Header mismatch: MCP-Protocol-Version " (pr-str pv)
                                  " does not match body value " (pr-str pv-body))))))
 
+(defn- agrees?
+  "Does the decoded text of a header say what the argument says? Numbers are
+   compared as numbers, as the specification asks: 42.0 is 42."
+  [text argument]
+  (or (= text (header-text argument))
+      (and (number? argument)
+           (some? (re-matches #"-?\d{1,40}(\.\d{1,40})?([eE][+-]?\d{1,3})?" text))
+           (zero? (compare (bigdec text) (bigdec argument))))))
+
 (defn validate-param-headers!
   "Validate the `Mcp-Param-*` headers of a `tools/call` against the tool's
    `x-mcp-header` annotations and the call's own arguments. A conforming
    client sends exactly one header per annotated property that has a
-   non-null value, so a missing, extra or disagreeing one is -32020."
+   non-null value, so a missing or disagreeing one is -32020, and so is one
+   whose argument is absent. A `Mcp-Param-*` header that no annotation names
+   is ignored. `tool` is a definition with an `inputSchema`."
   [headers message tool]
-  (when (and tool (= "tools/call" (get message "method")))
-    (let [h (lower-keys headers)
-          expected (x-mcp-header-values (get tool "inputSchema")
-                                        (get-in message ["params" "arguments"] {}))]
-      (doseq [[hname hval] expected]
-        (let [got (get h (str/lower-case hname))]
-          (when (nil? got)
-            (mcp/header-mismatch! (str "Missing required header: " hname)))
-          (let [decoded (try (decode-header-value got)
-                             (catch Exception _
-                               (mcp/header-mismatch! (str hname " contains invalid characters"))))]
-            (when (not= decoded (decode-header-value hval))
-              (mcp/header-mismatch! (str "Header mismatch: " hname " " (pr-str decoded)
-                                         " does not match the request body"))))))))
-  true)
+  (let [arguments (get-in message ["params" "arguments"])]
+    (when (and tool (= "tools/call" (get message "method"))
+               ;; anything else is refused for its shape
+               (or (nil? arguments) (map? arguments)))
+      (let [h (lower-keys headers)]
+        (doseq [{:keys [header path]} (usable-annotations (get tool "inputSchema"))
+                :let [hname (str "Mcp-Param-" header)
+                      got (get h (str/lower-case hname))
+                      argument (argument-at arguments path)]]
+          (cond
+            (and (nil? argument) (some? got))
+            (mcp/header-mismatch! (str "Header mismatch: " hname " is present, but the request body has no value for it"))
+
+            (and (some? argument) (nil? got))
+            (mcp/header-mismatch! (str "Missing required header: " hname))
+
+            (some? argument)
+            (let [decoded (try (decode-header-value got)
+                               (catch Exception _
+                                 (mcp/header-mismatch! (str hname " contains invalid characters"))))]
+              (when-not (agrees? decoded argument)
+                (mcp/header-mismatch! (str "Header mismatch: " hname " " (pr-str decoded)
+                                           " does not match the request body"))))))))
+    true))
 
 ;; ---------------------------------------------------------------------------
 ;; Server: HTTP request -> HTTP response, purely
@@ -453,9 +525,10 @@
                        predicate replaces that rule; :any turns the check
                        off. A request without an Origin header does not come
                        from a browser and is served.
-     :tools-by-name    map of name -> tool definition, enabling the
-                       `Mcp-Param-*` half of header validation. Optional:
-                       without it the standard headers are still checked."
+     :tools-by-name    map of name -> tool definition, whose `x-mcp-header`
+                       annotations decide which `Mcp-Param-*` headers a call
+                       must carry. Optional: a tool it does not name is
+                       checked against the server's own definition."
   ([srv req] (handle-http srv req nil))
   ([srv {:keys [request-method headers body]} {:keys [allowed-origins tools-by-name] :as opts}]
    (validate-origins-option! "handle-http" opts)
@@ -496,8 +569,10 @@
              :else
              (do
                (validate-headers! headers message)
-               (validate-param-headers! headers message
-                                        (get tools-by-name (get-in message ["params" "name"])))
+               (let [tool-name (get-in message ["params" "name"])]
+                 (validate-param-headers! headers message
+                                          (or (get tools-by-name tool-name)
+                                              (some-> (get (:tools-by-name srv) tool-name) server/tool->wire))))
                (let [{:keys [response notifications subscription]} (server/handle srv message)]
                  (cond
                    subscription

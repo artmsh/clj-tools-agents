@@ -128,16 +128,16 @@
              "properties" {"a" {"type" "string" "x-mcp-header" "X-Dup"}
                            "b" {"type" "string" "x-mcp-header" "x-dup"}}}))))
 
-(deftest annotations-reached-only-through-non-properties-branches-are-invisible
+(deftest annotations-reached-only-through-non-properties-branches-give-no-header
   ;; The spec confines x-mcp-header to statically reachable `properties`
-  ;; chains, so an annotation under `items` or `oneOf` is never collected and
-  ;; therefore never produces a header.
+  ;; chains, so an annotation under `items` or `oneOf` never produces a
+  ;; header, and makes the definition invalid.
   (let [schema {"type" "object"
                 "properties" {"xs" {"type" "array"
                                     "items" {"type" "object"
                                              "properties"
                                              {"h" {"type" "string" "x-mcp-header" "X-H"}}}}}}]
-    (is (= [] (http/validate-x-mcp-headers schema)))
+    (is (= 1 (count (http/validate-x-mcp-headers schema))))
     (is (= {} (http/x-mcp-header-values schema {"xs" [{"h" "v"}]})))))
 
 (deftest header-values-come-only-from-arguments-that-are-present
