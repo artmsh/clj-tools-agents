@@ -16,26 +16,17 @@
    with string keys, passed through verbatim.
 
    Portable clojure.core only: runs unmodified on JVM Clojure and Babashka."
-  (:require [clojure.string :as str]
-            [tools.agents.anthropic :as a]
-            [tools.agents.http :as http]))
+  (:require [tools.agents.anthropic :as a]))
 
 (def ^:private collection-path "/v1/messages/batches")
 
 (defn- caller [fn-name] (str "tools.agents.anthropic.batches/" fn-name))
 
 (defn- batch-path
-  "Path for one batch, id URL-encoded. An empty or non-string id throws
-   :tools.agents.anthropic.error/invalid-argument BEFORE any request — as the
-   SDK's `Expected a non-empty value for message_batch_id` ValueError, and
-   because \"\" would otherwise turn retrieve into a list and delete into a
-   DELETE on the collection."
+  "Path for one batch; an unusable id throws, see
+   tools.agents.anthropic/path-segment."
   [fn-name id suffix]
-  (when-not (and (string? id) (seq id))
-    (throw (ex-info (str (caller fn-name) ": expected a non-empty message batch id, got: " (pr-str id))
-                    {:type :tools.agents.anthropic.error/invalid-argument :status nil :body nil})))
-  ;; URLEncoder is form encoding (space -> +); a path segment needs %20.
-  (str collection-path "/" (str/replace (http/url-encode id) "+" "%20") suffix))
+  (str collection-path "/" (a/path-segment (caller fn-name) "message batch" id) suffix))
 
 (defn batches-create
   "POST /v1/messages/batches. request is the full body map, verbatim:

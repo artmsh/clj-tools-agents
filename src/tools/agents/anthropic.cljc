@@ -802,17 +802,19 @@
          nextp (when (seq data) (next-page-params params page))]
      (concat data (when nextp (list-all list-page-fn nextp))))))
 
-(defn- model-path
-  "\"/v1/models/{model_id}\", id URL-encoded. An empty or non-string id throws
-   :tools.agents.anthropic.error/invalid-argument BEFORE any request — the
-   SDK's `Expected a non-empty value for model_id` ValueError; \"\" would
-   otherwise turn retrieve into a list."
-  [fn-name id]
-  (when-not (and (string? id) (seq id))
-    (throw (ex-info (str "tools.agents.anthropic/" fn-name ": expected a non-empty model id, got: " (pr-str id))
+(defn path-segment
+  "id as one URL path segment, percent-encoded. An id that is no String or is
+   \"\", \".\" or \"..\" throws :tools.agents.anthropic.error/invalid-argument
+   BEFORE any request (the SDK's `Expected a non-empty value for model_id`
+   ValueError covers \"\" only): it would address the collection or, behind a
+   proxy that normalises paths, the resource above. Public for sibling
+   namespaces."
+  [caller-name what id]
+  (when-let [problem (validate/path-id-problem id)]
+    (throw (ex-info (str caller-name ": the " what " id " problem ", got: " (pr-str id))
                     {:type :tools.agents.anthropic.error/invalid-argument :status nil :body nil})))
   ;; URLEncoder is form encoding (space -> +); a path segment needs %20.
-  (str "/v1/models/" (str/replace (http/url-encode id) "+" "%20")))
+  (str/replace (http/url-encode id) "+" "%20"))
 
 (defn models-list
   "GET /v1/models — one page of ModelInfo, most recently released first; the
@@ -841,7 +843,7 @@
    :tools.agents.anthropic.error/invalid-argument before any request."
   [client model-id]
   (request! client "tools.agents.anthropic/models-retrieve"
-            {:method :get :path (model-path "models-retrieve" model-id)}))
+            {:method :get :path (str "/v1/models/" (path-segment "tools.agents.anthropic/models-retrieve" "model" model-id))}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — streaming

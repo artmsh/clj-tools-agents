@@ -68,7 +68,6 @@
    Runs unmodified on JVM Clojure and Babashka."
   (:require [clojure.string :as str]
             [tools.agents.anthropic :as a]
-            [tools.agents.http :as http]
             [tools.agents.stream :as stream]))
 
 (def beta
@@ -88,16 +87,10 @@
   (update client :betas (fn [bs] (vec (distinct (conj (vec bs) beta))))))
 
 (defn- id-segment
-  "A caller-supplied id as one URL path segment. An empty or non-string id
-   throws :tools.agents.anthropic.error/invalid-argument BEFORE any request
-   (as tools.agents.anthropic.batches does): \"\" would otherwise turn a
-   retrieve into a list and a delete into a DELETE on the collection."
+  "A caller-supplied id as one URL path segment; an unusable id throws, see
+   tools.agents.anthropic/path-segment."
   [fn-name what id]
-  (when-not (and (string? id) (seq id))
-    (throw (ex-info (str (caller fn-name) ": expected a non-empty " what " id, got: " (pr-str id))
-                    {:type :tools.agents.anthropic.error/invalid-argument :status nil :body nil})))
-  ;; URLEncoder is form encoding (space -> +); a path segment needs %20.
-  (str/replace (http/url-encode id) "+" "%20"))
+  (a/path-segment (caller fn-name) what id))
 
 (defn- send-request!
   "tools.agents.anthropic/request! with the Managed Agents beta flag and
