@@ -274,16 +274,17 @@ It returns a `tools.agents.token` source; pass it as `:credential-source`:
 |---|---|---|
 | config | `workload_identity={identity_provider_id, service_account_id, provider: {token_type, get_token}, refresh_buffer_seconds?}` (`_workload.py:26-43`), mutually exclusive with `api_key` (`_client.py:235-236`) | same keys, kebab-case; with `:api-key` → `invalid-credentials` |
 | env vars | none | none |
-| exchange | `POST https://auth.openai.com/oauth/token` (fixed, not `base_url`), JSON `{grant_type: urn:ietf:params:oauth:grant-type:token-exchange, subject_token, subject_token_type, identity_provider_id, service_account_id}`, 10 s timeout, no redirects (`_workload.py:355-380`) | same; `:token-exchange-url` overrides the URL (the SDK's `WorkloadIdentityAuth(token_exchange_url=)`) |
+| exchange | `POST https://auth.openai.com/oauth/token` (fixed, not `base_url`), JSON `{grant_type: urn:ietf:params:oauth:grant-type:token-exchange, subject_token, subject_token_type, identity_provider_id, service_account_id}`, 10 s timeout, no redirects (`_workload.py:355-380`) | same; `:token-exchange-url` overrides the URL (the SDK's `WorkloadIdentityAuth(token_exchange_url=)`); one with user information is `invalid-credentials` |
 | `subject_token_type` | `jwt` → `urn:ietf:params:oauth:token-type:jwt`, `id` → `…:id_token` (`_workload.py:20-23`) | same (`:jwt`/`:id` or the strings) |
-| response | 400/401/403 → `OAuthError` (message = `error_description`); other non-2xx → `OpenAIError`; 2xx needs a non-empty string `access_token` and numeric `expires_in` (`_workload.py:283-310`) | `:tools.agents.openai/oauth-error` `{:status :error}`; `:tools.agents.openai/token-exchange-error` `{:status}`. Neither the subject token, the access token nor the body is ever in a message or `ex-data` |
+| response | 400/401/403 → `OAuthError` (message = `error_description`); other non-2xx → `OpenAIError`; 2xx needs a non-empty string `access_token` and numeric `expires_in` (`_workload.py:283-310`) | `:tools.agents.openai/oauth-error` `{:status :error}`; `:tools.agents.openai/token-exchange-error` `{:status}`. Only a 2xx counts as a token, and `expires_in` has to be above 0 and at most 1e12 s. `error_description` is the message, with the subject token and any received token masked; nothing else of the body is in a message, `ex-data` or a cause |
 | cache / refresh | single-flight; refresh at `expires_in - min(buffer, expires_in/2)`, buffer 1200 s (`_workload.py:227-254,325-328`) | `token-cache` with `:refresh-skew-ms` = buffer, same formula, single-flight |
 | API 401 | invalidate the token sent on every 401, retry once (`_client.py:579-589`; invalidation at `:582` precedes the `retried` check) | same: `request!` invalidates on every 401, including a second consecutive one, so the next call exchanges again; retries once outside `:max-retries` |
 | exchange retries | runs inside the API request's retry loop: a non-`OpenAIError` (transport failure, timeout, raw provider exception) is retried with the client's `max_retries`, then `APIConnectionError`; `OpenAIError`s are not retried (`_base_client.py:1076-1111`) | the source retries the same failures with its own `:max-retries` (default 2), then `:tools.agents.openai/api-connection-error`; typed errors are not retried |
 | providers | `k8s_service_account_token_provider` (file, default `/var/run/secrets/kubernetes.io/serviceaccount/token`), `azure_managed_identity_token_provider` (IMDS), `gcp_id_token_provider` (metadata server) (`_workload.py:78-204`) | `k8s-service-account-token-provider`, `azure-managed-identity-token-provider`, `gcp-id-token-provider`; failures → `:tools.agents.openai/subject-token-provider-error`. `:url` override instead of `http_client` |
 
 Divergences:
-- Options are validated at construction (`invalid-credentials`); the SDK
+- Options are validated at construction (`invalid-credentials`), a
+  `:refresh-buffer-seconds` that is negative or above 1e12 included; the SDK
   finds an unsupported `token_type` only at exchange time (`_workload.py:359-362`).
 - Wall clock (`System/currentTimeMillis`, or `:now-ms`) instead of
   `time.monotonic()` (`_workload.py:271-278`).
@@ -315,7 +316,7 @@ header, no query string) plus Microsoft's documentation.
 | `completion.choices[0].message.tool_calls` + `json.loads(tc.function.arguments)` / `response.output` items of type `function_call` | `(tool-calls completion)` / `(response-tool-calls response)`, optional leading `codec` arg (`(client-codec client)`) | Not SDK methods. A vector of `{:id :name :arguments :input}`: `:arguments` the raw string, `:input` it parsed (string-keyed); Responses' `:id` is `call_id`. Unparseable `arguments` never throws: `:error` (the codec's message) replaces `:input`. `[]` when there are no function calls (custom-tool calls are skipped); never throws. Both work on accumulated streams. |
 | dict key `"max_output_tokens"` | map key `"max_output_tokens"` or `:max_output_tokens` | Both string and keyword keys are accepted and encoded **verbatim** via `name` — no kebab-case↔snake_case conversion. Write `:max_output_tokens`, not `:max-output-tokens`. |
 | `openai.APIError` / `.APIStatusError` / `.RateLimitError` / `.ConflictError` / etc. | `ex-info` with `:type` in `ex-data` | See the error-hierarchy table below — one exception constructor discriminated by `:type`, rather than a Python-style class hierarchy (there is no `class` in Clojure to mirror it with). |
-| `OPENAI_API_KEY` / `OPENAI_ORG_ID` / `OPENAI_PROJECT_ID` / `OPENAI_BASE_URL` | same env vars, same precedence | Explicit arg wins over env in every case. |
+| `OPENAI_API_KEY` / `OPENAI_ORG_ID` / `OPENAI_PROJECT_ID` / `OPENAI_BASE_URL` | same env vars, same precedence | Explicit arg wins over env in every case. A variable that is empty or blank counts as unset. |
 | `OpenAI-Organization` / `OpenAI-Project` headers | same headers | Emitted **only** when set — the SDK sends `Omit()` for them otherwise, and so does this library (absent, never present-and-empty). |
 | `client.with_options(...)` (general form) | `(assoc client ...)` | Per-request override without mutating the client. `OpenAIClient` supports associative updates, so callers use `(assoc client :base-url ...)` / `(assoc client :max-retries 5)` themselves. |
 | `OpenAI(max_retries=2)` / automatic backoff | `(client {:max-retries 2})`, default `default-max-retries` = 2 | Implemented — connection failures, 408, 409, 429 and 5xx are retried with the SDK's exact backoff, jitter and `Retry-After` handling. See Retries below. |
@@ -326,16 +327,16 @@ header, no query string) plus Microsoft's documentation.
 | `client.responses.create(..., stream=True)` | `(responses-stream client params)` | Single-use reducible of decoded event maps, opened (and retried) at call time through `request!`. `:stream true` on `responses-create` is still rejected. See Streaming below. |
 | `ResponseStreamState.accumulate_event` / `stream.get_final_response()` | `(accumulate-response-event acc event)` / `(accumulate-response-stream s)` + `(stream-complete? r)` | Final Response from `response.completed`/`failed`/`incomplete`; assembled from deltas when the stream is cut off. `output-text` works on both. |
 | `client.chat.completions.create(..., stream=True)` | `(chat-completions-stream client params)` | Single-use reducible of decoded `chat.completion.chunk` maps until `data: [DONE]`; same opening, retries and errors as `responses-stream`. `:stream true` on `chat-completions-create` is still rejected. |
-| `ChatCompletionStreamState.handle_chunk` / `get_final_completion()` | `(accumulate-chat-completion-chunk acc chunk)` / `(accumulate-chat-completion-stream s)` + `(stream-complete? r)` | ChatCompletion-shaped map (`"object" "chat.completion"`): choices merged by index, `delta` merged by `accumulate_delta` (content/refusal concatenated, `tool_calls` by index with `function.arguments` concatenated), `finish_reason`, `logprobs` arrays, `usage` from the `include_usage` chunk. `completion-text` and `tool-calls` work on it. Complete means the stream hit `[DONE]`, visible to `stream-complete?` only when the stream itself is passed; for a wrapped stream check `(stream/outcome s)`. |
+| `ChatCompletionStreamState.handle_chunk` / `get_final_completion()` | `(accumulate-chat-completion-chunk acc chunk)` / `(accumulate-chat-completion-stream s)` + `(stream-complete? r)` | ChatCompletion-shaped map (`"object" "chat.completion"`): choices merged by index, `delta` merged by `accumulate_delta` (content/refusal concatenated, `tool_calls` by their `index`, whatever order they arrive in, with `function.arguments` concatenated), `finish_reason`, `logprobs` arrays, `usage` from the `include_usage` chunk. `completion-text` and `tool-calls` work on it. Complete means the stream hit `[DONE]`, visible to `stream-complete?` only when the stream itself is passed; for a wrapped stream check `(stream/outcome s)`. |
 | `client.responses.stream(...)` / `client.chat.completions.stream(...)` helper events (`snapshot`, `parsed`, `response_format`/`text_format`) | *(not implemented)* | Raw events plus the accumulators only; no structured-output parsing. |
-| `client.embeddings.create(**params)` | `(tools.agents.openai.embeddings/embeddings-create client params)` | `POST /embeddings` (`resources/embeddings.py`). Omitted `encoding_format` → sent as `"base64"` and each string `data[].embedding` decoded as little-endian float32 into doubles (`lib/_parsing/_embeddings.py`); an explicit `"float"`/`"base64"` is returned untouched. Empty `data` with the implicit format → `:tools.agents.openai/invalid-response`. Helper: `decode-embedding-base64`. |
-| `client.webhooks.verify_signature(payload, headers, secret=, tolerance=300)` / `client.webhooks.unwrap(payload, headers, secret=)` | `(tools.agents.openai.webhooks/verify-signature payload headers {:secret :tolerance :now-s})` / `(tools.agents.openai.webhooks/unwrap payload headers opts)` | Pure, no HTTP (`lib/_webhooks.py`). Standard Webhooks HMAC-SHA256 over `{webhook-id}.{webhook-timestamp}.{body}`; `payload` must be the raw body (String or `byte[]`). Two-sided 300 s window, `whsec_` secrets base64-decoded (others used as raw bytes), space-separated `v1,<b64>` or bare signatures, constant-time compare. Secret: `:secret` → `(:webhook-secret client)` (pass `{:client c}` in opts; `client` resolves `:webhook-secret` → `OPENAI_WEBHOOK_SECRET`, as `_client.py` does for `webhook_secret`) → `OPENAI_WEBHOOK_SECRET`. `unwrap` returns the event parsed by `read-json`. |
+| `client.embeddings.create(**params)` | `(tools.agents.openai.embeddings/embeddings-create client params)` | `POST /embeddings` (`resources/embeddings.py`). Omitted `encoding_format` → sent as `"base64"` and each string `data[].embedding` decoded as little-endian float32 into doubles (`lib/_parsing/_embeddings.py`); an explicit `"float"`/`"base64"` is returned untouched. With the implicit format, empty `data` and an embedding that is malformed base64 or no whole number of floats are `:tools.agents.openai/invalid-response`. Helper: `decode-embedding-base64`. |
+| `client.webhooks.verify_signature(payload, headers, secret=, tolerance=300)` / `client.webhooks.unwrap(payload, headers, secret=)` | `(tools.agents.openai.webhooks/verify-signature payload headers {:secret :tolerance :now-s})` / `(tools.agents.openai.webhooks/unwrap payload headers opts)` | Pure, no HTTP (`lib/_webhooks.py`). Standard Webhooks HMAC-SHA256 over `{webhook-id}.{webhook-timestamp}.{body}`; `payload` must be the raw body (String or `byte[]`). Two-sided 300 s window, `whsec_` secrets base64-decoded, strictly (others used as raw bytes), space-separated `v1,<b64>` or bare signatures, constant-time compare. Secret: `:secret` → `(:webhook-secret client)` (pass `{:client c}` in opts; `client` resolves `:webhook-secret` → `OPENAI_WEBHOOK_SECRET`, as `_client.py` does for `webhook_secret`) → `OPENAI_WEBHOOK_SECRET`; a blank one counts as not given. **Deviation:** a `whsec_` secret that is malformed or decodes to nothing is `:tools.agents.openai/invalid-webhook-secret`, because with an empty key anybody can sign (openai-python accepts it). `unwrap` returns the event parsed by `read-json`. |
 | `client.realtime.client_secrets.create(**params)` | `(tools.agents.openai.realtime/realtime-client-secrets-create client params)` | `POST /realtime/client_secrets` (`resources/realtime/client_secrets.py`); `expires_after` / `session` pass through verbatim. |
-| `client.models.list()` / `.retrieve(model)` / `.delete(model)` | `(models-list client)` / `(models-retrieve client model)` / `(models-delete client model)` | `GET /models` (one unpaged `{"object" "list" "data" [...]}`), `GET`/`DELETE /models/{model}` (`resources/models.py`). The path is joined onto the base-url, which carries `/v1`, so a router base such as `https://router.example/v1` gives `https://router.example/v1/models`. The model is encoded as the SDK's `path_template` (`tools.agents.http/encode-path-segment`): a fine-tuned `ft:...` id keeps its `:`s. `delete` works on fine-tuned models only. An empty model throws `:tools.agents.openai/invalid-request` before I/O. |
-| `client.files.create(file=, purpose=, expires_after=)` | `(tools.agents.openai.files/files-create client {"file" f "purpose" p "expires_after" {...}})` | `POST /files` multipart (`resources/files.py`, `types/file_create_params.py`). Fields go first, bracket-flattened as `_serialize_multipartform` does (`expires_after[anchor]`, `expires_after[seconds]`), then the `file` part. `file` is a `java.io.File` / `java.nio.file.Path` (streamed from disk, Content-Length kept, filename = the file's name) or `{:content byte[]\|File\|Path :filename :content-type}`. No InputStream: a retry would resend an already-drained stream. `purpose` (`assistants`, `batch`, `fine-tune`, `vision`, `user_data`, `evals`; `types/file_purpose.py`) is sent verbatim, not validated. **Deviations:** the part Content-Type defaults to `application/octet-stream` (httpx guesses it from the filename; the API infers the type from the filename anyway); a bare `byte[]` (httpx would name it `upload`) or a String is rejected with `:tools.agents.openai/invalid-request`. |
-| `client.files.list(after=, limit=, order=, purpose=)` / `.retrieve(file_id)` / `.delete(file_id)` | `(files-list client params)` / `(files-retrieve client id)` / `(files-delete client id)` | `GET /files` with `:query` (`types/file_list_params.py`) returns one cursor page (`"data"`, `"has_more"`, `"last_id"`; pass `"after"` for the next page). `GET`/`DELETE /files/{id}` with the id path-encoded. An empty id throws `:tools.agents.openai/invalid-request` before I/O (the SDK's `ValueError`). |
+| `client.models.list()` / `.retrieve(model)` / `.delete(model)` | `(models-list client)` / `(models-retrieve client model)` / `(models-delete client model)` | `GET /models` (one unpaged `{"object" "list" "data" [...]}`), `GET`/`DELETE /models/{model}` (`resources/models.py`). The path is joined onto the base-url, which carries `/v1`, so a router base such as `https://router.example/v1` gives `https://router.example/v1/models`. The model is encoded as the SDK's `path_template` (`tools.agents.http/encode-path-segment`): a fine-tuned `ft:...` id keeps its `:`s. `delete` works on fine-tuned models only. A model that is empty, `.`, `..` or no String throws `:tools.agents.openai/invalid-request` before I/O. |
+| `client.files.create(file=, purpose=, expires_after=)` | `(tools.agents.openai.files/files-create client {"file" f "purpose" p "expires_after" {...}})` | `POST /files` multipart (`resources/files.py`, `types/file_create_params.py`). Fields go first, bracket-flattened as `_serialize_multipartform` does (`expires_after[anchor]`, `expires_after[seconds]`), then the `file` part. `file` is a `java.io.File` / `java.nio.file.Path` (streamed from disk, Content-Length kept, filename = the file's name) or `{:content byte[]\|File\|Path :filename :content-type}`. No InputStream: a retry would resend an already-drained stream. A missing `purpose` or a file that does not exist or cannot be read is `:tools.agents.openai/invalid-request` before I/O. `purpose` (`assistants`, `batch`, `fine-tune`, `vision`, `user_data`, `evals`; `types/file_purpose.py`) is sent verbatim, not validated. **Deviations:** the part Content-Type defaults to `application/octet-stream` (httpx guesses it from the filename; the API infers the type from the filename anyway); a bare `byte[]` (httpx would name it `upload`) or a String is rejected with `:tools.agents.openai/invalid-request`. |
+| `client.files.list(after=, limit=, order=, purpose=)` / `.retrieve(file_id)` / `.delete(file_id)` | `(files-list client params)` / `(files-retrieve client id)` / `(files-delete client id)` | `GET /files` with `:query` (`types/file_list_params.py`) returns one cursor page (`"data"`, `"has_more"`, `"last_id"`; pass `"after"` for the next page). `GET`/`DELETE /files/{id}` with the id path-encoded. An id that is empty, `.`, `..` or no String throws `:tools.agents.openai/invalid-request` before I/O (the SDK's `ValueError`). |
 | `client.files.content(file_id)` | `(files-content client id)` → `byte[]` | `GET /files/{id}/content` with `Accept: application/binary` and `:as :bytes`; byte-exact. The deprecated `retrieve_content` (the same GET decoded as `str`, `resources/files.py:331`) is not ported. |
-| `client.files.wait_for_processing(id, poll_interval=5.0, max_wait_seconds=1800)` | `(files-wait-for-processing client id {:poll-interval-ms :max-wait-ms :sleep-fn :now-fn})` | `lib/_files.py`: polls `retrieve` until `status` is `processed`, `error` or `deleted`. The SDK's `RuntimeError` on timeout is `:tools.agents.openai/wait-timeout`. |
+| `client.files.wait_for_processing(id, poll_interval=5.0, max_wait_seconds=1800)` | `(files-wait-for-processing client id {:poll-interval-ms :max-wait-ms :sleep-fn :now-fn})` | `lib/_files.py`: polls `retrieve` until `status` is `processed`, `error` or `deleted`. The SDK's `RuntimeError` on timeout is `:tools.agents.openai/wait-timeout`, with the last answer as `:file`. **Deviation:** `:max-wait-ms` bounds the whole call (sleeps, requests, retries; not a `:credential-source` fetching a token), where the SDK checks the time only after a poll. The file is retrieved at least once, a terminal answer wins over the limit, nil waits forever, and the default clock is monotonic. |
 | `client.images.generate(prompt=, model=, n=, size=, quality=, ...)` | `(tools.agents.openai.images/images-generate client request)` | `POST /images/generations` JSON, request sent verbatim (`resources/images.py` `generate`, `types/image_generate_params.py`). A missing `prompt` throws `:tools.agents.openai/invalid-request` before I/O (the SDK's `required_args`). |
 | `client.images.edit(image=, prompt=, mask=, ...)` | `(images-edit client {"image" f-or-[f ...] "prompt" p "mask" m ...})` | `POST /images/edits` multipart. Scalar fields first, bracket-flattened (`_serialize_multipartform`), then image parts, then `mask`, per `extract_files(paths=[["image"], ["image", "<array>"], ["mask"]])`: a single file is part `image`, a sequence is one `image[]` part per entry (brackets `_array_suffix`). File forms as in `files-create`. The part Content-Type is `:content-type`, else guessed from the filename (png, jpg/jpeg, webp, gif), as httpx does (`mimetypes.guess_type`). **Deviation from `files-create`**, which defaults to `application/octet-stream`: GPT image edits are reported to fail with `unsupported mimetype ('application/octet-stream')` (not verified against the live API here). `edit-parts` returns the parts without I/O. |
 | `client.images.create_variation(image=, model=, n=, size=, response_format=)` | `(images-create-variation client {"image" f ...})` | `POST /images/variations` multipart with one `image` part. **`dall-e-2` only** (`resources/images.py`); `model` is sent verbatim, not validated. A sequence of images throws `:tools.agents.openai/invalid-request`. |
@@ -378,6 +379,7 @@ Callable `:api-key` (openai-python 3.14.0 `api_key: str | Callable[[], str]`,
 | fn throws | propagates, not retried (raised before the send's `try`) | propagates as-is, not retried |
 | empty / `None` return | no `Authorization` header → `TypeError` "Could not resolve authentication method" (`_client.py:620-623,655-665`) | **divergence:** `:tools.agents.openai/invalid-api-key`, before any I/O |
 | non-string return | f-string formatted into the header | **divergence:** `invalid-api-key`; blank strings too. `ex-data` is exactly `{:type ...}`, never the value |
+| a line break, a control character or a character above U+00FF in the key | not checked | **divergence:** `invalid-credentials` before any request, not retried, the value not shown; the same for a String `:api-key`, `OPENAI_API_KEY` and a `TokenSource` |
 | with `:credential-source` | n/a | `invalid-credentials` |
 
 - Auth is always `Authorization: Bearer <api-key>` — there is no `x-api-key`
@@ -385,11 +387,14 @@ Callable `:api-key` (openai-python 3.14.0 `api_key: str | Callable[[], str]`,
 - `:organization` (or `OPENAI_ORG_ID`) → `OpenAI-Organization` header,
   emitted only when set.
 - `:project` (or `OPENAI_PROJECT_ID`) → `OpenAI-Project` header, emitted only
-  when set.
+  when set. An organization or project that cannot be a header value is
+  `invalid-options`.
 - Every request also sends `content-type: application/json`.
 - `:base-url` defaults to `https://api.openai.com/v1` (also resolvable from
   `OPENAI_BASE_URL`) — override it to point at a local mock server or a
   third-party OpenAI-compatible gateway (see `examples/openai/custom_gateway.clj`).
+  One that is blank or has user information (`user:password@host`) is
+  `invalid-options`, and the error does not show it.
 
 ### Error hierarchy
 
@@ -425,23 +430,23 @@ Non-status error types:
 |---|---|
 | malformed request/response JSON | `:tools.agents.openai/json-encode-error` / `:tools.agents.openai/json-parse-error` |
 | missing credentials (client construction or a hand-built client map) | `:tools.agents.openai/missing-credentials` |
-| `:credential-source` not a `TokenSource`, or combined with `:api-key`; invalid `workload-identity-source` options | `:tools.agents.openai/invalid-credentials` |
+| `:credential-source` not a `TokenSource`, or combined with `:api-key`; a key or token that cannot be a header value, or a source that returned none (the value is never shown); invalid `workload-identity-source` options | `:tools.agents.openai/invalid-credentials` |
 | workload identity token exchange: HTTP 400/401/403 (`OAuthError`; `ex-data` `{:type :status :error}`) | `:tools.agents.openai/oauth-error` |
-| workload identity token exchange: other non-2xx, malformed 2xx body, empty subject token, `expires_in` ≤ 0 (`ex-data` `{:type :status}`, never a token) | `:tools.agents.openai/token-exchange-error` |
+| workload identity token exchange: other non-2xx, malformed 2xx body, empty subject token, `expires_in` ≤ 0 or above 1e12 (`ex-data` `{:type :status}`, never a token) | `:tools.agents.openai/token-exchange-error` |
 | built-in subject token provider failed (k8s file, Azure IMDS, GCP metadata; `SubjectTokenProviderError`) | `:tools.agents.openai/subject-token-provider-error` |
 | a callable `:api-key` returned a non-string or blank value (value never included) | `:tools.agents.openai/invalid-api-key` |
-| `:http` is not a fn, or `:json` not a `{:read :write}` codec map (client construction; `:option` in `ex-data`) | `:tools.agents.openai/invalid-options` |
+| `:http` is not a fn; `:json` is not a `{:read :write}` codec map; `:base-url` is blank, no String or has user information; `:organization` or `:project` cannot be a header value; `:max-retries` is NaN, infinite or beyond a long (at construction, and for the last three after `assoc` too; `:option` in `ex-data`) | `:tools.agents.openai/invalid-options` |
 | `:stream true` requested from a non-streaming function | `:tools.agents.openai/streaming-unsupported` |
 | while reducing a stream: an `error` event, or an event with a top-level `"error"` object (`:error` and `:event` in ex-data, `:body` the raw data, `:status` nil) | `:tools.agents.openai/stream-error` |
 | while reducing a stream: the connection fails mid-body | `:tools.agents.openai/api-connection-error` |
-| request rejected before any I/O (bad `:as`; files/images: missing/unsupported file or required field; an empty file, batch, fine-tuning job, checkpoint or permission id — the SDK's `ValueError`; batches: bad `custom_id` in `batch-input-jsonl`, no result file id in `batches-results`) | `:tools.agents.openai/invalid-request` |
+| request rejected before any I/O (bad `:as`; files/images: missing/unsupported file or required field; a model, file, batch, agent, session or other id that is empty, `.`, `..` or no String — the SDK's `ValueError`; batches: a request that is no map or has a bad `custom_id` in `batch-input-jsonl`, named by its position, no result file id in `batches-results`) | `:tools.agents.openai/invalid-request` |
 | `files-wait-for-processing` gave up after `:max-wait-ms` (the SDK's `RuntimeError`; not an HTTP timeout; never retried) | `:tools.agents.openai/wait-timeout` |
-| response has no `"output"` / `"choices"` array, or an empty `"choices"`; a batch result line without a string `custom_id`, or a repeated one | `:tools.agents.openai/invalid-response` |
+| response has no `"output"` / `"choices"` array, or an empty `"choices"`; a batch result line without a string `custom_id`, or a repeated one; malformed base64 in an embedding or image; a file, batch or turn list of the wrong shape; a negative, fractional or, for a chat tool call, missing index in a stream | `:tools.agents.openai/invalid-response` |
 | structurally wrong content (non-array `"content"`, non-string `"text"`, non-string non-null `"content"`) | `:tools.agents.openai/invalid-content-shape` |
 | webhook: bad timestamp format, timestamp outside tolerance, or no matching signature (`InvalidWebhookSignatureError`) | `:tools.agents.openai/invalid-webhook-signature-error` |
 | webhook: `webhook-id` / `webhook-timestamp` / `webhook-signature` header absent (`:header` in ex-data) | `:tools.agents.openai/missing-webhook-header` |
-| webhook: no `:secret`, no client `:webhook-secret` and no `OPENAI_WEBHOOK_SECRET` | `:tools.agents.openai/missing-webhook-secret` |
-| webhook: `whsec_` secret is not valid base64 | `:tools.agents.openai/invalid-webhook-secret` |
+| webhook: no `:secret`, no client `:webhook-secret` and no `OPENAI_WEBHOOK_SECRET`, or each of them blank | `:tools.agents.openai/missing-webhook-secret` |
+| webhook: `whsec_` secret is not valid base64 or holds no key bytes (the secret is not shown) | `:tools.agents.openai/invalid-webhook-secret` |
 
 These keywords sit directly under `:tools.agents.openai/…`, not under a
 `.error` sub-namespace the way `tools.agents.anthropic` and
@@ -467,10 +472,11 @@ tuning, on by default with `:max-retries` 2.
 
 - **What is retried.** Transport failures (DNS, connection refused, TLS
   handshake, timeout) are retried unconditionally, as in the SDK. Responses
-  are retried when `should-retry?` says so: an `x-should-retry: true`/`false`
-  header wins outright (exact, case-sensitive match, as in the SDK), otherwise
-  408 / 409 / 429 / 5xx retry and everything else does not. A `Retry-After`
-  longer than two minutes vetoes the retry entirely.
+  are retried when `should-retry?` says so. A wait above two minutes in the
+  retry headers is read first and means no retry, whatever else is there.
+  Then an `x-should-retry: true`/`false` header decides (exact,
+  case-sensitive match, as in the SDK), then the status: 408 / 409 / 429 /
+  5xx retry and everything else does not.
 - **401.** Retried once, immediately and outside `:max-retries`, only for a
   `:credential-source` client after invalidating the token it sent. A static
   or callable `:api-key` 401 is never retried (as in the SDK).
@@ -483,12 +489,13 @@ tuning, on by default with `:max-retries` 2.
   `(0, 2 minutes]` is honored verbatim. Otherwise exponential backoff from
   `INITIAL_RETRY_DELAY` 0.5s, doubling per attempt, capped at
   `MAX_RETRY_DELAY` 8s, scaled by the SDK's `1 - 0.25 * random()` jitter.
-- **How `:max-retries` is normalized — it is never rejected.** `client`
+- **How `:max-retries` is normalized.** NaN, an infinity and a number beyond
+  a long throw `invalid-options`. For the rest `client`
   clamps and truncates instead of throwing: a negative count becomes `0`, a
   fractional one truncates toward zero (`2.7` → `2`, `1/2` → `0`), and a
   **non-number is silently replaced by the default** (`"3"`, `nil`, `:x` →
-  `2`). The same normalization runs again at request time, so the
-  `(assoc client :max-retries n)` per-call override is clamped too. This is a
+  `2`). The same rule runs again at request time, so it holds for the
+  `(assoc client :max-retries n)` per-call override too. This is a
   divergence from `tools.agents.anthropic`, which throws
   `:tools.agents.anthropic.error/invalid-max-retries` for every one of those —
   see [divergences.md](divergences.md). Consequence worth knowing if you write specs: a
@@ -509,7 +516,10 @@ is unit-testable without sleeping or flaking:
 
 `parse-retry-after-ms` implements the SDK's precedence — `retry-after-ms`
 first, then `retry-after` as (possibly fractional) seconds, then `retry-after`
-as an HTTP-date. Only the RFC-1123 date spelling is handled; the obsolete
+as an HTTP-date. A value that is no plain decimal number (`5d`, `0x1p3`, `NaN`,
+`inf`) or a date past the year 9999 is passed over for the next source; no
+value makes it throw or hides the status error. A number too large for a long is
+a wait above two minutes. Only the RFC-1123 date spelling is handled; the obsolete
 RFC-850 and asctime forms that Python's `email.utils.parsedate_tz` also
 accepts parse to `nil` here and fall back to exponential backoff. Date
 arithmetic is a hand-rolled `days-from-civil` rather than `java.time`, so it
@@ -593,14 +603,18 @@ and Chat Completions streaming-events references, and openai-python @
   `output_item.added/done` (by `output_index`), `content_part.added/done`
   (by `content_index`), `output_text.delta`, `refusal.delta` and
   `function_call_arguments.delta`, with each `*.done` replacing the
-  accumulated value. `output` and message `content` are vectors, so
-  `output-text` reads partial results too.
+  accumulated value. `output` and message `content` are vectors in index
+  order, so `output-text` reads partial results too; a gap in the indexes is
+  not filled, and an index is never taken as a size. An event without the
+  index it needs is ignored; a negative or fractional one throws
+  `:tools.agents.openai/invalid-response`.
 - **Chat Completions accumulator.** `accumulate-chat-completion-chunk` ports
   `ChatCompletionStreamState._accumulate_chunk`: the first chunk seeds the
   completion (minus `obfuscation`, `"object" "chat.completion"`); each
   choice's `delta` merges into `message` by `accumulate_delta` (strings
   concatenate, `index`/`type` replace, indexed lists such as `tool_calls`
-  merge entry by `index`); a truthy `finish_reason` replaces; `logprobs`
+  merge entry by `index`, and one without it throws
+  `:tools.agents.openai/invalid-response`); a truthy `finish_reason` replaces; `logprobs`
   `content`/`refusal` arrays append; `usage` and `system_fingerprint` follow
   the latest chunk, so the `include_usage` chunk (empty `choices`, sent last)
   sets `usage`. Chunks whose `object` is not `chat.completion.chunk` (Azure's
@@ -619,7 +633,9 @@ and Chat Completions streaming-events references, and openai-python @
   no `content_part.added` creates an `output_text` part; no
   `text_format`/`parsed` structured-output parsing and no `snapshot` fields
   on delta events. Chat choices are matched by their `index` field and kept
-  sorted (the SDK indexes the list positionally), and a choice first seen
+  sorted (the SDK indexes the list positionally), and so are the entries of
+  `tool_calls`: calls that arrive out of order, or whose first index is not 0,
+  do not mix as they do in the SDK. A choice first seen
   after the first chunk does not get its `logprobs` appended twice.
 
 ### Requiring `examples/` from the tests
@@ -792,8 +808,7 @@ message helpers, `:stream true` rejection, both stream accumulators)
 injected), identical on both runtimes.
 
 `test/tools/agents/openai/stream_test.cljc` drives `responses-stream` and
-`chat-completions-stream` against the streaming mock server on OS-assigned ports (bind 0, so it never
-collides with the fixed bands below): request body and headers, incremental
+`chat-completions-stream` against the streaming mock server: request body and headers, incremental
 delivery, the docs-derived `openai-responses-function-call.sse` fixture,
 failed/incomplete terminal events, `error` event typing, HTTP errors and
 retries before the stream, the credential-source 401 retry, truncation,
@@ -846,12 +861,8 @@ deliberately start *no* server (missing credentials and the connection-failure
 tests, which actually dial) use `tools.agents.test-support/closed-port`: a
 port bound to `0`, read, and closed.
 
-A few client-construction tests read the real environment (they assert the
-defaults that apply when `OPENAI_API_KEY` / `OPENAI_ORG_ID` /
-`OPENAI_PROJECT_ID` / `OPENAI_BASE_URL` are unset), so run the suite in a
-shell where those are not exported. `resolve-credentials` takes an injected
-`getenv-fn` precisely so the precedence rules themselves can be tested without
-touching the environment.
+Exported `OPENAI_*` variables change nothing: tests of the environment inject
+the lookup (`resolve-credentials` takes a `getenv-fn`).
 
 ### Running the tests
 
