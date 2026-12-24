@@ -128,6 +128,7 @@
                ((or http-fn http/request!) {:method :get :url url :query query :headers headers
                                :timeout-ms timeout-ms :as :string})
                (catch Exception e
+                 (when-let [stop (http/interruption e)] (throw stop))
                  (provider-error! (str label ": request failed: " (.getName (class e))) nil e)))
         status (:status resp)]
     (when-not (and status (<= 200 status 299))
@@ -285,6 +286,8 @@
                                 :as         :string})]
     (handle-token-response subject resp)))
 
+(defn- cannot-be-built? [e] (= :tools.agents.http/invalid-request (:type (ex-data e))))
+
 (defn- backoff-ms
   "`_calculate_retry_timeout` with no Retry-After: min(0.5 * 2^n, 8) s scaled
    by `1 - 0.25 * random()`."
@@ -300,16 +303,19 @@
    (transport failure, timeout, a raw exception from a provider fn) is retried
    with backoff and finally raised as `APIConnectionError`. Here the source
    owns that budget (:max-retries), since the client asks for its token
-   before its own retry loop."
+   before its own retry loop. An interruption ends it at once."
   [cfg max-retries sleep!]
   (retry/with-retries
    {:max-retries max-retries
     :attempt     (fn [_] (exchange-once! cfg))
-    :rethrow?    (fn [e] (or (instance? InterruptedException e) (own-error? e)))
-    :retryable?  (fn [{:keys [error]}] (some? error))
+    :rethrow?    own-error?
+    :retryable?  (fn [{:keys [error]}] (and error (not (cannot-be-built? error))))
     :delay       (fn [{:keys [retries-taken]}] (backoff-ms retries-taken))
     :sleep!      sleep!
     :finish      (fn [{:keys [retries-taken error response]}]
+                   (when (and error (cannot-be-built? error))
+                     (fail! :tools.agents.openai/invalid-credentials
+                            "workload-identity-source: the :token-exchange-url is not an absolute http(s) URL"))
                    (if error
                      (fail! :tools.agents.openai/api-connection-error
                             (str "workload-identity-source: token exchange connection failed: " (.getName (class error)))
