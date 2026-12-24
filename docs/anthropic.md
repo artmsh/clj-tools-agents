@@ -126,8 +126,8 @@ static env credential shadows configured WIF: this library has no logger.
 - `:base-url` defaults to `https://api.anthropic.com` (also resolvable from
   `ANTHROPIC_BASE_URL`) — override it to point at a local mock server or a
   third-party Anthropic-compatible gateway (see `examples/anthropic/custom_gateway.clj`).
-  A blank one throws `invalid-options`, one with user information
-  (`user:password@`) `invalid-credentials`.
+  A blank one, or one with user information (`user:password@`), throws
+  `invalid-options`, without showing it.
 - `:betas` — a seq of beta-feature flag strings (e.g.
   `["advanced-tool-use-2025-11-20"]` for Programmatic Tool Calling), sent as
   a comma-joined `anthropic-beta` header. Analogous to the Python SDK's
@@ -197,7 +197,8 @@ Exchange (`_workload.py:249-364`):
   cache does (`_cache.py:88-103`).
 - Response: `access_token` and `expires_in` (seconds; a numeric string is
   accepted, like Python's `int()`) are required; `token_type`, if present,
-  must be `bearer` in any case (`_workload.py:343-364`). A lifetime beyond
+  must be `bearer` in any case (`_workload.py:343-364`). With a lifetime of 0 or
+  less the token serves the request at hand and is not reused. A lifetime beyond
   10^15 seconds counts as malformed.
 - Limits: assertion ≤ 16 KiB, rejected before any request; response ≤ 1 MiB
   (`_workload.py:49-50`).
@@ -444,11 +445,11 @@ for those functions' own failures) and `ex-data` `{:type <keyword> :status
 | an id that is no string or is `""`, `"."` or `".."` (every function that puts one in the path); two spellings of one field, or a namespaced keyword, in a resource body or query ([vaults](anthropic-vaults.md)). Before any request | `:tools.agents.anthropic.error/invalid-argument` |
 | missing credentials (client construction) | `:tools.agents.anthropic.error/missing-credentials` |
 | profile name invalid; config file missing, malformed or with a cleartext `base_url`; credentials file missing, malformed, without a usable `access_token`, a symlink or group/other accessible; refreshed credentials not written back; bad `identity_token` source. `ex-data` `{:type :path}` | `:tools.agents.anthropic.error/profile` |
-| a credential that is blank or that no header can carry; `:credential-source` not a `TokenSource`, or combined with `:api-key`/`:auth-token`/`:profile`; a base URL with user information; bad `workload-identity-source` options, including a cleartext non-loopback base URL | `:tools.agents.anthropic.error/invalid-credentials` |
+| a credential that is blank or that no header can carry; `:credential-source` not a `TokenSource`, or combined with `:api-key`/`:auth-token`/`:profile`; bad `workload-identity-source` options, including a cleartext non-loopback base URL | `:tools.agents.anthropic.error/invalid-credentials` |
 | WIF or profile refresh token endpoint unreachable, non-2xx, or oversized/malformed response; assertion over 16 KiB; `user_oauth` with `client_id` but no `refresh_token`; `oidc_federation` profile without `federation_rule_id`/`organization_id`. `ex-data` `{:type :status :body <redacted> :request-id}` | `:tools.agents.anthropic.error/token-exchange` |
 | WIF identity token file missing, unreadable, a directory or empty; `ANTHROPIC_IDENTITY_TOKEN` removed after discovery. `ex-data` `{:type :path}` | `:tools.agents.anthropic.error/identity-token` |
 | `:max-retries` is not a non-negative integer (client construction) | `:tools.agents.anthropic.error/invalid-max-retries` |
-| `:http` is not a fn, `:json` not a `{:read :write}` codec map, `:base-url` blank or no string, or a timeout not positive or too large (client construction); a base URL no request can go to (at the call). `:option` in `ex-data` | `:tools.agents.anthropic.error/invalid-options` |
+| `:http` is not a fn, `:json` not a `{:read :write}` codec map, `:base-url` blank, no string or with user information, or a timeout not positive or too large (client construction); a base URL no request can go to (at the call). `:option` in `ex-data` | `:tools.agents.anthropic.error/invalid-options` |
 | a request that cannot be built because of a method or a header that is no credential (its name in `:header`, never its value; a credential header is `invalid-credentials`). Not retried, nothing is sent | `:tools.agents.anthropic.error/invalid-request` |
 | `:stream true` requested on `messages-create` (use `messages-stream`) | `:tools.agents.anthropic.error/streaming-unsupported` |
 | 2xx body that is JSON but no object where the function needs one (`request!` returns whatever was decoded unless it is given `:object? true`); a list page whose `data` is no list, or a repeated page cursor (`*-list-all`); stream events that break the protocol (`accumulate-event`, see Accumulating below) | `:tools.agents.anthropic.error/invalid-response` |

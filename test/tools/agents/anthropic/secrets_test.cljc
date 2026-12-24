@@ -6,6 +6,8 @@
             [clojure.test :refer [deftest is testing]]
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.agents :as ma]
+            ;; Its public functions are looked up by name, see id-positions.
+            tools.agents.anthropic.batches
             [tools.agents.anthropic.credentials :as creds]
             [tools.agents.anthropic.support :refer [ch default-source err-type expired-creds leaks? oauth-config profile-dir
                                                     recorder source thrown]]
