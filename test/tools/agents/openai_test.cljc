@@ -600,6 +600,7 @@
 
 (deftest accumulate-response-refuses-an-index-that-is-none
   (doseq [bad [-1 1.0 1.5 "0" nil]
+          ;; nil or absent is no index: the event is ignored, as before
           [what event] {"an item"         #(hash-map "type" "response.output_item.added" "output_index" % "item" msg-item)
                         "a done item"     #(hash-map "type" "response.output_item.done" "output_index" % "item" msg-item)
                         "arguments"       #(hash-map "type" "response.function_call_arguments.delta" "output_index" % "delta" "x")
@@ -612,9 +613,11 @@
     (testing (str what " at " (pr-str bad))
       (let [e (try (oai/accumulate-response-stream
                     [(created) {"type" "response.output_item.added" "output_index" 0 "item" msg-item} (event bad)])
-                   nil (catch Exception e e))]
-        (is (= {:type :tools.agents.openai/invalid-response :status nil :body nil} (ex-data e)))
-        (is (str/starts-with? (str (ex-message e)) "tools.agents.openai/accumulate-response-event: "))))))
+                   (catch Exception e e))]
+        (if (nil? bad)
+          (is (= [msg-item] (get e "output")))
+          (do (is (= {:type :tools.agents.openai/invalid-response :status nil :body nil} (ex-data e)))
+              (is (str/starts-with? (str (ex-message e)) "tools.agents.openai/accumulate-response-event: "))))))))
 
 (deftest accumulate-response-terminal-events
   (testing "response.completed is the result, and later events are ignored"

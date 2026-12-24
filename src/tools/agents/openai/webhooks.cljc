@@ -20,11 +20,11 @@
 
    DIVERGENCE: a secret without key bytes never verifies anything. The SDK
    accepts \"\" and a bare `whsec_` (and decodes leniently), but an empty HMAC
-   key is known to everybody, so anybody could sign. Here \"\" counts as not
+   key is known to everybody, so anybody could sign. Here a blank one counts as not
    given and a `whsec_` remainder must be strict, non-empty base64.
 
    Errors (ex-info, :type in ex-data):
-     :tools.agents.openai/missing-webhook-secret           no :secret, no client secret, no env var, or each of them \"\" (SDK ValueError)
+     :tools.agents.openai/missing-webhook-secret           no :secret, no client secret, no env var, or each of them blank (SDK ValueError)
      :tools.agents.openai/missing-webhook-header           header absent, :header in ex-data (SDK ValueError)
      :tools.agents.openai/invalid-webhook-secret           `whsec_` remainder is empty or not strict base64 (SDK binascii.Error)
      :tools.agents.openai/invalid-webhook-signature-error  bad timestamp format, too old, too new,
@@ -42,14 +42,12 @@
 (defn resolve-webhook-secret
   "Explicit :secret > (:webhook-secret (:client opts)) >
    OPENAI_WEBHOOK_SECRET > throw :tools.agents.openai/missing-webhook-secret.
-   An empty String at any step, and a blank variable, count as not given.
-   :client is an optional
+   A blank String at any step counts as not given. :client is an optional
    tools.agents.openai/client record (the SDK's client-level
    `webhook_secret`). getenv-fn is injected for tests."
   [opts getenv-fn]
-  (or (not-empty (:secret opts))
-      (not-empty (:webhook-secret (:client opts)))
-      (let [v (getenv-fn "OPENAI_WEBHOOK_SECRET")] (when-not (str/blank? v) v))
+  (or (some #(when-not (str/blank? %) %)
+            [(:secret opts) (:webhook-secret (:client opts)) (getenv-fn "OPENAI_WEBHOOK_SECRET")])
       (fail! :tools.agents.openai/missing-webhook-secret
              (str "The webhook secret must either be set using the env var, "
                   "OPENAI_WEBHOOK_SECRET, or passed as :secret"))))
@@ -100,7 +98,7 @@
 
    headers: map, keys matched case-insensitively (strings or keywords).
    opts:
-     :secret     webhook secret (\"\" counts as not given); falls back to :client's :webhook-secret,
+     :secret     webhook secret (a blank one counts as not given); falls back to :client's :webhook-secret,
                  then OPENAI_WEBHOOK_SECRET
      :client     optional tools.agents.openai/client record
      :tolerance  seconds, default 300, applied to both too-old and too-new

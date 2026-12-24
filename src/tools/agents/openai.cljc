@@ -327,7 +327,7 @@
                    here, since the client record is associative.
      :webhook-secret  secret for tools.agents.openai.webhooks verification
                    (falls back to OPENAI_WEBHOOK_SECRET; key absent when
-                   unset or \"\"). An explicit `:secret` passed to verify-signature /
+                   unset or blank). An explicit `:secret` passed to verify-signature /
                    unwrap still wins.
      :timeout-ms   request deadline in ms, default 600000 (openai-python's
                    `DEFAULT_TIMEOUT` 600 s); nil disables it. Covers the whole
@@ -382,7 +382,7 @@
          pick  (fn [k env-name] (if (some? (get opts k)) (get opts k) (env-value getenv env-name)))
          org   (checked-header-option label :organization (pick :organization "OPENAI_ORG_ID"))
          proj  (checked-header-option label :project (pick :project "OPENAI_PROJECT_ID"))
-         whsec (or (not-empty (:webhook-secret opts)) (env-value getenv "OPENAI_WEBHOOK_SECRET"))]
+         whsec (or (let [s (:webhook-secret opts)] (when-not (str/blank? s) s)) (env-value getenv "OPENAI_WEBHOOK_SECRET"))]
      (map->OpenAIClient
       (cond-> (merge {:base-url    (checked-base-url label (or (pick :base-url "OPENAI_BASE_URL") default-base-url))
                       :max-retries (resolve-max-retries label (:max-retries opts))}
@@ -1216,11 +1216,11 @@
   #{"response.created" "response.in_progress" "response.queued"})
 
 (defn- event-index
-  "The output_index or content_index of a Responses event. The events are
-   placed by it, so one that is missing, negative or no integer throws."
+  "The output_index or content_index of a Responses event, nil when it has
+   none. One that is negative or no integer throws."
   [event k]
   (let [i (get event k)]
-    (when-not (and (integer? i) (not (neg? i)))
+    (when-not (or (nil? i) (and (integer? i) (not (neg? i))))
       (throw (ex-info (str "tools.agents.openai/accumulate-response-event: " (get event "type") " needs a non-negative integer \""
                            k "\", got: " (pr-str i))
                       {:type :tools.agents.openai/invalid-response :status nil :body nil})))
@@ -1248,14 +1248,16 @@
   "Apply f to content part ci of a message item, starting from `default`
    when no content_part.added created it. The parts are kept by index in the
    item's metadata and \"content\" rebuilt from them in index order, so an
-   index is neither a position nor a size."
+   index is neither a position nor a size. No ci: item as it is."
   [item ci default f]
-  (let [content (get item "content")
-        parts   (or (::parts (meta item))
-                    (into (sorted-map) (map-indexed vector) (when (sequential? content) content)))
-        part    (get parts ci)
-        parts   (assoc parts ci (f (if (map? part) part default)))]
-    (vary-meta (assoc item "content" (vec (vals parts))) assoc ::parts parts)))
+  (if (nil? ci)
+    item
+    (let [content (get item "content")
+          parts   (or (::parts (meta item))
+                      (into (sorted-map) (map-indexed vector) (when (sequential? content) content)))
+          part    (get parts ci)
+          parts   (assoc parts ci (f (if (map? part) part default)))]
+      (vary-meta (assoc item "content" (vec (vals parts))) assoc ::parts parts))))
 
 (defn- without-side-state
   "acc without the metadata the fold keeps; ::stream-complete? stays."
@@ -1284,8 +1286,9 @@
        \"arguments\"; every *.done replaces the accumulated value. A delta for
        an item never added is ignored (the SDK raises). Items and parts are
        kept by index and returned in index order, whatever order they arrive
-       in, and a gap in the indexes is not filled. An index that is missing,
-       negative or no integer throws :tools.agents.openai/invalid-response.
+       in, and a gap in the indexes is not filled. An event without the index
+       it needs is ignored; an index that is negative or no integer throws
+       :tools.agents.openai/invalid-response.
      - `error` event, or a top-level \"error\" object:
        throws :tools.agents.openai/stream-error.
      - other event types: ignored.
@@ -1330,7 +1333,7 @@
        (case t
          ("response.output_item.added" "response.output_item.done")
          (let [item (get event "item")]
-           (if (map? item)
+           (if (and (map? item) (idx))
              (cond-> (with-items acc (assoc (response-items acc) (idx) item))
                (= t "response.output_item.done")
                (vary-meta update ::done-items (fnil assoc (sorted-map)) (idx) item))
