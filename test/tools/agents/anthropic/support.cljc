@@ -4,10 +4,11 @@
   (:require [clojure.string :as str]
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.credentials :as creds]
+            [tools.agents.temp-files :refer [temp-dir]]
             [tools.agents.token :as token])
   (:import [java.io File]
            [java.nio.file Files]
-           [java.nio.file.attribute FileAttribute PosixFilePermissions]))
+           [java.nio.file.attribute PosixFilePermissions]))
 
 (defn ch "The one-character String of code point n." [n] (str (char n)))
 
@@ -47,9 +48,6 @@
     (reify token/TokenSource
       (-token [_] (let [t (first @left)] (when (next @left) (swap! left next)) t))
       (-invalidate [_ _] false))))
-
-(defn temp-dir ^File []
-  (.toFile (Files/createTempDirectory "anthropic-test" (make-array FileAttribute 0))))
 
 (defn profile-file
   "The default profile's file below dir, sub \"configs\" or \"credentials\"."

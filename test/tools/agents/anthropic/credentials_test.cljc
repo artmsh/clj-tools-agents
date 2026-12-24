@@ -6,6 +6,7 @@
             [clojure.string :as str]
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.credentials :as creds]
+            [tools.agents.temp-files :as temp]
             [tools.agents.token :as token]
             [tools.agents.test-support :refer [start-server!]]))
 
@@ -32,16 +33,13 @@
 (defn- env-fn [m] (fn [k] (get m k)))
 
 (defn- temp-file [content]
-  (let [f (java.io.File/createTempFile "wif-token" ".jwt")]
-    (.deleteOnExit f)
-    (spit f content)
-    f))
+  (doto (temp/temp-file "wif-token" ".jwt") (spit content)))
 
 (defn empty-home
   "A fresh empty directory standing in for user.home, so the profile steps of
    the chain never look at the real ~/.config/anthropic."
   []
-  (str (java.nio.file.Files/createTempDirectory "anthropic-home" (make-array java.nio.file.attribute.FileAttribute 0))))
+  (str (temp/temp-dir "home")))
 
 (defn- thrown [f]
   (try (f) nil (catch Exception e e)))
