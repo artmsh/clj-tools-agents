@@ -274,9 +274,9 @@ It returns a `tools.agents.token` source; pass it as `:credential-source`:
 |---|---|---|
 | config | `workload_identity={identity_provider_id, service_account_id, provider: {token_type, get_token}, refresh_buffer_seconds?}` (`_workload.py:26-43`), mutually exclusive with `api_key` (`_client.py:235-236`) | same keys, kebab-case; with `:api-key` → `invalid-credentials` |
 | env vars | none | none |
-| exchange | `POST https://auth.openai.com/oauth/token` (fixed, not `base_url`), JSON `{grant_type: urn:ietf:params:oauth:grant-type:token-exchange, subject_token, subject_token_type, identity_provider_id, service_account_id}`, 10 s timeout, no redirects (`_workload.py:355-380`) | same; `:token-exchange-url` overrides the URL (the SDK's `WorkloadIdentityAuth(token_exchange_url=)`); one with user information is `invalid-credentials` |
+| exchange | `POST https://auth.openai.com/oauth/token` (fixed, not `base_url`), JSON `{grant_type: urn:ietf:params:oauth:grant-type:token-exchange, subject_token, subject_token_type, identity_provider_id, service_account_id}`, 10 s timeout, no redirects (`_workload.py:355-380`) | same; `:token-exchange-url` overrides the URL (the SDK's `WorkloadIdentityAuth(token_exchange_url=)`). **Divergence:** it has to be https, or http to a loopback host, and without user information, else `invalid-credentials`: the subject token is sent there |
 | `subject_token_type` | `jwt` → `urn:ietf:params:oauth:token-type:jwt`, `id` → `…:id_token` (`_workload.py:20-23`) | same (`:jwt`/`:id` or the strings) |
-| response | 400/401/403 → `OAuthError` (message = `error_description`); other non-2xx → `OpenAIError`; 2xx needs a non-empty string `access_token` and numeric `expires_in` (`_workload.py:283-310`) | `:tools.agents.openai/oauth-error` `{:status :error}`; `:tools.agents.openai/token-exchange-error` `{:status}`. Only a 2xx counts as a token, and `expires_in` has to be above 0 and at most 1e12 s. `error_description` is the message, with the subject token and any received token masked; nothing else of the body is in a message, `ex-data` or a cause |
+| response | 400/401/403 → `OAuthError` (message = `error_description`); other non-2xx → `OpenAIError`; 2xx needs a non-empty string `access_token` and numeric `expires_in` (`_workload.py:283-310`) | `:tools.agents.openai/oauth-error` `{:status :error}`; `:tools.agents.openai/token-exchange-error` `{:status}`. Only a 2xx counts as a token, and `expires_in` has to be above 0 and at most 1e12 s. An `access_token` that cannot be a header value (blank, a line break) is refused here, so it is never cached. `error_description` is the message, with the subject token and any received token masked; nothing else of the body is in a message, `ex-data` or a cause |
 | cache / refresh | single-flight; refresh at `expires_in - min(buffer, expires_in/2)`, buffer 1200 s (`_workload.py:227-254,325-328`) | `token-cache` with `:refresh-skew-ms` = buffer, same formula, single-flight |
 | API 401 | invalidate the token sent on every 401, retry once (`_client.py:579-589`; invalidation at `:582` precedes the `retried` check) | same: `request!` invalidates on every 401, including a second consecutive one, so the next call exchanges again; retries once outside `:max-retries` |
 | exchange retries | runs inside the API request's retry loop: a non-`OpenAIError` (transport failure, timeout, raw provider exception) is retried with the client's `max_retries`, then `APIConnectionError`; `OpenAIError`s are not retried (`_base_client.py:1076-1111`) | the source retries the same failures with its own `:max-retries` (default 2), then `:tools.agents.openai/api-connection-error`; typed errors are not retried |
@@ -293,6 +293,11 @@ Divergences:
   with `:max-retries 0` still retries a failed exchange unless the source
   also gets `:max-retries 0`; in the SDK that is one knob.
 - X.509 (mTLS) workload identity (`auth/_x509.py`) is not ported.
+
+An interrupted exchange loses nothing: nothing is stored on disk, and every
+exchange, a retry too, asks the provider's `:get-token` for its subject token.
+The next caller exchanges again. A provider of your own whose tokens can be
+used once has to return a new one on each call.
 
 Not verified against the live `auth.openai.com`; tests use a local mock.
 
@@ -432,7 +437,7 @@ Non-status error types:
 | missing credentials (client construction or a hand-built client map) | `:tools.agents.openai/missing-credentials` |
 | `:credential-source` not a `TokenSource`, or combined with `:api-key`; a key or token that cannot be a header value, or a source that returned none (the value is never shown); an `authorization` header of your own that cannot be sent; invalid `workload-identity-source` options | `:tools.agents.openai/invalid-credentials` |
 | workload identity token exchange: HTTP 400/401/403 (`OAuthError`; `ex-data` `{:type :status :error}`) | `:tools.agents.openai/oauth-error` |
-| workload identity token exchange: other non-2xx, malformed 2xx body, empty subject token, `expires_in` ≤ 0 or above 1e12 (`ex-data` `{:type :status}`, never a token) | `:tools.agents.openai/token-exchange-error` |
+| workload identity token exchange: other non-2xx, malformed 2xx body, an `access_token` no header can carry, empty subject token, `expires_in` ≤ 0 or above 1e12 (`ex-data` `{:type :status}`, never a token) | `:tools.agents.openai/token-exchange-error` |
 | built-in subject token provider failed (k8s file, Azure IMDS, GCP metadata; `SubjectTokenProviderError`) | `:tools.agents.openai/subject-token-provider-error` |
 | a callable `:api-key` returned a non-string or blank value (value never included) | `:tools.agents.openai/invalid-api-key` |
 | `:http` is not a fn; `:json` is not a `{:read :write}` codec map; `:base-url` is blank, no String or has user information; `:organization` or `:project` cannot be a header value; `:max-retries` is NaN, infinite or beyond a long (at construction, and for the last three after `assoc` too; `:option` in `ex-data`); a `:base-url` that is no absolute http(s) URL, or a bad timeout given to `request!` (when the request is built) | `:tools.agents.openai/invalid-options` |

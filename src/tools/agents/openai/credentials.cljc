@@ -254,6 +254,9 @@
             expires-in   (get data "expires_in")]
         (when-not (and (string? access-token) (seq access-token))
           (exchange-error! "token exchange response did not include a valid access_token" {:status status}))
+        ;; Refused here and not by the client, so that it is never cached.
+        (when-let [problem (validate/credential-problem access-token)]
+          (exchange-error! (str "token exchange response has an access_token that " problem) {:status status}))
         (when-not (and (number? expires-in) (< (- max-seconds) expires-in max-seconds))
           (exchange-error! "token exchange response did not include a valid expires_in" {:status status}))
         {:access-token access-token :expires-in expires-in})
@@ -352,7 +355,10 @@
                               every exchange.
      :refresh-buffer-seconds  refresh this long before expiry, capped at half
                               the token's lifetime; default 1200
-     :token-exchange-url      default `default-token-exchange-url`
+     :token-exchange-url      default `default-token-exchange-url`. The
+                              subject token goes there: https, or http to a
+                              loopback host, without user information;
+                              anything else is refused here
      :max-retries             retries of an exchange that got no response
                               (transport failure/timeout), default 2
      :now-ms                  clock (fn [] epoch-ms), for tests
@@ -369,7 +375,9 @@
                                                       with any token in it masked,
                                                       ex-data {:status :error}
      :tools.agents.openai/token-exchange-error        other non-2xx (not retried),
-                                                      malformed 2xx body, empty
+                                                      malformed 2xx body, an
+                                                      access_token no header can
+                                                      carry (not cached), empty
                                                       subject token
      :tools.agents.openai/subject-token-provider-error  a built-in provider failed
      :tools.agents.openai/api-connection-error        no exchange response after
@@ -397,7 +405,7 @@
       (invalid-options! ":refresh-buffer-seconds must be a non-negative number, at most 1e12"))
     (when-not (non-blank-string? token-exchange-url)
       (invalid-options! ":token-exchange-url must be a non-blank String"))
-    (when-let [problem (validate/userinfo-problem token-exchange-url)]
+    (when-let [problem (validate/secure-url-problem token-exchange-url)]
       (invalid-options! (str ":token-exchange-url " problem)))
     (when-not (and (integer? max-retries) (>= max-retries 0))
       (invalid-options! ":max-retries must be a non-negative integer"))
