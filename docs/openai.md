@@ -446,7 +446,7 @@ Non-status error types:
 | while reducing a stream: the connection fails mid-body | `:tools.agents.openai/api-connection-error` |
 | request rejected before any I/O (bad `:as`; files/images: missing/unsupported file or required field; a model, file, batch, agent, session or other id that is empty, `.`, `..` or no String — the SDK's `ValueError`; batches: a request that is no map or has a bad `custom_id` in `batch-input-jsonl`, named by its position, no result file id in `batches-results`), or one that cannot be built: a header (`:header` is its name; the value is not shown), the path, the method or the content type of a part. Never retried | `:tools.agents.openai/invalid-request` |
 | `files-wait-for-processing` gave up after `:max-wait-ms` (the SDK's `RuntimeError`; not an HTTP timeout; never retried) | `:tools.agents.openai/wait-timeout` |
-| response has no `"output"` / `"choices"` array, or an empty `"choices"`; a batch result line without a string `custom_id`, or a repeated one; malformed base64 in an embedding or image; a file, batch or turn list of the wrong shape; a negative, fractional or, for a chat tool call, missing index in a stream | `:tools.agents.openai/invalid-response` |
+| a resource function got JSON that is no object (with `:status`, `:body`, `:headers`); response has no `"output"` / `"choices"` array, or an empty `"choices"`; a batch result line without a string `custom_id`, or a repeated one; malformed base64 in an embedding or image; a file, batch or turn list of the wrong shape; a negative, fractional or, for a chat tool call, missing index in a stream | `:tools.agents.openai/invalid-response` |
 | structurally wrong content (non-array `"content"`, non-string `"text"`, non-string non-null `"content"`) | `:tools.agents.openai/invalid-content-shape` |
 | webhook: bad timestamp format, timestamp outside tolerance, or no matching signature (`InvalidWebhookSignatureError`) | `:tools.agents.openai/invalid-webhook-signature-error` |
 | webhook: `webhook-id` / `webhook-timestamp` / `webhook-signature` header absent (`:header` in ex-data) | `:tools.agents.openai/missing-webhook-header` |
@@ -723,6 +723,7 @@ public function, so there is exactly one copy of the retry loop:
                :body    {...}           ;; JSON value, encoded once; or
                ;; :multipart [{:name :content :filename :content-type}]
                :headers {"openai-beta" "agents=v1"}  ;; merged over defaults
+               :object? true            ;; other JSON is invalid-response; default false
                :as      :json})         ;; :json (default) | :string | :bytes | :stream
 ```
 
@@ -736,6 +737,10 @@ public function, so there is exactly one copy of the retry loop:
   `json-parse-error` on an empty body, agents returned `nil`). `:string`
   returns the raw text and `:bytes` the raw `byte[]` (file and artifact
   content). Error bodies in `ex-data` are always Strings.
+- `request!` returns any JSON it decoded. The resource functions promise an
+  object and set `:object? true`: a 2xx body that is other JSON (`[]`, `null`)
+  is `invalid-response`, with `:status`, `:body` and `:headers`, not retried.
+  Only `sessions-events-create`, whose answer has no documented shape, does not.
 - Errors, retries and `:retries-taken` are exactly as described in Retries
   and the error table. The `fn-name` argument labels messages: a bare name gets
   the `tools.agents.openai/` prefix, a qualified name
@@ -749,7 +754,7 @@ public function, so there is exactly one copy of the retry loop:
   `tools.agents.openai.agents/sessions-events-stream`).
 - A `stream` true body field or multipart part throws `streaming-unsupported`
   before any I/O, except with `:as :stream`.
-- `post-json!` stays public as `(request! client fn-name {:path path :body request})`.
+- `post-json!` stays public as `(request! client fn-name {:path path :body request :object? true})`.
 - **401:** for a `:credential-source` client the loop invalidates the token
   the failed attempt sent and retries once outside `:max-retries`; a second
   401 invalidates again (`_client.py:582`) and throws. A static or callable `:api-key` 401 is never retried (a

@@ -162,15 +162,18 @@
 
    opts (optional): :query (params map), :as (`request!`'s :json/:string/
    :bytes), :headers (extra ones; an openai-beta is joined with
-   the flag this API needs, see `tools.agents.openai/merge-headers`)."
+   the flag this API needs, see `tools.agents.openai/merge-headers`),
+   :object? (default true: JSON that is no object is
+   :tools.agents.openai/invalid-response)."
   ([client fn-name method path body-value]
    (send-request! client fn-name method path body-value nil))
-  ([client fn-name method path body-value {:keys [query as headers]}]
+  ([client fn-name method path body-value {:keys [query as headers object?] :or {object? true}}]
    (when (map? body-value) (reject-streaming! fn-name body-value))
    (oai/request! client (str "tools.agents.openai.agents/" fn-name)
                  (cond-> {:method  method
                           :path    path
                           :body    body-value
+                          :object? object?
                           :headers (oai/merge-headers {"openai-beta" beta-header} headers)}
                    query (assoc :query query)
                    as    (assoc :as as)))))
@@ -339,10 +342,11 @@
    `request` is `{\"events\" [...]}`; see `send-message`, `cancel-turn` and
    `send-tool-result` for the three event shapes OpenAI's docs show
    (`agent.session.input.message` / `.cancel` / `.tool_result`) — reach for
-   this directly only for a shape those helpers don't cover."
+   this directly only for a shape those helpers don't cover. The answer's
+   shape is not documented, so whatever it holds is returned, decoded."
   [client session-id request]
   (send-request! client "sessions-events-create" :post
-                 (str "/agents/sessions/" (id-segment "sessions-events-create" "session-id" session-id) "/events") request))
+                 (str "/agents/sessions/" (id-segment "sessions-events-create" "session-id" session-id) "/events") request {:object? false}))
 
 (defn send-message
   "Send a follow-up `text` message to `session-id` — an

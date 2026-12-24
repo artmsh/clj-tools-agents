@@ -796,11 +796,20 @@
           [:invalid-request (str/replace-first (ex-message e) #"^tools\.agents\.http/[^:]*: " "") (when header {:header header})])]
     (ex-info (str label ": " msg) (merge {:type (keyword "tools.agents.openai" (name type))} extra))))
 
-(defn- decode-success [codec as body]
-  (case as
-    :json   (when (seq body) ((:read codec) body))
-    :string body
-    :bytes  body))
+(defn- decode-success
+  "What `request!` returns for a 2xx response that is no stream."
+  [codec label as object? retries-taken {:keys [status headers body]}]
+  (if (= as :json)
+    (when (seq body)
+      (let [value ((:read codec) body)]
+        (when (and object? (not (map? value)))
+          (let [rid (header-value headers "x-request-id")]
+            (throw (ex-info (str label ": the response body is JSON, but not an object")
+                            (cond-> {:type :tools.agents.openai/invalid-response :status status :body body
+                                     :headers headers :retries-taken retries-taken}
+                              rid (assoc :request-id rid))))))
+        value))
+    body))
 
 (defn- out-of-time
   "The deadline `poll-until` put on the client has passed. Never leaves
@@ -859,6 +868,10 @@
                  :stream (return the whole 2xx response {:status :headers
                  :body InputStream}; the caller owns and must close the body;
                  a non-2xx body is read, within :timeout-ms, and closed here)
+     :object?    true when the caller needs a JSON object: with :as :json, a
+                 2xx body that is other JSON throws
+                 :tools.agents.openai/invalid-response. By default whatever
+                 was decoded is returned. An empty body is nil either way
      :timeout-ms / :connect-timeout-ms
                  per-request override of the client's values (nil disables)
                  a distinct :connect-timeout-ms selects a cached shared
@@ -888,7 +901,7 @@
    :max-retries and without backoff; a second 401 throws. A static :api-key
    401 is never retried."
   ([client req] (request! client "request!" req))
-  ([client fn-name {:keys [method path query body multipart headers as]
+  ([client fn-name {:keys [method path query body multipart headers as object?]
                     :or   {method :post as :json}
                     :as   req}]
    (let [label (fn-label fn-name)]
@@ -949,7 +962,7 @@
                                                     error))
                                     (let [{:keys [status] resp-body :body} response]
                                       (if (and status (>= status 200) (< status 300))
-                                        (if (= as :stream) response (decode-success codec as resp-body))
+                                        (if (= as :stream) response (decode-success codec label as object? retries-taken response))
                                         (throw (status-error codec label (assoc response :body (body->string resp-body))
                                                              {:retries-taken retries-taken}))))))})))))
 
@@ -989,12 +1002,13 @@
                                 (if (time-up?) (throw (timed-out answer)) (recur answer))))))))
 
 (defn post-json!
-  "POST a JSON request map to path and decode the JSON response: a thin
-   wrapper over `request!`, kept public for sibling namespaces
-   (tools.agents.openai.embeddings, tools.agents.openai.realtime). Same
-   retries, error typing and ex-data as `request!`."
+  "POST a JSON request map to path and decode the JSON object of the
+   response (`:object? true`): a thin wrapper over `request!`, kept public
+   for sibling namespaces (tools.agents.openai.embeddings,
+   tools.agents.openai.realtime). Same retries, error typing and ex-data as
+   `request!`."
   [client fn-name path request]
-  (request! client fn-name {:method :post :path path :body request}))
+  (request! client fn-name {:method :post :path path :body request :object? true}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — resource methods
@@ -1089,7 +1103,7 @@
    base-url carries /v1, so against a router base such as
    `https://router.example/v1` this is `https://router.example/v1/models`."
   [client]
-  (request! client "models-list" {:method :get :path "/models"}))
+  (request! client "models-list" {:method :get :path "/models" :object? true}))
 
 (defn models-retrieve
   "GET {base-url}/models/{model} — the analogue of
@@ -1097,7 +1111,7 @@
    throws :tools.agents.openai/not-found-error; an empty one
    :tools.agents.openai/invalid-request before any I/O."
   [client model]
-  (request! client "models-retrieve" {:method :get :path (model-path "models-retrieve" model)}))
+  (request! client "models-retrieve" {:method :get :path (model-path "models-retrieve" model) :object? true}))
 
 (defn models-delete
   "DELETE {base-url}/models/{model} — the analogue of
@@ -1105,7 +1119,7 @@
    role in the model's organization. Returns
    {\"id\" model \"object\" \"model\" \"deleted\" true}."
   [client model]
-  (request! client "models-delete" {:method :delete :path (model-path "models-delete" model)}))
+  (request! client "models-delete" {:method :delete :path (model-path "models-delete" model) :object? true}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — streaming
