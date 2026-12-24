@@ -213,6 +213,15 @@
                           {:type :tools.agents.openai/invalid-api-key})))))
     (-invalidate [_ _] false)))
 
+(defn- checked-credential-source
+  "src when it is a TokenSource, else throws. Its class is named, never src
+   itself: it may be a key given under the wrong option."
+  [label src]
+  (when-not (token/token-source? src)
+    (throw (ex-info (str label ": :credential-source must satisfy tools.agents.token/TokenSource, got: " (type src))
+                    {:type :tools.agents.openai/invalid-credentials})))
+  src)
+
 (defn- resolve-client-credentials
   "The full credential chain `client` uses: an explicit :credential-source,
    else a zero-arg :api-key fn (wrapped by `api-key-fn-source`), else
@@ -225,11 +234,7 @@
   [opts getenv-fn]
   (cond
     (contains? opts :credential-source)
-    (let [src (:credential-source opts)]
-      (when-not (token/token-source? src)
-        (throw (ex-info (str "tools.agents.openai/client: :credential-source must satisfy "
-                             "tools.agents.token/TokenSource, got: " (type src))
-                        {:type :tools.agents.openai/invalid-credentials})))
+    (let [src (checked-credential-source "tools.agents.openai/client" (:credential-source opts))]
       (when (some? (:api-key opts))
         (throw (ex-info "tools.agents.openai/client: pass either :api-key or :credential-source, not both"
                         {:type :tools.agents.openai/invalid-credentials})))
@@ -261,6 +266,15 @@
   (when-not (or (nil? v) (and (string? v) (str/blank? v)))
     (when-let [problem (validate/header-value-problem v)] (invalid-option! label k problem))
     v))
+
+(defn checked-secret
+  "The webhook secret given under option k, nil when none is (nil or blank).
+   One that is not a String throws :tools.agents.openai/invalid-options,
+   without showing it. Public (not ^:private) for
+   tools.agents.openai.webhooks only."
+  [label k s]
+  (when-not (or (nil? s) (string? s)) (invalid-option! label k "is not a string"))
+  (when-not (str/blank? s) s))
 
 (defn- resolve-max-retries
   "Retries after the first attempt: a negative number is 0, a fraction is
@@ -327,7 +341,9 @@
                    here, since the client record is associative.
      :webhook-secret  secret for tools.agents.openai.webhooks verification
                    (falls back to OPENAI_WEBHOOK_SECRET; key absent when
-                   unset or blank). An explicit `:secret` passed to verify-signature /
+                   unset or blank). One that is not a String throws
+                   {:type :tools.agents.openai/invalid-options}, here or,
+                   after `assoc`, when it is used. An explicit `:secret` passed to verify-signature /
                    unwrap still wins.
      :timeout-ms   request deadline in ms, default 600000 (openai-python's
                    `DEFAULT_TIMEOUT` 600 s); nil disables it. Covers the whole
@@ -382,7 +398,7 @@
          pick  (fn [k env-name] (if (some? (get opts k)) (get opts k) (env-value getenv env-name)))
          org   (checked-header-option label :organization (pick :organization "OPENAI_ORG_ID"))
          proj  (checked-header-option label :project (pick :project "OPENAI_PROJECT_ID"))
-         whsec (or (let [s (:webhook-secret opts)] (when-not (str/blank? s) s)) (env-value getenv "OPENAI_WEBHOOK_SECRET"))]
+         whsec (or (checked-secret label :webhook-secret (:webhook-secret opts)) (env-value getenv "OPENAI_WEBHOOK_SECRET"))]
      (map->OpenAIClient
       (cond-> (merge {:base-url    (checked-base-url label (or (pick :base-url "OPENAI_BASE_URL") default-base-url))
                       :max-retries (resolve-max-retries label (:max-retries opts))}
@@ -670,7 +686,7 @@
   (let [src (:credential-source client)
         k   (:api-key client)]
     (cond
-      src       (checked-credential label "the token of the :credential-source" (token/token! src))
+      src       (checked-credential label "the token of the :credential-source" (token/token! (checked-credential-source label src)))
       ;; `(assoc client :api-key f)`: same per-attempt call and validation
       ;; as a fn passed to `client`.
       (fn? k)   (checked-credential label "the value of the :api-key fn" (token/token! (api-key-fn-source k)))
