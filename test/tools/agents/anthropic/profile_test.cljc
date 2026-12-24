@@ -548,7 +548,7 @@
     (chmod! (file home "secrets" "anthropic.json") "rw-------")
     (is (= "from-override"
            (token/token! (:credential-source (creds/profile-source {:profile "p" :config-dir dir :home home
-                                                                    :getenv (env-fn {})})))))))
+                                                                    :base-url "http://127.0.0.1:1" :getenv (env-fn {})})))))))
 
 ;; ---------------------------------------------------------------------------
 ;; oidc_federation profile (WIF in a profile) with its disk cache
@@ -620,6 +620,8 @@
         tok (fn [config env]
               (write-config! dir "fed" config)
               (thrown #(token/token! (:credential-source (creds/profile-source {:profile "fed" :config-dir dir
+                                                                                ;; Never the real host, should no error come.
+                                                                                :base-url "http://127.0.0.1:1"
                                                                                 :getenv (env-fn env)})))))]
     (let [e (tok {"authentication" {"type" "oidc_federation"} "organization_id" "o"} {})]
       (is (= :tools.agents.anthropic.error/token-exchange (:type (ex-data e))))

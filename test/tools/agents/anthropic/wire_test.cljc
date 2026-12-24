@@ -390,6 +390,27 @@
           (str op " " (pr-str change)))
       (is (not (leaks? error "PWSECRET"))))))
 
+(deftest transport-and-codec-changed-by-assoc-are-checked-at-each-request ; ANT-40, R113
+  (doseq [[option bad] {:http [nil 5 "PWSECRET" :kw {} {:url "PWSECRET"}]
+                        :json [nil {} "PWSECRET" {:read identity} {:read "PWSECRET" :write identity}]}
+          value    bad
+          [op call] (assoc message-calls
+                           "count-tokens" #(a/count-tokens % {})
+                           "request!" #(a/request! % "t" {:path "/v1/x"})
+                           "vaults-retrieve" #(ma/vaults-retrieve % "v")
+                           "sessions-events-stream" #(ma/sessions-events-stream % "s")
+                           "wait-for-idle-status" #(ma/wait-for-idle-status % "s" 300)
+                           "batches-results" #(batches/batches-results % "b"))]
+    (let [fetched (atom 0)
+          source  (reify token/TokenSource (-token [_] (swap! fetched inc) "t") (-invalidate [_ _] false))
+          {:keys [error requests slept]}
+          ;; Loopback: without :http the built-in transport would be used.
+          (run [(json-reply {})] {:api-key nil :credential-source source :base-url "http://127.0.0.1:1"} #(call (assoc % option value)))]
+      (is (= [:tools.agents.anthropic.error/invalid-options option [] [] 0]
+             [(err-type error) (:option (ex-data error)) requests slept @fetched])
+          (str op " " option " " (pr-str value)))
+      (is (not (leaks? error "PWSECRET"))))))
+
 (deftest token-is-taken-from-a-2xx-answer-only ; C8, R85
   (doseq [status [nil 100 199 300 302 304 399]
           config [(oidc-config) oauth-config]]
