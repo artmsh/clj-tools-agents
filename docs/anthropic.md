@@ -129,7 +129,9 @@ static env credential shadows configured WIF: this library has no logger.
   A blank one, or one with user information (`user:password@`), throws
   `invalid-options`, without showing it. The base URL, the credential,
   `:max-retries`, `:http` and `:json` are checked again at each request, before
-  anything is sent, for a client changed with `assoc`.
+  anything is sent, for a client changed with `assoc`. nil as `:http` or
+  `:json` there means the built-in one; in the options of `client` it is
+  refused.
 - `:betas` — a seq of beta-feature flag strings (e.g.
   `["advanced-tool-use-2025-11-20"]` for Programmatic Tool Calling), sent as
   a comma-joined `anthropic-beta` header. Analogous to the Python SDK's

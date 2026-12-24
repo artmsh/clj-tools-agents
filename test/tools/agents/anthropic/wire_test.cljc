@@ -390,17 +390,20 @@
           (str op " " (pr-str change)))
       (is (not (leaks? error "PWSECRET"))))))
 
+(def ^:private every-way-to-send
+  (assoc message-calls
+         "count-tokens" #(a/count-tokens % {})
+         "request!" #(a/request! % "t" {:path "/v1/x"})
+         "vaults-retrieve" #(ma/vaults-retrieve % "v")
+         "sessions-events-stream" #(ma/sessions-events-stream % "s")
+         "wait-for-idle-status" #(ma/wait-for-idle-status % "s" 300)
+         "batches-results" #(batches/batches-results % "b")))
+
 (deftest transport-and-codec-changed-by-assoc-are-checked-at-each-request ; ANT-40, R113
-  (doseq [[option bad] {:http [nil 5 "PWSECRET" :kw {} {:url "PWSECRET"}]
-                        :json [nil {} "PWSECRET" {:read identity} {:read "PWSECRET" :write identity}]}
+  (doseq [[option bad] {:http [5 false "PWSECRET" :kw {} {:url "PWSECRET"}]
+                        :json [{} false "PWSECRET" {:read identity} {:read "PWSECRET" :write identity}]}
           value    bad
-          [op call] (assoc message-calls
-                           "count-tokens" #(a/count-tokens % {})
-                           "request!" #(a/request! % "t" {:path "/v1/x"})
-                           "vaults-retrieve" #(ma/vaults-retrieve % "v")
-                           "sessions-events-stream" #(ma/sessions-events-stream % "s")
-                           "wait-for-idle-status" #(ma/wait-for-idle-status % "s" 300)
-                           "batches-results" #(batches/batches-results % "b"))]
+          [op call] every-way-to-send]
     (let [fetched (atom 0)
           source  (reify token/TokenSource (-token [_] (swap! fetched inc) "t") (-invalidate [_ _] false))
           {:keys [error requests slept]}
@@ -410,6 +413,14 @@
              [(err-type error) (:option (ex-data error)) requests slept @fetched])
           (str op " " option " " (pr-str value)))
       (is (not (leaks? error "PWSECRET"))))))
+
+(deftest nil-transport-or-codec-on-a-client-is-the-built-in-one ; ANT-40, R116
+  (doseq [[op call] every-way-to-send]
+    ;; Nothing listens there: the built-in transport tried.
+    (let [{:keys [error requests]} (run [(json-reply {})] {:base-url "http://127.0.0.1:1" :max-retries 0} #(call (assoc % :http nil)))]
+      (is (= [:tools.agents.anthropic.error/api-connection []] [(err-type error) requests]) (str op " " error)))
+    (let [{:keys [error requests]} (run [(json-reply {"status" "idle"})] {} #(call (assoc % :json nil)))]
+      (is (= [nil 1] [error (count requests)]) op))))
 
 (deftest token-is-taken-from-a-2xx-answer-only ; C8, R85
   (doseq [status [nil 100 199 300 302 304 399]
