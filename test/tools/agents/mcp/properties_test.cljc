@@ -4,7 +4,7 @@
    templates against a matcher that tries every split, the same answer over
    every transport, input rounds, capabilities, and the order of a stream."
   (:require [clojure.string :as str]
-            [clojure.test :refer [deftest]]
+            [clojure.test :refer [deftest is]]
             [tools.agents.mcp :as mcp]
             [tools.agents.mcp.client :as client]
             [tools.agents.mcp.http :as http]
@@ -38,6 +38,41 @@
 
 (deftest a-value-goes-through-a-header-and-back
   (sim/check! "mcp, header values" {:gen header-case :check check-header :smaller sim/smaller :n 1000}))
+
+(defn- strict-text
+  "The text whose UTF-8 bytes s is the Base64 of, or nil. The JDK's decoder
+   puts a replacement character for bytes that are no UTF-8."
+  [^String s]
+  (when-let [bytes (try (.decode (java.util.Base64/getDecoder) s) (catch IllegalArgumentException _ nil))]
+    (let [text (String. ^bytes bytes "UTF-8")]
+      (when (= (seq bytes) (seq (.getBytes text "UTF-8"))) text))))
+
+(deftest a-header-value-that-is-no-base64-of-utf-8-is-refused
+  (sim/check! "mcp, damaged base64"
+              {:gen     (fn [r]
+                          (let [bytes (byte-array (map unchecked-byte (many r 0 4 #(pick r [0x61 0x2f 0xc0 0xaf 0xc3 0xa9 0xe2 0x82 0xac 0xed 0xa0 0x80 0xf0 0x9f 0xff]))))
+                                s     (.encodeToString (java.util.Base64/getEncoder) bytes)
+                                at    (.nextInt ^java.util.Random r (inc (count s)))]
+                            (str (subs s 0 at) (pick r ["" "" "" "=" "A" "*"]) (subs s at))))
+               :check   (fn [s]
+                          (let [want (strict-text s)
+                                got  (try (http/base64-decode s) (catch Throwable e (err-type e)))]
+                            (cover! (if want :text :refused))
+                            (when-not (= (or want :tools.agents.mcp.error/invalid-base64) got)
+                              {:class (if want :refused (if (string? got) :accepted :untyped)) :detail [want got]})))
+               :smaller sim/smaller
+               :n       500}))
+
+(deftest a-header-that-another-reader-takes-for-something-else-is-refused
+  (let [srv  (server/server {:name "s" :tools [{:name "t" :input-schema {"type" "object" "properties" {"f" {"type" "string" "x-mcp-header" "F"}}} :handler (fn [_ _] "ran")}]})
+        post (fn [value header]
+               (let [m (mcp/request 1 "tools/call" {"name" "t" "arguments" {"f" value} "_meta" (mcp/request-meta {})})]
+                 (:status (http/handle-http srv {:request-method :post :headers (assoc (http/request-headers m) "Mcp-Param-F" header) :body (mcp/write-json m)}))))]
+    (is (= 200 (post "/" "=?base64?Lw==?=")))
+    (is (= 200 (post "/" "=?base64?Lw?=")) "without its padding")
+    (is (= 400 (post "/" "=?base64?wK8=?=")) "an overlong form of /")
+    (is (= 400 (post "abc" "=?base64?YW=Jj?=")) "padding in the middle")
+    (is (= 400 (post "x" "=?base64?/w==?=")) "no UTF-8")))
 
 ;; ---------------------------------------------------------------------------
 ;; Annotations: what the client mirrors is what the server checks
