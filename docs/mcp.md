@@ -384,11 +384,13 @@ or inference layer and runs on both JVM Clojure and Babashka:
 | `object` | `[]`, `[properties]`, `[properties required]`, `[properties required opts]` |
 
 Property and required names accept strings or keywords, encoded with `name`
-without changing punctuation. Child schemas pass through verbatim, so raw
+without changing punctuation. Two keys of one map with the same name, such as
+`"a"` and `:a`, throw `:tools.agents.schema/duplicate-property` with the name in
+`:property`, since one of them would be lost. Child schemas pass through verbatim, so raw
 maps, `$ref`/composition schemas and boolean schemas compose with builders.
 Trailing opts merge verbatim **over** generated fields; use wire keys such
 as `"enum"`, `"default"`, `"minimum"`, `"maximum"`, `"title"`, `"description"`
-and `"x-*"`. There is no key translation or validation. For a typed enum,
+and `"x-*"`. There is no key translation and no other validation. For a typed enum,
 use `(schema/string {"enum" ["error" "success"]})`.
 
 Required fields are explicit: omitted or nil means no `"required"` field;

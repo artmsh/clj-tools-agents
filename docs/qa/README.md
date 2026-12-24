@@ -1,6 +1,6 @@
 # QA scenarios
 
-These files list what the library must do, one scenario per row, so that a change can be checked against the requirements and not only against the tests that happen to exist. The requirements are in [features](../features.md); a row says how to see whether one of them holds. 242 rows: [core](core.md) (shared code, Gemini, TypeSafe, fusion), [anthropic](anthropic.md), [openai](openai.md), [mcp](mcp.md).
+These files list what the library must do, one scenario per row, so that a change can be checked against the requirements and not only against the tests that happen to exist. The requirements are in [features](../features.md); a row says how to see whether one of them holds. 243 rows: [core](core.md) (shared code, Gemini, TypeSafe, fusion), [anthropic](anthropic.md), [openai](openai.md), [mcp](mcp.md).
 
 ## Columns
 
@@ -20,6 +20,10 @@ Every row holds on the JVM and on Babashka: `script/test-all.sh` runs all suites
 - New test: name it in the row only if it fails when the behaviour is broken on purpose, and shorten the "not:" list. Renamed test: rename it here.
 - A row that goes away moves to the table of merged and dropped IDs.
 - A decision between two documents, or between a document and the code: add it to the rulings, and cite it in the row.
+
+## By hand
+
+CORE-118 has no test in the gate, because its run takes three times as long as the suites. On macOS, `./script/isolation.sh [REV]` runs all suites with a clean environment and twice at once with fake values for the variables `src` names. A sandbox kills a process that connects beyond loopback or looks up a name. Listening sockets are sampled every second, so a short-lived one can be missed. Last run, 2026-12-24 at 84807e3: exit 0, equal counts in all three, 12 live tests skipped in each, no listener beyond loopback.
 
 ## Rulings
 
@@ -117,6 +121,18 @@ Decisions made where the documents, the code and the vendors' SDKs disagreed. Mi
 | R102 | stdio client: unread messages do not hold up a write, and a server that has exited ends the waiting requests soon, also when a child of it holds its stdout. |
 | R103 | MCP over HTTP: a `:send!` during or after `:close!` returns nil or throws `transport`; it never stays open. |
 | R104 | MCP over HTTP: a cancellation that fails on its connection is posted once more, then throws `transport`. |
+| R105 | OpenAI: a retry header or webhook timestamp of more than 64 characters is not read: the wait is ignored, the webhook refused. |
+| R106 | A header value holds only visible ASCII, spaces and tabs, a credential no tab either. Everything else is refused in every client, naming the header and not the value: the JDK would send `?` for U+0080 to U+00FF. |
+| R107 | Chat accumulator: a chunk whose `choices` is no array, or with a part of the wrong type, is `invalid-response`, never an untyped exception. |
+| R108 | Anthropic `retry-after`: decimal digits with an optional leading `+`, fraction and exponent. A negative value, and Java's own spellings such as `5d` or `0x1p3`, are ignored. |
+| R109 | A schema builder refuses two keys of one map with the same name, such as `"a"` and `:a`. |
+| R110 | Anthropic renderer: control characters are shown as escapes; only a line end in text content breaks the line, inside the box. |
+| R111 | What JSON reads (R71) the functions that walk data also take, on a thread with the default stack: no recursion over the depth of the data. |
+| R112 | `:query` goes before a `#fragment` of the URL, and the fragment is not sent. |
+| R113 | `:http` and `:json` are checked at each request too, in all four clients: a bad one put on a client with `assoc` is `invalid-options` before any I/O. |
+| R114 | The test runner lets no request leave the machine unless a `*_LIVE` variable is 1, also when a suite is started directly. A test on the built-in transport names a loopback base URL. |
+| R115 | MCP: a `:log!` value JSON cannot hold is the tool's own failure on stdio, and a 500 with -32603 over HTTP, where notifications are written with the response. Accepted limit. |
+| R116 | nil as `:http` or `:json` put on a client with `assoc` means the built-in one, in all four clients; in the options of the constructor it is `invalid-options`. |
 
 ## Open
 
@@ -126,7 +142,7 @@ Printing a client map shows its key. Whether it should is a design question for 
 
 The first review joined 176 rows into others and dropped 4.
 
-Added after the review: ANT-91, MCP-118.
+Added after the review: ANT-91, ANT-92, MCP-118.
 
 | Area | Merged (old → row that has it now) |
 |---|---|

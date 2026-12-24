@@ -282,7 +282,7 @@
     [(:type (ex-data e)) (count @calls) @sleeps]))
 
 (deftest an-unusable-api-key-is-refused-and-not-shown
-  (doseq [k ["SECRET\n" (str "SECRET" (char 0)) (str "SECRET" (char 0x4e2d)) 'SECRET]]
+  (doseq [k ["SECRET\n" (str "SECRET" (char 0)) (str "SECRET" (char 0x4e2d)) (str "SECRET" (char 0xe9)) "SEC\tRET" 'SECRET]]
     (testing "when the client is built, from the option or the environment"
       (doseq [f [#(ts/client {:api-key k}) #(ts/resolve-credentials {} (constantly (str k "\n")))]]
         (let [e (thrown f)]
@@ -292,13 +292,30 @@
       (is (= [:tools.agents.typesafe/invalid-credentials 0 0]
              (refused (assoc (ts/client {:api-key "k"}) :api-key k)))))))
 
+(deftest an-http-or-json-option-that-cannot-be-used-is-named
+  (doseq [[option bads] {:http ["x" {:method :get} :kw 5] :json ["x" {} {:read ts/read-json} {:read 1 :write 2} 5]}
+          bad           bads]
+    (testing (pr-str option bad)
+      (is (= {:type :tools.agents.typesafe/invalid-options :option option} (ex-data (thrown #(ts/client {:api-key "k" option bad})))))
+      (let [{:keys [http calls]} (recording-http (fn [_] (ok "{}")))
+            client (assoc (ts/client {:api-key "k" :base-url "http://127.0.0.1:1" :http http}) option bad)
+            e      (binding [ts/*sleep-fn* (fn [_] (throw (Error. "retried")))] (thrown #(ts/decide client {"model" "m"})))]
+        (is (= {:type :tools.agents.typesafe/invalid-options :option option} (ex-data e)) "after assoc")
+        (is (empty? @calls)))))
+  (testing "nil on a client is the built-in one"
+    (let [{:keys [http]} (recording-http (fn [_] (ok "{}")))]
+      (is (= {} (ts/decide (assoc (ts/client {:api-key "k" :base-url "http://127.0.0.1:1" :http http}) :json nil) {}))))))
+
 (deftest a-request-that-cannot-be-built-is-not-retried
-  (let [client (ts/client {:api-key "k"})]
+  ;; The built-in transport, so an address where nobody listens: a case that
+  ;; is not refused must not reach the provider.
+  (let [client (ts/client {:api-key "k" :base-url (base-url (closed-port))})]
     (doseq [[client opts type data]
             [[(ts/client {:api-key "k" :base-url "http://SECRET host"}) nil :tools.agents.typesafe/invalid-options {:option :base-url}]
              [(assoc client :base-url "SECRET/x") nil :tools.agents.typesafe/invalid-options {:option :base-url}]
              [(assoc client :timeout-ms ##Inf) nil :tools.agents.typesafe/invalid-options {:option :timeout-ms}]
              [client {:headers {"x-a" "SECRET\n"}} :tools.agents.typesafe/invalid-request {:header "x-a"}]
+             [client {:headers {"x-a" (str "SECRET" (char 0xe9))}} :tools.agents.typesafe/invalid-request {:header "x-a"}]
              [client {:headers {"Host" "SECRET"}} :tools.agents.typesafe/invalid-request {:header "host"}]
              [client {:headers {"Authorization" "SECRET\n"}} :tools.agents.typesafe/invalid-credentials {:header "authorization"}]]]
       (let [sleeps (atom 0)
@@ -390,6 +407,11 @@
       (is (nil? (ts/decide (ts/client {:api-key "k" :base-url "http://x" :http http}) {})))
       (is (= 1 (count @calls))))))
 
+(deftest a-non-2xx-without-a-body-is-its-status
+  (let [{:keys [http]} (recording-http (fn [_] {:status 500 :headers {} :body nil}))]
+    (is (= [:tools.agents.typesafe/internal-server-error 500]
+           ((juxt :type :status) (ex-data (thrown #(ts/decide (ts/client {:api-key "k" :base-url "http://x" :http http}) {}))))))))
+
 (deftest a-path-that-leaves-the-base-url-is-refused
   (doseq [base ["https://fake.example" "https://fake.example/"]
           path ["@evil.example/x" ".evil.example/x" ":80/x" "v1/models" "" nil 42 :v1]]
@@ -399,7 +421,7 @@
       (is (not (str/includes? (texts e) "SECRET"))))))
 
 (deftest a-bad-path-is-not-blamed-on-the-base-url
-  (let [e (thrown #(ts/request! (ts/client {:api-key "k" :base-url "http://fake.example"}) {:path "/v1/SECRET x"}))]
+  (let [e (thrown #(ts/request! (ts/client {:api-key "k" :base-url "http://127.0.0.1:1"}) {:path "/v1/SECRET x"}))]
     (is (= {:type :tools.agents.typesafe/invalid-request} (ex-data e)))
     (is (str/includes? (str (ex-message e)) ":path"))
     (is (not (str/includes? (texts e) "SECRET"))))

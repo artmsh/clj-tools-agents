@@ -115,9 +115,10 @@ once outside `:max-retries`. See README, Refreshable credentials.
   convention, matching how `tools.agents.openai` resolves `OPENAI_BASE_URL`;
   python-genai itself has no base-url env var). One with user information
   (`https://user:password@host`) is refused.
-- A key or token that cannot be a header value (a line break at its end, for
-  example) throws `invalid-credentials`, for a key when the client is built, for
-  a token before each attempt. The message never shows it.
+- A key or token that cannot be a header value (a line break at its end or a
+  letter that is not ASCII, for example) throws `invalid-credentials`, for a key
+  when the client is built, for a token before each attempt. The message never
+  shows it.
 - `:api-version` defaults to `"v1beta"` — python-genai's own default for the
   Gemini Developer API (Vertex AI mode defaults to `"v1"` instead; not
   relevant here, see the parity table's Vertex AI row).

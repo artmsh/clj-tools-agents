@@ -766,7 +766,7 @@
    the first byte only."
   [client fn-name req]
   (let [label (str "tools.agents.openai.agents/" fn-name)
-        codec (oai/client-codec client)]
+        codec (oai/client-codec client label)]
     (stream/open-event-stream
      {:request       (assoc req :headers {"openai-beta" beta-header "accept" "text/event-stream"})
       :send!         (fn [r] (oai/request! client label r))

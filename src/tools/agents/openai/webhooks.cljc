@@ -145,5 +145,5 @@
   ([payload headers] (unwrap payload headers {}))
   ([payload headers opts]
    (verify-signature payload headers opts)
-   ((:read (oai/client-codec (:client opts)))
+   ((:read (oai/client-codec (:client opts) "tools.agents.openai.webhooks/unwrap"))
     (if (string? payload) payload (String. ^bytes payload "UTF-8")))))

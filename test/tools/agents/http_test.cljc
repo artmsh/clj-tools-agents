@@ -38,6 +38,14 @@
   (testing "nil and empty values are dropped, as in openai-python"
     (is (= [] (http/flatten-params {"after" nil "q" ""})))))
 
+(deftest a-query-may-be-as-deep-as-json
+  (doseq [[wrap end] [[(fn [v] {"a" v}) "[a]"] [vector "[]"]]]
+    (let [deep   (nth (iterate wrap 1) 999)
+          result (promise)]
+      ;; Its own thread: one with the default stack, whatever runs the tests.
+      (.start (Thread. (fn [] (deliver result (try (http/flatten-params {"q" deep :r 2}) (catch Throwable e (class e)))))))
+      (is (= [[(str "q" (apply str (repeat 999 end))) "1"] ["r" "2"]] (deref result 60000 :no-end)) end))))
+
 (deftest encode-path-segment-matches-openai-python-quoting
   (is (= "ft:gpt-4o-mini:org:custom:ckpt-step-100" (http/encode-path-segment "ft:gpt-4o-mini:org:custom:ckpt-step-100")))
   (is (= "a%2Fb%3Fc%23d%25e%20f" (http/encode-path-segment "a/b?c#d%e f")))
@@ -106,7 +114,7 @@
                                (fn [req] (swap! seen conj req) {:status 200 :body (:method req)}))]
     (try
       (doseq [m [:get :post :put :patch :delete]]
-        (let [body (when (#{:post :put :patch} m) (str "{\"m\":\"" (name m) "\"}"))
+        (let [body (when (not= :get m) (str "{\"m\":\"" (name m) "\"}"))
               resp (http/request! {:method m :url (url port "/echo") :query {"limit" 2}
                                    :headers {"x-test" "yes" :x-kw "k"} :body body})
               req  (peek @seen)]
@@ -127,6 +135,16 @@
       (http/request! {:method :get :url (url port "/q?a=1") :query {"b" ["x"]}})
       (is (= #{"a=1" "b[]=x"}
              (set (map #(java.net.URLDecoder/decode ^String % "UTF-8") (str/split (:query @seen) #"&")))))
+      (finally (stop!)))))
+
+(deftest a-query-goes-before-the-fragment-which-is-not-sent
+  (let [seen (atom nil)
+        {:keys [port stop!]} (start-server! 0 "/q" (fn [req] (reset! seen req) {:status 200 :body ""}))]
+    (try
+      (doseq [[path query sent] [["/q#f" {"b" "1"} "b=1"] ["/q?a=1#f" {"b" "1"} "a=1&b=1"] ["/q#f?x" {"b" "1"} "b=1"]
+                                 ["/q#" {"b" "1"} "b=1"] ["/q?a=1#f" nil "a=1"] ["/q#f" {"b" nil} nil]]]
+        (http/request! {:method :get :url (url port path) :query query})
+        (is (= ["/q" sent] ((juxt :path :query) @seen)) (pr-str path query)))
       (finally (stop!)))))
 
 (deftest response-headers-are-lower-cased-and-repeats-are-vectors
@@ -381,6 +399,8 @@
           [[{:headers {"Authorization" "Bearer SECRET\n"}} :header "Authorization"]
            [{:headers {:x-api-key "SECRET\r\nx: y"}} :header "x-api-key"]
            [{:headers {"X-Name" ["fine" (str "SECRET" (char 0x4e2d))]}} :header "X-Name"]
+           [{:headers {"X-Name" (str "SECRET" (char 0xe9))}} :header "X-Name"]
+           [{:headers {"X-Name" (str "SECRET" (char 0x80))}} :header "X-Name"]
            [{:headers {"bad name" "SECRET"}} :header "bad name"]
            [{:headers {"" "SECRET"}} :header ""]
            [{:headers {"Host" "SECRET"}} :header "Host"]

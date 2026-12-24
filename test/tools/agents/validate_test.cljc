@@ -6,15 +6,15 @@
 (defn- ch [n] (str (char n)))
 
 (deftest header-values
-  (doseq [good ["sk-ant-api03_abc.DEF" "Bearer x" "" " " (str "a" (ch 233)) (ch 255)]]
+  (doseq [good ["sk-ant-api03_abc.DEF" "Bearer x" "" " " "a\tb" "!~"]]
     (is (nil? (v/header-value-problem good)) (pr-str good)))
-  (doseq [bad [nil 5 :k ["a"] (StringBuilder. "a") "a\n" "\na" "a\r\nb: c" "a\tb"
-               (ch 0) (ch 1) (ch 31) (ch 127) (ch 256) (ch 20013)]]
+  (doseq [bad [nil 5 :k ["a"] (StringBuilder. "a") "a\n" "\na" "a\r\nb: c"
+               (ch 0) (ch 1) (ch 31) (ch 127) (ch 128) (ch 160) (str "a" (ch 233)) (ch 255) (ch 256) (ch 20013)]]
     (is (string? (v/header-value-problem bad)) (pr-str bad))))
 
 (deftest credentials-are-header-values-that-are-not-blank
   (is (nil? (v/credential-problem "sk-1")))
-  (doseq [bad [nil "" " " "sk\n" 5]]
+  (doseq [bad [nil "" " " "sk\n" 5 "s\tk" (str "sk" (ch 233))]]
     (is (string? (v/credential-problem bad)) (pr-str bad))))
 
 (def ^:private loopback
