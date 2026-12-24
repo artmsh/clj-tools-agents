@@ -8,7 +8,7 @@ on:
 
 jobs:
   test:
-    name: Test on every supported runtime
+    name: Lint, static checks and tests on every supported runtime
     runs-on: ubuntu-latest
 
     steps:
@@ -19,11 +19,14 @@ jobs:
         with:
           cli: latest
           bb: latest
+          # pinned: a new release can bring new warnings, and any warning fails
+          clj-kondo: 2026.12.07
 
       - name: Show runtime versions
         run: |
           clojure -Sdescribe | head -3
           bb --version
+          clj-kondo --version
 
-      - name: Suite on JVM Clojure and Babashka
-        run: ./script/test-all.sh
+      - name: Lint, static checks, suites on JVM Clojure and Babashka, gate test
+        run: ./script/check.sh

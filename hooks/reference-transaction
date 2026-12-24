@@ -1,0 +1,183 @@
+#!/bin/sh
+# The merge gate of main. git calls this for every ref update, through the stub that hooks/install puts
+# into .git/hooks; a non-zero exit in the state "prepared" stops git before a ref moves. main moves only
+# to files that passed script/check.sh, by commit, merge, fast-forward, rebase, reset, pull, push,
+# branch -f and update-ref alike, and --no-verify does not skip it. Going back to an ancestor of main is
+# always allowed.
+#
+#   reference-transaction check [REV]    the same check by hand (bb gate): a later merge is then immediate
+#
+# What is checked is the tree of the new commit, in a temporary clone, never a working tree. The checks take
+# about half a minute, so they run here, while git holds the lock on main: a move is judged by the act of
+# moving, and nobody has to know a second command. A pass is recorded under the tree, the checks
+# and the versions of the tools, and is not repeated.
+# <git dir>/gate holds passed/, the last 20 logs, and lock (one run at a time).
+#
+# main's present checks judge, and the new ones as well when they differ, so that a branch cannot get in by
+# dropping a check. A check is therefore retired, or loosened for code that needs it, in two moves of main:
+# first the change to the checks, then the rest.
+#
+# For the gate's own test: GATE_PATH replaces PATH, GATE_LIMIT is the seconds a run may take.
+main=refs/heads/main
+judges='script .clj-kondo/config.edn test/tools/agents/test_runner.clj'
+limit=${GATE_LIMIT:-600}
+
+say() { echo "gate: $*" >&2; }
+
+# Runs a command in a process group of its own, logging to a file, and ends the group when the time is over or
+# the caller is interrupted. Holds the lock meanwhile; does nothing when another run recorded the pass.
+runner='
+  my ($limit, $lock, $done, $log) = splice @ARGV, 0, 4;
+  open my $l, ">>", $lock or die "gate: $lock: $!\n";
+  unless (flock $l, 6) { print STDERR "gate: waiting for another run to end\n"; flock $l, 2 or die "gate: flock: $!\n" }
+  exit 0 if -e $done;
+  my $p = fork; die "gate: fork: $!\n" unless defined $p;
+  if (!$p) {
+    setpgrp 0, 0;
+    open STDIN, "<", "/dev/null"; open STDOUT, ">", $log or exit 126; open STDERR, ">&STDOUT";
+    exec @ARGV or exit 127;
+  }
+  my $end = sub { kill "TERM", -$p; sleep 3; kill "KILL", -$p; exit $_[0] };
+  $SIG{ALRM} = sub { $end->(124) }; $SIG{$_} = sub { $end->(130) } for qw(INT TERM HUP);
+  alarm $limit; waitpid $p, 0; my $rc = $?; alarm 0;
+  kill "KILL", -$p;
+  exit($rc & 127 ? 128 + ($rc & 127) : $rc >> 8)
+'
+
+# The files of the checks in COMMIT, with their hashes.
+# shellcheck disable=SC2086 # a list of paths
+checks_of() { git ls-tree -r --full-tree "$1" -- $judges; }
+
+# judged_by TREE NAME FROM WHOSE: true when TREE has passed the checks of FROM (a commit or tree, as a hash),
+# running them now when there is no record.
+judged_by() {
+  key=$(printf '%s\n' "$1" "$(checks_of "$3")" "$tools" | git hash-object --stdin) || return 1
+  if [ -e "$state/passed/$key" ]; then
+    say "$2 passed $4 checks before ($(cat "$state/passed/$key"))"
+    return 0
+  fi
+  log=$state/$(date +%Y%m%d-%H%M%S)-$$.log
+  say "$2: running $4 checks, about half a minute (log: $log)"
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/gate.XXXXXX") || { say "no temporary directory"; return 1; }
+  start=$(date +%s)
+  # A subshell, for its trap and because the caller's GIT_DIR and index are not the clone's.
+  (
+    trap 'rm -rf "$tmp"' EXIT
+    trap 'exit 130' INT TERM HUP
+    for v in $(env | sed -n 's/^\(GIT_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+    { git -c core.hooksPath=/dev/null clone -q --shared --no-checkout "$common" "$tmp/src" &&
+      cd "$tmp/src" && git read-tree --reset -u "$1"; } >&2 || { say "cannot export $2"; exit 125; }
+    if [ "$4" = "main's" ]; then
+      # shellcheck disable=SC2086 # a list of paths
+      rm -rf $judges
+      # shellcheck disable=SC2086
+      git ls-tree --full-tree --name-only "$3" -- $judges | while read -r path; do
+        git checkout -q "$3" -- "$path" || exit 1
+      done || { say "cannot export main's checks"; exit 125; }
+    fi
+    perl -e "$runner" "$limit" "$state/lock" "$state/passed/$key" "$log" bash script/check.sh
+  )
+  rc=$?
+  took=$(($(date +%s) - start))
+  # shellcheck disable=SC2012 # the names are dates
+  ls -t "$state"/*.log 2>/dev/null | tail -n +21 | while read -r f; do rm -f "$f"; done
+  if [ $rc = 0 ]; then
+    [ -e "$state/passed/$key" ] || date '+%Y-%m-%d %H:%M' >"$state/passed/$key" || return 1
+    say "$2 passed $4 checks in $took s"
+    return 0
+  fi
+  case $rc in
+    124) say "the checks did not end within $limit s and were stopped" ;;
+    125) return 1 ;;
+    130) say "interrupted" ;;
+  esac
+  if [ -s "$log" ]; then
+    {
+      echo "--- $log"
+      # Where a test failed, before the output of the tests after it.
+      if grep -qE '^(FAIL|ERROR) in ' "$log"; then grep -E -A 10 '^(FAIL|ERROR) in ' "$log" | head -n 60; else tail -n 40 "$log"; fi
+      grep '^FAILED ' "$log"
+      echo "---"
+    } >&2
+  fi
+  say "$2 did not pass $4 checks (exit $rc), log $log"
+  return 1
+}
+
+# passes COMMIT: true when its tree passes main's checks and its own.
+passes() {
+  tree=$(git rev-parse -q --verify "$1^{tree}") || { say "$1 is not a commit"; return 1; }
+  name=$(git rev-parse --short "$1")
+  common=$(git rev-parse --path-format=absolute --git-common-dir) && state=$common/gate && mkdir -p "$state/passed" ||
+    { say "cannot write $state"; return 1; }
+  PATH=${GATE_PATH:-$PATH:/opt/homebrew/bin:/usr/local/bin:${HOME:-}/.local/bin}
+  export PATH
+  for t in bash perl clojure java bb clj-kondo; do
+    command -v "$t" >/dev/null || { say "$t is not on PATH, so $name cannot be checked"; return 1; }
+  done
+  tools=$(clojure --version 2>&1; java -version 2>&1; bb --version 2>&1; clj-kondo --version 2>&1)
+  git cat-file -e "$tree:script/check.sh" 2>/dev/null || { say "$name has no script/check.sh to check it with"; return 1; }
+  present=$(git rev-parse -q --verify "$main^{commit}") && git cat-file -e "$present:script/check.sh" 2>/dev/null || present=
+  if [ -n "$present" ] && [ "$(checks_of "$present")" != "$(checks_of "$tree")" ]; then
+    judged_by "$tree" "$name" "$present" "main's" || return 1
+    judged_by "$tree" "$name" "$tree" "its own"
+  else
+    judged_by "$tree" "$name" "$tree" "the"
+  fi
+}
+
+case ${1:-} in
+  check) passes "${2:-HEAD}"; exit ;;
+  prepared) ;;
+  *) exit 0 ;;
+esac
+
+new='' deleted=''
+while read -r _ value ref; do
+  case $ref in
+    "$main")
+      case $value in
+        ref:*) say "REFUSED: main may not become another name for ${value#ref:}, whose moves are not checked"; exit 1 ;;
+        *[!0]*) new=$value ;;
+        *) deleted=1 ;;
+      esac ;;
+    refs/heads/[Mm][Aa][Ii][Nn])
+      say "REFUSED: on a disk that ignores case, $ref is main's file"
+      exit 1 ;;
+  esac
+done
+parent=$(ps -o args= -p "$PPID" 2>/dev/null)
+# git pack-refs (gc runs it too) writes main to packed-refs and then deletes its loose file, which arrives here as
+# a deletion. A real one, or a branch renamed onto main, puts the name back past this hook.
+if [ -n "$deleted" ]; then
+  case $parent in *pack-refs*) ;; *)
+    say "REFUSED: main is not deleted or renamed, and no branch is renamed onto it: what comes back under the name is not checked"
+    exit 1 ;;
+  esac
+fi
+[ -n "$new" ] || exit 0
+
+# git passes zeros as the old value of an unconditional update, so the present one is read here.
+old=$(git rev-parse -q --verify "$main") || old=
+if [ -n "$old" ]; then
+  [ "$old" != "$new" ] || exit 0
+  ! git merge-base --is-ancestor "$new" "$old" || exit 0
+fi
+passes "$new" && exit 0
+
+short=$(git rev-parse --short "$new")
+say "REFUSED: main stays at $([ -z "$old" ] || git rev-parse --short "$old"), $short was not let in"
+dir=$(git rev-parse --git-dir)
+if [ -d "$dir/rebase-merge" ] || [ -d "$dir/rebase-apply" ]; then
+  say "'git rebase --abort' puts the files back"
+elif [ -e "$dir/MERGE_HEAD" ]; then
+  say "'git merge --abort' puts the files back"
+else
+  if printf '%s\n' "$parent" | grep -qE '^[^ ]*git( -c [^ ]+| -C [^ ]+| -[^ ]+)* commit( |$)'; then
+    say "the changes are still staged"
+  else
+    say "after a merge, fast-forward, pull or reset the working tree already has the refused files; put them back with"
+    say "  git read-tree -m -u $short HEAD"
+  fi
+fi
+exit 1

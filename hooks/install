@@ -1,0 +1,39 @@
+#!/bin/sh
+# Puts the merge gate in place for this clone: hooks/install [--check]   (bb install-gate [--check])
+#
+# A stub goes into the repository's shared hooks directory, so it holds for every worktree, whatever is checked out
+# there, and for a push into the repository. It runs main's own hooks/reference-transaction, so a branch
+# cannot change the rules it is judged by before it is merged. While main has none, because it is not merged yet
+# or was rolled back, the copy made here is used: the gate is never quietly absent.
+# --check changes nothing and exits 1 unless exactly this stub is in force.
+# Off again: rm "$(git rev-parse --git-common-dir)"/hooks/{reference-transaction,merge-gate}
+set -eu
+cd "$(dirname "$0")/.."
+path=$(git config --get core.hooksPath || :)
+if [ -n "$path" ]; then
+  echo "hooks/install: core.hooksPath is $path, so .git/hooks is not used: the merge gate is not in place" >&2
+  exit 1
+fi
+hook=$(git rev-parse --path-format=absolute --git-common-dir)/hooks/reference-transaction
+copy=$(dirname "$hook")/merge-gate
+stub='#!/bin/sh
+# Installed by hooks/install of this repository: runs main'"'"'s own hooks/reference-transaction.
+gate=$(git cat-file blob refs/heads/main:hooks/reference-transaction 2>/dev/null) || gate=$(cat "$(dirname "$0")/merge-gate") || exit 1
+exec /bin/sh -c "$gate" reference-transaction "$@"'
+if [ -x "$hook" ] && [ "$(cat "$hook")" = "$stub" ] && [ -s "$copy" ]; then
+  echo "the merge gate is in place: $hook"
+  exit 0
+fi
+if [ "${1:-}" = --check ]; then
+  echo "the merge gate is not in place; run hooks/install" >&2
+  exit 1
+fi
+if [ -e "$hook" ] && ! grep -q 'Installed by hooks/install' "$hook"; then
+  echo "hooks/install: $hook is another hook, which is left alone; the merge gate is not in place" >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$hook")"
+cp hooks/reference-transaction "$copy"
+printf '%s\n' "$stub" >"$hook"
+chmod 755 "$hook"
+echo "the merge gate is in place: $hook"

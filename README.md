@@ -307,25 +307,67 @@ list.
 ## Testing
 
 ```
-./script/test-all.sh
+./script/check.sh          # everything main is gated by, about 35 s; also: bb check
+./script/check.sh lint     # one or more of the stages lint, static, test, gate
+./script/test-all.sh       # the suites alone, on both runtimes
 ```
 
-Runs all seven suites (core + anthropic + openai + gemini + mcp + fusion +
-typesafe) on JVM Clojure (`clojure -M:test-core` / `-M:test-anthropic` /
-`-M:test-openai` / `-M:test-gemini` / `-M:test-mcp` / `-M:test-fusion` /
-`-M:test-typesafe`) and Babashka (`bb test`), and fails
-loudly if either runtime is red for any suite. Hermetic — mock servers and
-in-process loopbacks only, no outbound network. Independent of the shell's
-environment: tests that exercise env fallback inject the lookup, so an
-exported `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`,
-`*_BASE_URL` etc. changes no outcome. Live tests run only under an explicit
-`ANTHROPIC_LIVE=1` / `OPENAI_AGENTS_LIVE=1`, never because a key is present. See each doc's Testing
-section for what each suite covers; the core suite (`tools.agents.json`, the
+| Stage | Checks |
+|---|---|
+| `lint` | clj-kondo over `src`, `test`, `examples` and `script`: no warnings, on the `:clj` and on the `:bb` reader branches |
+| `static` | every namespace under `src` and `examples` loads on JVM Clojure and on Babashka; the compiler reports no reflection or boxing in `src`; `deps.edn` has no dependency but Clojure; the shell scripts parse |
+| `test` | `script/test-all.sh`: all seven suites (core, anthropic, openai, gemini, mcp, fusion, typesafe) on both runtimes |
+| `gate` | `script/gate_test.clj`: the merge gate's own test, in throwaway repositories |
+
+One suite alone: `clojure -M:test-core` or `bb test-core`, and the same for the other names. Test files are
+found by name: `test/tools/agents/<suite>_test.cljc` and every `*_test.clj[c]` under
+`test/tools/agents/<suite>/` belong to that suite, any other test file to core. A suite or a test file without
+tests fails, and so does a `deftest` in a file with another name.
+
+The suites are hermetic — mock servers and in-process loopbacks only, no outbound network. Independent of the
+shell's environment: tests that exercise env fallback inject the lookup, so an exported `OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `*_BASE_URL` etc. changes no outcome. `check.sh` goes further and
+passes none of them on; it also sets a temporary `HOME`. Live tests run only under an explicit
+`ANTHROPIC_LIVE=1` / `OPENAI_AGENTS_LIVE=1`, never because a key is present, and never in `check.sh`. See each
+doc's Testing section for what each suite covers; the core suite (`tools.agents.json`, the
 shared JSON codec, `tools.agents.http`, the shared request function,
 `tools.agents.sse`, the pure SSE parser, `tools.agents.retry`, the retry loop
 every client runs its per-SDK policy through, and `tools.agents.stream`, the
 streaming transport — see docs/openai.md's "Streaming transport") is
 documented in those namespaces' docstrings.
+
+`check.sh` needs `clojure`, `java`, `bb`, `clj-kondo`, `git` and `perl` on `PATH`; a missing one fails it.
+
+### The merge gate
+
+`main` moves only to a commit whose files pass `script/check.sh`. A git `reference-transaction` hook sees to
+that for commits, merges, fast-forwards, rebases, resets, pulls, pushes into the clone and `update-ref`, and
+`--no-verify` does not skip it. It is local configuration, so every clone installs it once, for all its worktrees:
+
+```
+bb install-gate            # writes a stub to .git/hooks
+bb install-gate --check    # changes nothing; exit 1 unless the gate is in force
+bb gate [REV]              # check a commit now (HEAD by default), so that moving main to it is immediate
+```
+
+- The hook runs the checks on a temporary clone of the commit, not on the working tree. A pass is recorded in
+  `.git/gate` for the same files, checks and tool versions; the last 20 logs are there too. One run at a time,
+  600 seconds at most (`GATE_LIMIT`).
+- Moving `main` back to one of its ancestors is not checked. Deleting or renaming `main`, renaming a branch onto it
+  and making it a symbolic ref are refused.
+- A commit that changes the checks (`script/`, `.clj-kondo/config.edn`, the test runner) must pass `main`'s version
+  of them and its own. To drop a check, or to loosen the lint configuration for code that needs it, move `main` twice:
+  first with the change to the checks, then with the rest.
+- **After a refused fast-forward, merge or reset** the working tree already has the refused files, while `main` stayed.
+  The gate prints the failing stage, the log and the command that puts the files back, such as
+  `git read-tree -m -u <refused commit> HEAD` or `git merge --abort`. After a refused commit the changes are still staged.
+- It is a safeguard, not a security boundary: `git -c core.hooksPath=/dev/null ...` bypasses it, and
+  `git branch -C <branch> main` calls no hook.
+- `release-install-hook` and `local-ci-hook` use the same hook file. Do not run their `ensure --apply` here: it would
+  replace the gate. `bb install-gate --check` tells.
+- Remove it with `rm "$(git rev-parse --git-common-dir)"/hooks/{reference-transaction,merge-gate}`.
+
+GitHub CI runs `check.sh`. The Forgejo runner has no `clj-kondo`, so its workflow runs the `static` and `test` stages.
 
 `script/live-check.sh` is OpenAI's manual, non-CI live smoke check against a
 real endpoint — see docs/openai.md's Live smoke check section.

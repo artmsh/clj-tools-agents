@@ -20,5 +20,7 @@ jobs:
           clojure -Sdescribe | head -3
           bb --version
 
-      - name: Suite on JVM Clojure and Babashka
-        run: ./script/test-all.sh
+      # Not the stages lint and gate: they need clj-kondo, and perl and /usr/bin, on the runner's
+      # PATH. Once they are there, drop the arguments and the whole gate runs here too.
+      - name: Static checks and suites on JVM Clojure and Babashka
+        run: ./script/check.sh static test
