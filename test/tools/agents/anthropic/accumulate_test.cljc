@@ -40,3 +40,36 @@
     (is (= expected ((juxt #(get % "stop_reason") #(get % "stop_sequence") #(get % "usage"))
                      (a/accumulate-stream (concat hi (map message-delta deltas) [stop]))))
         (pr-str deltas))))
+
+(deftest event-that-breaks-the-protocol-is-an-invalid-response
+  (doseq [[what events]
+          {"a gap before the first block"     [start (block-start 1)]
+           "a gap after a block"              (conj hi (block-start 2))
+           "a huge index"                     [start (block-start 3000000)]
+           "an index beyond a long"           [start (block-start 123456789012345678901234567890N)]
+           "a block started twice"            (conj hi (block-start 0))
+           "a stopped block started again"    (conj hi (block-stop 0) (block-start 0))
+           "a delta for a block not started"  (conj hi (text 1 "x"))
+           "a stop for a block not started"   (conj hi (block-stop 1))
+           "no content_block"                 [start {"type" "content_block_start" "index" 0}]
+           "a content_block that is no map"   [start (block-start 0 5)]
+           "message content that is no list"  [(assoc-in start ["message" "content"] 5)]
+           "message content that is a string" [(assoc-in start ["message" "content"] "abc")]
+           "message usage that is no map"     [(assoc-in start ["message" "usage"] 5)]
+           "a message_delta that is no map"   (conj hi (message-delta {"delta" 5}))
+           "a usage that is no map"           (conj hi (message-delta {"usage" [1]}))
+           "citations that are no list"       [start (block-start 0 {"type" "text" "text" "" "citations" 5})
+                                               {"type" "content_block_delta" "index" 0
+                                                "delta" {"type" "citations_delta" "citation" {}}}]}]
+    (is (= :tools.agents.anthropic.error/invalid-response (err-type (thrown #(a/accumulate-stream events)))) what)))
+
+(deftest nothing-after-message-stop-changes-the-message
+  (let [events   (conj hi (block-stop 0) (message-delta {"delta" {"stop_reason" "end_turn"}}) stop)
+        complete (a/accumulate-stream events)]
+    (doseq [late [(text 0 "late") (block-start 0) (block-start 1) (block-start 7) (block-stop 5) start stop
+                  (message-delta {"delta" {"stop_reason" "x"} "usage" {"output_tokens" 99}})
+                  {"type" "error" "error" {"type" "api_error"}} {"type" "ping"} nil]]
+      (testing (pr-str late)
+        (let [m (a/accumulate-event complete late)]
+          (is (= complete m))
+          (is (a/stream-complete? m)))))))
