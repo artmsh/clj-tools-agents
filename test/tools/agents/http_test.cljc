@@ -367,13 +367,10 @@
 (deftest the-largest-timeouts-work
   (let [{:keys [port stop!]} (start-server! 0 "/t" (fn [_] {:status 200 :body "ok"}))]
     (try
-      (doseq [ms [1e15 1000000000000000 1/2]
-              k  (if (= 1/2 ms) [:connect-timeout-ms] [:timeout-ms :connect-timeout-ms])]
+      (doseq [ms [1e15 1000000000000000 60000.5]
+              k  [:timeout-ms :connect-timeout-ms]]
         (is (http/timeout-option? ms))
-        ;; 1/2 ms becomes 1 ms, which a loaded machine may well miss
-        (let [r (try (:body (http/request! {:method :get :url (url port "/t") k ms}))
-                     (catch java.net.http.HttpConnectTimeoutException _ (if (= 1/2 ms) "ok" "timeout")))]
-          (is (= "ok" r) (pr-str k ms))))
+        (is (= "ok" (:body (http/request! {:method :get :url (url port "/t") k ms}))) (pr-str k ms)))
       (finally (stop!))))
   (is (= :tools.agents.http/invalid-request
          (:type (ex-data (thrown #(http/client {:connect-timeout-ms Long/MAX_VALUE})))))))
