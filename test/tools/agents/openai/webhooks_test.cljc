@@ -158,6 +158,19 @@
       (is (= :tools.agents.openai/invalid-webhook-signature-error (:type (ex-data e))))
       (is (str/includes? (ex-message e) "Invalid webhook timestamp format")))))
 
+(deftest a-timestamp-at-the-end-of-the-long-range-is-out-of-the-window
+  (doseq [ts [Long/MIN_VALUE (inc Long/MIN_VALUE) Long/MAX_VALUE -1 0]
+          tolerance [300 0 Long/MAX_VALUE]
+          :when (not (and (= tolerance Long/MAX_VALUE) (<= 0 ts)))]
+    (testing (str ts " tolerance " tolerance)
+      (is (= :tools.agents.openai/invalid-webhook-signature-error
+             (err-type #(wh/verify-signature payload
+                                             (assoc (signed-headers {:timestamp (str ts)}) "webhook-signature" "v1,bm8=")
+                                             {:secret raw-secret :now-s now :tolerance tolerance}))))))
+  (is (= :tools.agents.openai/invalid-webhook-signature-error
+         (err-type #(wh/verify-signature payload (signed-headers {:timestamp (apply str (repeat 400 "9"))})
+                                         {:secret raw-secret :now-s now})))))
+
 (deftest missing-headers-in-sdk-order
   (doseq [[h missing] [[{} "webhook-signature"]
                        [{"webhook-signature" "invalid"} "webhook-timestamp"]
