@@ -69,6 +69,35 @@
           (is (not (str/includes? (text-of e) "MARKER"))))
         (is (= [] @calls))))))
 
+(deftest a-webhook-secret-that-is-no-string-is-refused-unseen
+  ;; Review C11, R83: here, and where the client is used after assoc.
+  (doseq [v [(.getBytes "whsec-MARKER") 42 :whsec-MARKER ["whsec-MARKER"]]
+          :let [client (client-in (constantly nil) {:api-key "k"})
+                refused? (fn [k f]
+                           (let [e (thrown f)]
+                             (is (= [:tools.agents.openai/invalid-options k] ((juxt :type :option) (ex-data e))))
+                             (is (not (str/includes? (text-of e) "MARKER")))))]]
+    (testing (str (type v))
+      (refused? :webhook-secret #(client-in (constantly "env") {:api-key "k" :webhook-secret v}))
+      (refused? :webhook-secret #(webhooks/verify-signature "{}" {} {:client (assoc client :webhook-secret v)}))
+      (refused? :webhook-secret #(webhooks/unwrap "{}" {} {:client (assoc client :webhook-secret v)}))
+      (refused? :secret #(webhooks/verify-signature "{}" {} {:secret v}))
+      (let [e (thrown #(webhooks/compute-signature "{}" "id" "1" v))]
+        (is (= :tools.agents.openai/invalid-webhook-secret (:type (ex-data e))))
+        (is (not (str/includes? (text-of e) "MARKER")))))))
+
+(deftest a-credential-source-that-is-none-is-refused-after-assoc-too
+  ;; R83.
+  (doseq [v ["sk-MARKER" 42 {:token "sk-MARKER"}]]
+    (testing (pr-str (type v))
+      (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))
+            opts {:base-url "https://fake.example/v1" :http http}]
+        (doseq [e [(thrown #(oai/client (assoc opts :credential-source v)))
+                   (thrown #(oai/responses-create (assoc (oai/client (assoc opts :api-key "k")) :credential-source v) {}))]]
+          (is (= :tools.agents.openai/invalid-credentials (:type (ex-data e))))
+          (is (not (str/includes? (text-of e) "MARKER"))))
+        (is (= [] @calls))))))
+
 (deftest max-retries-no-loop-can-count-is-refused
   (doseq [n [##Inf ##-Inf ##NaN 1e30 100000000000000000000N]]
     (testing (pr-str n)
