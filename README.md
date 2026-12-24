@@ -32,13 +32,14 @@ contract where the four SDK-backed provider clients deliberately behave
 differently — each follows its own vendor SDK rather than the others — plus
 a TypeSafe section for the one client with no vendor SDK. docs/mcp.md's
 "The everything server, row by row" does the same for the MCP library
-against the reference `everything` server.
+against the reference `everything` server. [docs/features.md](docs/features.md)
+says why each feature exists, what it promises and where it stops.
 
 ## Requirements
 
 - **JVM Clojure** 1.12 (`deps.edn`); no other dependencies.
 - **Babashka ≥ 1.12.206**, declared as `:min-bb-version` in `bb.edn`. The
-  oldest release all six suites pass on, bisected over release binaries.
+  oldest release all seven suites pass on, bisected over release binaries.
   Below it: 1.12.193–1.12.196 reject `.getCause` on
   `java.nio.channels.ClosedChannelException`, so a refused connection
   surfaces as `:sci/error` instead of the typed connection error. Up to
