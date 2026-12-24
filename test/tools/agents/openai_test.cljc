@@ -963,3 +963,13 @@
   (let [{:keys [http]} (recording-http (fn [_] (throw (java.net.ConnectException. "refused"))))
         e (try (oai/responses-create (fake-client http :max-retries 0) {"model" "m"}) nil (catch Exception e e))]
     (is (not (contains? (ex-data e) :timeout?)) "only a timeout is flagged")))
+
+(deftest a-path-that-leaves-the-base-url-is-refused
+  (doseq [base ["https://fake.example" "https://fake.example/"]
+          path ["@evil.example/x" ".evil.example/x" ":80/x" "v1/models" "" nil 42 :v1]
+          as   [:json :stream]]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))
+          e (try (oai/request! (oai/client {:api-key "SECRET" :base-url base :http http}) {:method :get :path path :as as}) nil
+                 (catch Exception e e))]
+      (is (= [{:type :tools.agents.openai/invalid-request} 0] [(ex-data e) (count @calls)]) (pr-str base path as))
+      (is (not (str/includes? (str (ex-message e)) "SECRET"))))))

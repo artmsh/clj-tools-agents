@@ -5,6 +5,7 @@
             [clojure.string :as str]
             [tools.agents.openai :as oai]
             [tools.agents.openai.images :as images]
+            [tools.agents.temp-files :refer [temp-file]]
             [tools.agents.test-support :refer [start-server!]]))
 
 (defn- base-url [port] (str "http://127.0.0.1:" port "/v1"))
@@ -142,7 +143,7 @@
         img-a    (all-bytes)
         img-b    (.getBytes "second" "UTF-8")
         mask     (byte-array [(unchecked-byte 0x89) 0x50 0x4e 0x47 0 (unchecked-byte 0xff)])
-        tmp      (java.io.File/createTempFile "tools-agents-images" ".webp")
+        tmp      (temp-file "tools-agents-images" ".webp")
         {:keys [port stop!]} (start-server! 0 "/v1/images"
                                 (fn [req] (reset! captured req) {:status 200 :body images-response}))]
     (try
@@ -176,7 +177,7 @@
         (is (= (vec img-a) (vec (:body (nth parts 4)))))
         (is (= (vec img-b) (vec (:body (nth parts 5)))))
         (is (= (vec mask) (vec (:body (nth parts 6))))))
-      (finally (stop!) (.delete tmp)))))
+      (finally (stop!)))))
 
 (deftest images-create-variation-multipart
   (let [captured (atom nil)

@@ -16,7 +16,8 @@
    only on this protocol, never on a concrete source.
 
    Runs on JVM Clojure and Babashka (promise, locking, reify of a protocol)."
-  (:require [tools.agents.http :as http]))
+  (:require [tools.agents.http :as http]
+            [tools.agents.validate :as validate]))
 
 (defprotocol TokenSource
   (-token [source]
@@ -95,6 +96,9 @@
    failed fetch throws its exception to the fetching caller and every waiter,
    leaves no in-flight state behind, and the next token! fetches again.
    A malformed fetch result throws :tools.agents.token/invalid-fetch-result.
+   A token that no header can carry (blank, or with a line break, say) goes to
+   the callers of that fetch, whose client refuses it, and is not kept: the
+   next token! fetches again.
 
    An interruption belongs to one thread: when the fetching caller is
    interrupted, only that caller sees it, and one of the waiters fetches
@@ -143,7 +147,8 @@
         finish!
         (fn [p outcome]
           (locking lock
-            (swap! state #(merge (dissoc % :inflight :fetcher) (dissoc outcome :error))))
+            (swap! state #(cond-> (dissoc % :inflight :fetcher)
+                            (not (or (:error outcome) (validate/credential-problem (:token outcome)))) (merge outcome))))
           (deliver p outcome))]
     (reify TokenSource
       (-token [_]

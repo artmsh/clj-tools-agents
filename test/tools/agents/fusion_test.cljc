@@ -176,3 +176,11 @@
     (is (= [:mine :ok "m: p"]
            ((juxt :id :status :text)
             (fusion/provider-call {:provider :mine :model "m" :call (fn [spec prompt] {:text (str (:model spec) ": " prompt)})} "p"))))))
+
+(deftest an-interruption-of-its-own-costs-only-its-provider
+  (let [stops {:provider :openai :id :stops :call (fn [_ _] (throw (InterruptedException. "mine")))}
+        r     (fusion/fuse [(says :a "a") stops (says :b "b")] "p")]
+    (is (= [:ok "a\nb"] ((juxt :status :answer) r)))
+    (is (= [:ok :error :ok] (map :status (:results r))))
+    (is (= [:stops InterruptedException] ((juxt :id (comp class :error)) (second (:results r)))))
+    (is (= [:error nil] ((juxt :status :answer) (fusion/fuse [stops] "p"))))))

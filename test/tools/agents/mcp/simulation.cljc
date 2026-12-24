@@ -718,6 +718,116 @@
    :check check-answer
    :shrink (fn [a fails?] (assoc a :body (shrink-text (:body a) #(fails? (assoc a :body %)))))})
 
+;; ---------------------------------------------------------------------------
+;; Threads that wait side by side in the stdio client
+;; ---------------------------------------------------------------------------
+
+;; Threads 0 to n-1 each wait for the answer to one request. This thread then
+;; has the server, a `cat`, say the operations in their order, which is thus
+;; known, whatever the threads do:
+;;   [:note how]   a notification; how is what its handler does
+;;   [:answer i]   the answer to request i
+;;   [:cancel i]   request i is cancelled
+
+(def ^:private stuck-ms 20000)
+
+(defn- random-wait [r]
+  (let [n (+ 2 (below r 4))
+        ends (map (fn [i] [(if (chance r 0.15) :cancel :answer) i]) (range n))
+        notes (times (+ 12 (below r 14)) (fn [] [:note (pick r [:ok :ok :slow :throw :ask])]))
+        ops (java.util.ArrayList. ^java.util.Collection (concat ends notes))]
+    (java.util.Collections/shuffle ops ^java.util.Random r)
+    (into [[:threads n]] ops)))
+
+(defn- complete
+  "ops, with an answer at the end for each request that has none."
+  [n ops]
+  (into (vec ops) (map (fn [i] [:answer i]) (remove (set (map second (filter (comp #{:answer :cancel} first) ops))) (range n)))))
+
+(defn- wrong-with-log
+  "The handlers ran one at a time, in order, and all of them."
+  [log notes]
+  (when (not= log (vec (mapcat (fn [i] [[:start i] [:end i]]) (range notes))))
+    (if (= (sort log) (sort (mapcat (fn [i] [[:start i] [:end i]]) (range notes))))
+      "handlers overlap or are out of order"
+      "a notification is lost or handled twice")))
+
+(defn- check-waiting [[[_ n] & given]]
+  (let [ops (complete n given)
+        hows (mapv second (filter (comp #{:note} first) ops))
+        before (into {} (keep-indexed (fn [at [what i]] (when (= :answer what) [i (count (filter (comp #{:note} first) (take at ops)))])) ops))
+        cancelled (set (map second (filter (comp #{:cancel} first) ops)))
+        log (atom [])
+        ended (fn [] (count (filter (comp #{:end} first) @log)))
+        ready (java.util.concurrent.CountDownLatch. n)
+        transport (promise)
+        note (fn [i] (mcp/notification "notifications/x" {"i" i}))
+        answer (fn [id] (mcp/result-response id {}))
+        ask (fn [id says]
+              (try (let [r ((:send! @transport) (assoc (mcp/request id "x/y") "says" says))]
+                     (if (nil? r) [:nil] [:id (get r "id")]))
+                   (catch Throwable e (if-let [i (::note (ex-data e))] [:threw i] [:error (or (:type (ex-data e)) (class-name e))]))))
+        nested (atom [])
+        handle (fn [i]
+                 (case (nth hows i)
+                   :ok nil
+                   :slow (Thread/sleep 2)
+                   :throw (throw (ex-info "mine" {::note i}))
+                   :ask (swap! nested conj [(str "n" i) (ask (str "n" i) [(answer (str "n" i))])])))
+        t (stdio/connect! ["cat"]
+                          {:on-notification (fn [m]
+                                              (let [i (get-in m ["params" "i"])]
+                                                (if (= "ready" i)
+                                                  (.countDown ready)
+                                                  (do (swap! log conj [:start i])
+                                                      (try (handle i) (finally (swap! log conj [:end i])))))))
+                           :json {:read mcp/read-json
+                                  :write (fn [m] (str/join "\n" (map mcp/write-json (get m "says"))))}})
+        say (fn [m says] ((:send! t) (assoc m "says" says)))
+        in-thread (fn [f]
+                    (let [p (promise)]
+                      (doto (Thread. (fn [] (deliver p (f)))) (.setDaemon true) (.start))
+                      p))]
+    (deliver transport t)
+    (try
+      (let [waiting (mapv (fn [i] (in-thread (fn [] [(ask i [(note "ready")]) (ended)]))) (range n))
+            ready? (.await ready stuck-ms java.util.concurrent.TimeUnit/MILLISECONDS)
+            _ (when ready?
+                (reduce (fn [i [what x]]
+                          (case what
+                            :note (do (say (mcp/notification "say") [(note i)]) (inc i))
+                            :answer (do (say (mcp/notification "say") [(answer x)]) i)
+                            :cancel (do (say (mcp/cancelled-notification x) []) i)))
+                        0 ops))
+            results (mapv #(deref % stuck-ms :stuck) waiting)
+            ;; what is left is handled by requests of one more thread
+            rest-of-it (deref (in-thread (fn [] (loop [j 0 acc []]
+                                                  (let [r (ask (str "last" j) [(answer (str "last" j))])]
+                                                    (if (= :threw (first r)) (recur (inc j) (conj acc r)) (conj acc r))))))
+                              stuck-ms :stuck)
+            thrown (when-not (= :stuck rest-of-it) (sort (map second (filter (comp #{:threw} first) (concat (map first (remove #{:stuck} results)) rest-of-it)))))
+            problem (cond
+                      (not ready?) "the threads do not get to wait"
+                      (or (= :stuck rest-of-it) (some #{:stuck} results)) "a request is stuck"
+                      (some (fn [[i [[how x] _]]] (not (or (= [:id i] [how x]) (= :threw how) (and (= :nil how) (cancelled i)))))
+                            (map-indexed vector results)) "a request got something else than its answer"
+                      (some (fn [[i [[how _] handled]]] (and (= :id how) (< handled (get before i 0))))
+                            (map-indexed vector results)) "an answer overtook a handler"
+                      (some (fn [[id r]] (not= [:id id] r)) @nested) "a request of a handler got something else than its answer"
+                      (not= thrown (keep-indexed (fn [i how] (when (= :throw how) i)) hows)) "a handler's exception is lost or thrown twice"
+                      :else (wrong-with-log @log (count hows)))]
+        (when problem [:waiting problem]))
+      (finally
+        (.destroyForcibly ^Process (:process t))
+        ((:close! t))))))
+
+(def waiting-target
+  {:generate (fn [r n] (times (quot (+ n 14) 15) #(random-wait r)))
+   :classes (fn [[_ & ops]] (map (fn [[what how]] (if (= :note what) how what)) ops))
+   :check check-waiting
+   ;; the first element says how many threads there are and stays
+   :shrink (fn [[threads & ops] fails?] (into [threads] (shrink-vector ops #(fails? (into [threads] %)) 60)))})
+
 (def targets
   "[target steps] by name, steps being its share of a short run."
   {:stdio          [(lines-target :plain) 300]
@@ -727,4 +837,5 @@
    :streams        [(streams-target :plain) 400]
    :streams-legacy [(streams-target :legacy) 200]
    :lists          [lists-target 100]
-   :answers        [answers-target 200]})
+   :answers        [answers-target 200]
+   :waiting        [waiting-target 150]})

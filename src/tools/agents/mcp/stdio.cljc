@@ -28,6 +28,29 @@
        channel with everything else, so each carries
        `io.modelcontextprotocol/subscriptionId`; `notify!` tags them.
 
+   HANDLERS ON THE CLIENT SIDE. `connect!` runs `:on-notification` for one
+   message at a time, in the order of the messages, on whichever thread waits
+   in `:send!`. An answer is returned only after the handlers of all messages
+   before it. So that a handler may use the transport itself, a `:send!` from
+   inside a handler does not wait for that handler:
+
+     - It gets its answer as soon as that is there. Messages behind the one
+       being handled stay queued meanwhile, also those before the answer: they
+       are handled when the handler is done. That holds on the handler's own
+       thread and on a `future` it starts (bindings are conveyed), not on a
+       bare `Thread.`.
+     - Handlers on two threads do not meet, as there is one at a time. But a
+       handler that waits for a request that a thread outside sent waits for
+       ever, because that answer waits for the handler. The same goes for two
+       transports whose handlers wait for each other, and for a
+       `subscriptions/listen` sent by a handler, which holds up all others.
+     - A handler that throws, or is interrupted, ends the `:send!` on whose
+       thread it ran with that exception. The next message goes to another
+       waiting thread, or waits for the next `:send!`.
+     - `:close!` from a handler ends the server and returns; every `:send!`
+       returns nil, the handler's own once the handler is done, and what is
+       still queued is dropped. `client/cancel!` likewise, for one request.
+
    LEGACY-CLIENT COMPATIBILITY, opt-in via `serve!`'s `:legacy-handshake?`:
    `server/handle` implements only revision 2026-07-28 (SEP-2575), which
    removed the `initialize` handshake and protocol-level sessions entirely.
@@ -434,15 +457,34 @@
 ;; its own lock. Every change replaces :signal and delivers the old one, which
 ;; is how those who wait for a change notice it.
 ;;
-;;   :waiting    {request id -> nil, or the outcome [:answer m] / [:throw e]}
+;;   :waiting    {request id -> {:outcome [:answer m] or [:throw e], once there
+;;                                is one, :after the :queued of that moment,
+;;                               :nested? asked by the handler that runs}}
 ;;   :abandoned  ids whose caller has gone (cancelled, interrupted): a late
 ;;               answer is expected and dropped
 ;;   :unread     messages for :on-notification, oldest first
+;;   :queued     how many messages have been put into :unread
+;;   :handled    how many of them on-notification has returned from
+;;   :handling   what stands for the message it is in now, or nil
+;;   :writing    how many :send!s are writing
+;;   :lines      how many lines the reader has dealt with, :line? whether it
+;;               is dealing with one
 ;;   :ended      nil, or why no more will come: {:cause e}
 ;;   :closed?    close! was called
 (defn- new-state []
   (atom {:waiting {} :abandoned #{} :unread clojure.lang.PersistentQueue/EMPTY
+         :queued 0 :handled 0 :handling nil :writing 0 :lines 0
          :ended nil :closed? false :signal (promise)}))
+
+(def ^:private ^:dynamic *handling*
+  "The messages, of every transport, in whose handlers this code runs."
+  #{})
+
+(defn- nested?
+  "Is this called by the handler that runs now? Then waiting for that handler
+   would be waiting for ever."
+  [{:keys [handling]}]
+  (contains? *handling* handling))
 
 (defn- change! [state f]
   (locking state
@@ -457,17 +499,17 @@
     (-> s (update :waiting dissoc id) (update :abandoned conj id))
     s))
 
-(defn- settle [s outcome ids]
-  (update s :waiting #(reduce (fn [m id] (assoc m id outcome)) % ids)))
+(defn- settle [{:keys [queued] :as s} outcome ids]
+  (update s :waiting #(reduce (fn [m id] (update m id assoc :outcome outcome :after queued)) % ids)))
 
 (defn- received
   "The state after message m from the server."
   [{:keys [waiting abandoned] :as s} m]
   (let [id (get m "id")
-        pending (keep (fn [[id outcome]] (when-not outcome id)) waiting)]
+        pending (keep (fn [[id {:keys [outcome]}]] (when-not outcome id)) waiting)]
     (cond
       (or (contains? m "method") (not (or (contains? m "result") (contains? m "error"))))
-      (update s :unread conj m)
+      (-> s (update :unread conj m) (update :queued inc))
 
       (contains? abandoned id) (update s :abandoned disj id)
       (some #{id} pending)     (settle s [:answer m] [id])
@@ -482,6 +524,21 @@
                                  {:type :tools.agents.mcp.error/protocol-violation :response m})]
               pending))))
 
+(defn- full?
+  "Does the reader leave the rest in the pipe for now? Not while a request is
+   being written: the server may read it only when it has got rid of what it
+   says. And not while the handler that runs waits for an answer, since nobody
+   takes a message before that handler is done."
+  [{:keys [unread writing waiting]}]
+  (and (<= max-unread (count unread))
+       (zero? writing)
+       (not-any? :nested? (vals waiting))))
+
+(defn- end
+  "The state after the server's last message. What was said first, holds."
+  [s cause]
+  (update s :ended #(or % {:cause cause})))
+
 (defn- read-loop!
   "Reads the server's messages into state until its output ends. A line that
    is no JSON object is no message: a server that logs to stdout breaks the
@@ -489,33 +546,72 @@
   [state ^java.io.BufferedReader reader read-json]
   (let [cause (try
                 (loop []
-                  (let [{:keys [unread signal closed?]} @state]
+                  (let [{:keys [signal closed? ended] :as s} @state]
                     (cond
-                      closed? nil
-                      (<= max-unread (count unread)) (do @signal (recur))
+                      (or closed? ended) nil
+                      (full? s) (do @signal (recur))
                       :else (when-let [line (.readLine reader)]
+                              (change! state #(assoc % :line? true))
                               (let [m (try (read-json line) (catch Throwable _ nil))]
-                                (when (map? m) (change! state #(received % m)))
+                                (change! state #(cond-> (-> % (update :lines inc) (assoc :line? false))
+                                                  (and (map? m) (not (:ended %))) (received m)))
                                 (recur))))))
                 (catch java.io.IOException e e))]
-    (change! state #(assoc % :ended {:cause cause}))))
+    (change! state #(end % cause))))
+
+(def ^:private exit-poll-ms 500)
+(def ^:private exit-polls
+  "How often, at most, more output of a server that has exited is waited for."
+  4)
+
+(defn- end-with-process!
+  "Ends the state soon after proc has exited, for the case that a child of it
+   holds its stdout open, so that the reader sees no end. What the server said
+   is read first: until nothing more comes, or for 2 s of reading."
+  [state ^Process proc]
+  (.waitFor proc)
+  (loop [polls exit-polls lines nil]
+    (let [s @state]
+      (cond
+        (or (:ended s) (:closed? s)) nil
+        (or (full? s) (:line? s)) (do (Thread/sleep (long exit-poll-ms)) (recur polls nil))
+        (or (zero? polls) (= lines (:lines s))) (change! state #(end % nil))
+        :else (do (Thread/sleep (long exit-poll-ms)) (recur (dec polls) (:lines s)))))))
 
 (defn- next-step
   "What the caller waiting for id does next, taken out of the state."
   [state id]
   (locking state
-    (let [{:keys [waiting unread ended signal]} @state
-          outcome (get waiting id)]
+    (let [{:keys [waiting unread queued handled handling ended signal] :as s} @state
+          {:keys [outcome after]} (get waiting id)
+          outcome (or outcome (when ended [:throw nil]))]
       (cond
         ;; cancelled, or the transport was closed
         (not (contains? waiting id)) [:return nil]
-        (seq unread) (do (change! state #(update % :unread pop)) [:notify (peek unread)])
-        outcome (do (change! state (if (= :answer (first outcome))
-                                     #(update % :waiting dissoc id)
-                                     #(abandon % id)))
-                    outcome)
-        ended [:throw nil]
+
+        ;; every message before it has been handled, or this is asked by the
+        ;; handler that the next one waits for
+        (and outcome (or (<= (or after queued) handled) (nested? s)))
+        (do (change! state (if (= :answer (first outcome))
+                             #(update % :waiting dissoc id)
+                             #(abandon % id)))
+            outcome)
+
+        (and (nil? handling) (seq unread))
+        (let [token (Object.)]
+          (change! state #(-> % (update :unread pop) (assoc :handling token)))
+          [:notify [(peek unread) token]])
+
         :else [:wait signal]))))
+
+(defn- handle!
+  "Runs on-notification for the message that next-step handed out. However it
+   ends, the next one may begin then."
+  [state on-notification [m token]]
+  (try
+    (binding [*handling* (conj *handling* token)] (on-notification m))
+    (finally
+      (change! state #(-> % (assoc :handling nil) (update :handled inc))))))
 
 (defn- await-answer
   [state msg on-notification]
@@ -527,7 +623,7 @@
           :answer x
           :throw  (throw (or x (transport-error "server closed its output stream before responding"
                                                 msg (:cause (:ended @state)))))
-          :notify (do (on-notification x) (recur))
+          :notify (do (handle! state on-notification x) (recur))
           :wait   (do (deref x) (recur)))))))
 
 (defn connect!
@@ -541,10 +637,15 @@
    be called from several threads at once, a `subscriptions/listen` among
    them, which waits as long as its stream is open.
 
-   Everything else the server writes is handed to `:on-notification`, in
-   order, on a thread that waits in `:send!` (any one of them), and before the
-   answer that follows it. What it throws, that `:send!` throws; the other
-   requests go on. A line that is no JSON object is skipped.
+   Everything else the server writes is handed to `:on-notification`, one
+   message at a time and in order, on a thread that waits in `:send!` (any one
+   of them); an answer is returned when the handlers of all earlier messages
+   are done. What a handler throws, that `:send!` throws; the other requests go
+   on. A line that is no JSON object is skipped.
+
+   A HANDLER MAY USE THE TRANSPORT, see the namespace docstring: `:send!` of a
+   request, cancel it, or `:close!`. It must not wait for a request that
+   another thread sent.
 
    ENDING. Sending `notifications/cancelled` (`client/cancel!`) makes the
    `:send!` of the request it names return nil at once, and a late answer to it
@@ -552,15 +653,17 @@
    server's stdin and waits `:close-timeout-ms` (default 2000) for it to exit;
    then it sends SIGTERM to the server and all it started, waits as long
    again, and sends SIGKILL to what is left. It returns the exit code, and may
-   be called at any time and again.
+   be called at any time and again. An interruption of its thread does not cut
+   it short; the thread's flag is set when it returns.
 
    ERRORS. ::error/transport, with the IOException as cause, when the server
-   cannot be started, does not read, or ends before it has answered, and for a
-   `:send!` after `:close!`. ::error/protocol-violation when it answers a request
+   cannot be started, does not read, or ends before it has answered (it has
+   ended when its process has exited, also if a child of it keeps its stdout
+   open), and for a `:send!` after `:close!`. ::error/protocol-violation when it answers a request
    that was not made: every request that waits gets it, because the answer may
    have been theirs. ::error/invalid-options for a command that is no vector
-   of strings, a bad option, and an id that is already waiting. An
-   InterruptedException reaches the caller as it is.
+   of strings, a bad option, and an id that is already waiting. An interrupted
+   `:send!` throws InterruptedException, with the thread's flag cleared.
 
    The server's stderr is drained on its own thread into `:on-stderr`, line
    by line (default: discard; what it throws is ignored). The spec says a
@@ -588,6 +691,7 @@
         exit-code (atom nil)
         write! (fn [msg]
                  (let [^String line ((:write codec) msg)]
+                   (change! state #(update % :writing inc))
                    (try
                      (locking write-lock
                        (.write writer line)
@@ -596,7 +700,8 @@
                      (catch java.io.IOException e
                        ;; close! while this was being written: as if cancelled
                        (when-not (:closed? @state)
-                         (throw (transport-error "the server does not read any more" msg e)))))))]
+                         (throw (transport-error "the server does not read any more" msg e))))
+                     (finally (change! state #(update % :writing dec))))))]
     (daemon! (fn []
                (try
                  (loop []
@@ -607,6 +712,7 @@
                      (recur)))
                  (catch java.io.IOException _ nil))))
     (daemon! (fn [] (read-loop! state reader (:read codec))))
+    (daemon! (fn [] (end-with-process! state proc)))
     {:process proc
      :close!
      (fn []
@@ -616,7 +722,7 @@
              (do
                ;; Not here: it waits for a write that the server does not take.
                (daemon! (fn [] (try (.close writer) (catch java.io.IOException _ nil))))
-               (reset! exit-code (end-process! proc close-timeout-ms))))))
+               (reset! exit-code (mcp/uninterrupted #(end-process! proc close-timeout-ms)))))))
      :send!
      (fn [msg]
        (let [id (get msg "id")]
@@ -631,7 +737,7 @@
              (locking state
                (when (contains? (:waiting @state) id)
                  (invalid-connect-option! :id (str "a request with the id " (pr-str id) " is still waiting")))
-               (change! state #(-> % (assoc-in [:waiting id] nil) (update :abandoned disj id))))
+               (change! state #(-> % (assoc-in [:waiting id] {:nested? (nested? %)}) (update :abandoned disj id))))
              (try
                (write! msg)
                (await-answer state msg on-notification)

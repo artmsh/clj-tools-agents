@@ -55,6 +55,16 @@ Smaller ones:
 - `http/connect!` applies `:timeout-ms` to a JSON body too, and throws
   `::error/transport` where the original exception came through before. That
   exception is now the cause.
+- `http/serve!` limits a request body to 4 MiB. A larger one needs
+  `:max-body-bytes`.
+- `http/connect!` refuses `:headers` that follow from the message
+  (`Content-Type`, `Accept`, `MCP-Protocol-Version`, `Mcp-Method`,
+  `Mcp-Name`, `Mcp-Param-*`). After `:close!`, its `:send!` throws.
+- `stdio/connect!` runs `:on-notification` for one message at a time, also when
+  several threads wait, and returns an answer after the handlers of all earlier
+  messages. A handler that waits for a request of another thread waits for ever.
+- An interrupted `:send!` throws `InterruptedException` with the thread's flag
+  cleared, on both transports.
 
 ## Usage
 
@@ -124,10 +134,19 @@ reaches the handler as it stands in the URI, still percent-encoded.
 `stdio/connect!` returns `{:send! :process :close!}`. `:close!` closes the
 server's input and waits `:close-timeout-ms` (default 2000) for it to exit; then
 it sends SIGTERM to the server and everything it started, waits as long again,
-and sends SIGKILL to what is left. It may be called at any time and again. A
-server that cannot be started, or that ends while a call waits, throws
-`::error/transport`. A line that is not a JSON object is skipped, since some
-servers print to their stdout.
+and sends SIGKILL to what is left. It may be called at any time and again, and
+an interruption of its thread does not cut it short. A server that cannot be
+started, or that exits while a call waits, throws `::error/transport`, also when
+a child of the server still holds its stdout. A line that is not a JSON object is
+skipped, since some servers print to their stdout.
+
+`:on-notification` is called for one message at a time, in order, on a thread
+that waits in `:send!`. An answer is returned after the handlers of all messages
+before it. A handler may itself send a request, cancel one, or close the
+transport: its own `:send!` does not wait for it, and messages that are queued
+behind it stay queued until it is done. It must not wait for a request that
+another thread sent, since that one waits for the handler. What a handler throws
+comes out of the `:send!` on whose thread it ran.
 
 ### Over Streamable HTTP
 
@@ -145,14 +164,24 @@ Clojure hosts on the JDK's `com.sun.net.httpserver`, Babashka on the
 default, take `:port` 0 for an OS-assigned port (read it back from `:port`),
 and answer 404 off `:path` (default `/mcp`). `:path` is prefix-matched on the
 JVM and matched exactly under bb. Handlers run in parallel, each request on a
-virtual thread of its own (at most 200 threads on a JDK before 21). `:stop!`
-interrupts the ones still running, returns once the port is free, and may be
-called again.
+virtual thread of its own. A JDK before 24 gets at most 200 platform threads
+instead, because a virtual thread that waits for a slow client would hold its
+carrier there; 200 silent connections keep the others waiting. `:stop!`
+interrupts the handlers still running, returns once the port is free, and may be
+called again. On Babashka httpkit may print a `ConcurrentModificationException`
+while it stops; that is a race of its own and harmless.
 
-A request body may have `:max-body-bytes` (default 64 MiB). A longer one is
+A request body may have `:max-body-bytes` (default 4 MiB). A longer one is
 answered with 413 and a JSON-RPC error, and no handler runs. Beyond twice the
 limit the rest is not read: httpkit answers 413 in plain text, the JDK's
 server closes the connection.
+
+On Babashka, httpkit reserves the announced length of a body before a byte of it
+has arrived: up to twice the limit, 8 MiB per connection by default. A heap that
+is full ends its loop for good, and the server with it. Put a server on Babashka
+that strangers can reach behind a proxy that limits connections and bodies.
+httpkit also takes about 8 kB for all headers of a request and answers more with
+a plain-text 431, so long `Mcp-Param-*` values do not get through.
 
 A `subscriptions/listen` answer is one buffered SSE body on both runtimes, so
 the stream ends after the acknowledgment; progress and log notifications too
@@ -170,7 +199,14 @@ arrives, and the response ends the stream and closes the connection.
 Cancelling — `notifications/cancelled` for that request id, or `:close!` for
 every in-flight request — works at any moment, closes the connection and makes
 the pending `:send!` return nil. A typed function such as `call-tool!` throws
-then, since it has no result.
+then, since it has no result. `:close!` is final: a later `:send!` throws
+`::error/transport`. A cancellation whose connection fails before a response is
+posted once more.
+
+`:headers` adds headers of your own, such as `Authorization`. Names are compared
+in any letter case, a vector is one header per element, and nil is none. The
+headers that follow from the message (`Content-Type`, `Accept`,
+`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Param-*`) are refused.
 
 It throws, always with a `:type`:
 

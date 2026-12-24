@@ -177,11 +177,12 @@
           [kind text value]
           [["arrays" #(nested-text "[" "" "]" %) #(nth (iterate vector []) (dec %))]
            ["objects" #(nested-text "{\"a\":" "1" "}" %) #(nth (iterate (partial hash-map "a") 1) %)]
-           ["both" #(nested-text "[{\"a\":" "1" "}]" (quot % 2)) #(nth (iterate (fn [v] [{"a" v}]) 1) (quot % 2))]]]
+           ["both" #(nested-text "[{\"a\":" (if (odd? %) "[]" "1") "}]" (quot % 2))
+            #(nth (iterate (fn [v] [{"a" v}]) (if (odd? %) [] 1)) (quot % 2))]]]
     (testing (str kind " on " where)
       (is (= [:ok 1000] (run (fn [] (outcome #(depth (json/read-json (text 1000))))))))
       (is (= [:ok (text 1000)] (run (fn [] (outcome #(json/write-json (value 1000)))))))
-      (doseq [n [1002 100000]]
+      (doseq [n [1001 100000]]
         (is (= [::json/parse-error "clojure.lang.ExceptionInfo"] (run (fn [] (outcome #(depth (json/read-json (text n))))))) n)
         (is (= [::json/encode-error "clojure.lang.ExceptionInfo"] (run (fn [] (outcome #(count (json/write-json (value n))))))) n))))
   (testing "containers beside one another do not add up"
