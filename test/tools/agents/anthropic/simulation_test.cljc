@@ -582,7 +582,8 @@
                                              :world (assoc w :last token :cache {:token token :at now :expires expires})})
         window  (fn [{:keys [at expires]}] (- expires (min 120000 (quot (max 0 (- expires at)) 2))))]
     (cond
-      (and cache (< now (window cache)))
+      ;; A clock behind the time of the fetch makes the token stale (R29).
+      (and cache (<= (:at cache) now) (< now (window cache)))
       {:result [:ok (:token cache)] :posts 0 :world w}
 
       (and (not force) (< now (- (* 1000 (:expires disk)) (if oauth? 0 30000))))
@@ -647,9 +648,7 @@
         step   (fn [{:keys [src cache last] :as w} [op x]]
                  (case op
                    :advance    (do (swap! clock + (* 1000 x)) w)
-                   ;; With a new source: what a cache does when its clock goes
-                   ;; back is tested in tools.agents.token-test.
-                   :back       (do (swap! clock - (* 1000 x)) (assoc w :src (source) :cache nil :force false :last nil))
+                   :back       (do (swap! clock - (* 1000 x)) w)
                    :server     (do (swap! server assoc :answer x) w)
                    :lock       (do (lock! true) (assoc w :locked true))
                    :unlock     (do (lock! false) (assoc w :locked false))
