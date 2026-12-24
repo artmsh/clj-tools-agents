@@ -1074,22 +1074,20 @@
             (vary-meta update ::json-bufs dissoc i)))
       acc)))
 
-(def ^:private optional-usage-keys
-  ["input_tokens" "cache_creation_input_tokens" "cache_read_input_tokens"
+(def ^:private usage-keys
+  ["output_tokens" "input_tokens" "cache_creation_input_tokens" "cache_read_input_tokens"
    "server_tool_use" "output_tokens_details"])
 
-(defn- apply-message-delta [acc ev]
+(defn- apply-message-delta
+  "What the event does not mention keeps its earlier value (the SDK sets
+   stop_* and output_tokens to None then)."
+  [acc ev]
   (let [delta (get ev "delta")
         usage (get ev "usage")
-        acc   (reduce (fn [a k]
-                        ;; SDK assigns these unconditionally (None when absent);
-                        ;; a key neither side has stays absent.
-                        (if (or (contains? delta k) (contains? a k)) (assoc a k (get delta k)) a))
-                      acc ["stop_reason" "stop_sequence" "stop_details"])
-        acc   (if (some? (get delta "container")) (assoc acc "container" (get delta "container")) acc)
-        acc   (assoc-in acc ["usage" "output_tokens"] (get usage "output_tokens"))]
+        acc   (merge acc (select-keys delta ["stop_reason" "stop_sequence" "stop_details"]))
+        acc   (if (some? (get delta "container")) (assoc acc "container" (get delta "container")) acc)]
     (reduce (fn [a k] (if (some? (get usage k)) (assoc-in a ["usage" k] (get usage k)) a))
-            acc optional-usage-keys)))
+            acc usage-keys)))
 
 (defn accumulate-event
   "Reducing fn rebuilding the final Message map from messages-stream events,
@@ -1117,12 +1115,12 @@
                             partial JSON is never parsed, so a truncated
                             tool_use never throws and keeps its start input
                             (the SDK instead keeps a jiter partial-mode snapshot).
-     - message_delta        stop_reason/stop_sequence/stop_details overwritten,
-                            container when non-nil; usage is cumulative, so
-                            output_tokens is overwritten and input_tokens,
+     - message_delta        overwrites stop_reason/stop_sequence/stop_details
+                            when it has them, container and the usage counts
+                            (cumulative: output_tokens, input_tokens,
                             cache_creation_input_tokens, cache_read_input_tokens,
-                            server_tool_use, output_tokens_details only when
-                            non-nil.
+                            server_tool_use, output_tokens_details) when
+                            non-nil; the rest keeps its earlier value.
      - message_stop         marks the message complete (`stream-complete?`).
      - error                throws the same typed ex-info as messages-stream.
      - ping, unknown types  ignored.
