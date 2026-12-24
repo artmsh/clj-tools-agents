@@ -97,3 +97,25 @@
     (testing (str "oidc_federation: the cached token is not used, " n)
       (let [dir (profile-dir (oidc-config) (str "{\"access_token\":\"OLDACCESSSECRET\",\"expires_at\":" n "}"))]
         (is (= "NEWACCESSSECRET" (token/token! (default-source dir (constantly (json-reply good-reply))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Secrets in the wrong place
+;; ---------------------------------------------------------------------------
+
+(deftest credentials-file-error-never-quotes-a-value
+  (doseq [extra [{"type" "MISPLACEDSECRET"} {"type" {"v" "MISPLACEDSECRET"}} {"expires_at" "MISPLACEDSECRET"}
+                 {"expires_at" ["MISPLACEDSECRET"]}]]
+    (let [dir (profile-dir oauth-config (merge expired-creds extra))
+          e   (thrown #(token/token! (default-source dir (constantly (json-reply good-reply)))))]
+      (is (= [:tools.agents.anthropic.error/profile (str (profile-file dir "credentials"))]
+             ((juxt :type :path) (ex-data e))))
+      (is (not-any? #(leaks? e %) ["MISPLACEDSECRET" "OLDACCESSSECRET" "REFRESHSECRET"]) (pr-str extra)))))
+
+(deftest failed-refresh-scrubs-the-old-access-token
+  (doseq [body [{"error" "invalid_grant" "error_description" "OLDACCESSSECRET is expired"}
+                "<html>OLDACCESSSECRET REFRESHSECRET</html>"]]
+    (let [e (thrown #(token/token! (default-source (profile-dir oauth-config expired-creds)
+                                                   (constantly (json-reply 400 body)))))]
+      (is (= [:tools.agents.anthropic.error/token-exchange 400] ((juxt :type :status) (ex-data e))))
+      (is (str/includes? (ex-message e) "[REDACTED]"))
+      (is (not-any? #(leaks? e %) ["OLDACCESSSECRET" "REFRESHSECRET"]) (pr-str body)))))
