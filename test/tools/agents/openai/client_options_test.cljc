@@ -30,6 +30,13 @@
     (let [opts (into {} (map (fn [[_ k]] [k (str "opt-" (name k))])) from-env)]
       (is (= opts (select-keys (client-in env opts) (keys opts)))))))
 
+(deftest a-refused-http-or-json-names-its-option
+  (doseq [[k bads] {:http [nil "request!" {:method :get} :http] :json [nil {} {:write oai/write-json} "jsonista"]}
+          bad      bads]
+    (testing (str k " " (pr-str bad))
+      (is (= {:type :tools.agents.openai/invalid-options :option k}
+             (ex-data (thrown #(client-in (constantly nil) {:api-key "k" k bad}))))))))
+
 (deftest a-blank-variable-is-unset
   (doseq [blank ["" "  " "\t"]]
     (testing (pr-str blank)
