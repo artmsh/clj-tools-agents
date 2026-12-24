@@ -234,14 +234,20 @@
 ;; The exchange (_workload.py:249-364 WorkloadIdentityCredentials.__call__)
 ;; ---------------------------------------------------------------------------
 
+(def ^:private max-seconds
+  "No expiry is further away than this (about 30 million years), and in
+   milliseconds, added to the clock, it still fits a long."
+  1000000000000000)
+
 (defn- parse-expires-in
-  "Python's int(x) on a JSON number or numeric string; nil when unparseable."
+  "Python's int(x) on a JSON number or numeric string; nil when unparseable
+   or out of range."
   [v]
-  (cond
-    (integer? v) (long v)
-    (and (number? v) (not (ratio? v))) (long v)
-    (string? v) (try (Long/parseLong (str/trim v)) (catch Exception _ nil))
-    :else nil))
+  (let [n (cond
+            (string? v) (parse-long (str/trim v))
+            (number? v) v)]
+    (when (and n (<= (- max-seconds) n max-seconds))
+      (long n))))
 
 (defn- json-type-name [v]
   (cond (vector? v) "list" (string? v) "str" (number? v) "number"
@@ -839,9 +845,13 @@
           (when-not exp-in
             (unusable-reply! "user_oauth refresh response has invalid 'expires_in', expected an integer number of seconds"
                              status request-id bs))
-          {:token         access
-           :expires-at-s  (+ (quot (now-ms) 1000) exp-in)
-           :refresh-token (let [r (get data "refresh_token")] (if (truthy? r) r refresh-token))})))))
+          (let [rotated (get data "refresh_token")]
+            (when (and (truthy? rotated) (not (non-blank-string? rotated)))
+              (unusable-reply! "user_oauth refresh returned a refresh_token that is no usable string"
+                               status request-id bs))
+            {:token         access
+             :expires-at-s  (+ (quot (now-ms) 1000) exp-in)
+             :refresh-token (if (truthy? rotated) rotated refresh-token)}))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Token fetchers, one per authentication.type (_providers.py:494-733)
