@@ -319,3 +319,32 @@
   (is (http/request-fn? (fn [_])))
   (doseq [x [nil "s" :k 'sym {} [] #{}]]
     (is (not (http/request-fn? x)) (pr-str x))))
+
+(defn- thrown [f] (try (f) nil (catch Throwable e e)))
+
+(deftest a-request-that-cannot-be-built-is-typed-and-shows-no-value
+  (doseq [[req problem header]
+          [[{:headers {"Authorization" "Bearer SECRET\n"}} :header "Authorization"]
+           [{:headers {:x-api-key "SECRET\r\nx: y"}} :header "x-api-key"]
+           [{:headers {"X-Name" ["fine" (str "SECRET" (char 0x4e2d))]}} :header "X-Name"]
+           [{:headers {"bad name" "SECRET"}} :header "bad name"]
+           [{:headers {"" "SECRET"}} :header ""]
+           [{:headers {"Host" "SECRET"}} :header "Host"]
+           [{:headers {"content-length" "SECRET"}} :header "content-length"]
+           [{:url "http://SECRET host/"} :url nil]
+           [{:url "ftp://SECRET/"} :url nil]
+           [{:url "/SECRET"} :url nil]
+           [{:url "https:///SECRET"} :url nil]
+           [{:url ""} :url nil]
+           [{:url nil} :url nil]
+           [{:url nil :query {"a" "SECRET"}} :url nil]
+           [{:method "SEC RET"} :method nil]
+           [{:method ""} :method nil]
+           [{:method nil} :method nil]
+           [{:method 42} :method nil]]]
+    (testing (pr-str req)
+      (let [e (thrown #(http/request! (merge {:method :get :url "http://127.0.0.1:1/"} req)))]
+        (is (= (cond-> {:type :tools.agents.http/invalid-request :problem problem} header (assoc :header header))
+               (ex-data e)))
+        (is (nil? (some-> e ex-cause)) "the JDK's exception quotes the value")
+        (is (not (re-find #"SECRET|SEC RET" (str (some-> e ex-message)))))))))
