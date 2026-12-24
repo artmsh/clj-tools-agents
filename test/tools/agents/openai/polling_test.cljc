@@ -2,8 +2,7 @@
   "Deadlines, paging and answers of poll-root-turn and
    files-wait-for-processing, on a clock the fake transport and the sleeps
    move: nothing here waits."
-  (:require [clojure.string :as str]
-            [clojure.test :refer [deftest is testing]]
+  (:require [clojure.test :refer [deftest is testing]]
             [tools.agents.openai :as oai]
             [tools.agents.openai.agents :as agents]
             [tools.agents.openai.batches :as batches]
@@ -38,16 +37,14 @@
 
 (def ^:private polls
   "The two polls under one shape: :call takes the deadline and the interval."
-  [{:name    "poll-root-turn"
-    :call    (fn [deadline interval]
+  [{:call    (fn [deadline interval]
                (fn [client opts] (agents/poll-root-turn client "s" (assoc opts :timeout-ms deadline :interval-ms interval))))
     :timeout :tools.agents.openai/poll-timeout
     :pending {"data" [{"id" "t1" "status" "in_progress"}]}
     :final   {"data" [{"id" "t1" "status" "completed"}]}
     :result  {"id" "t1" "status" "completed"}
     :seen    (fn [data] (get-in data [:turn "status"]))}
-   {:name    "files-wait-for-processing"
-    :call    (fn [deadline interval]
+   {:call    (fn [deadline interval]
                (fn [client opts] (files/files-wait-for-processing client "f" (assoc opts :max-wait-ms deadline :poll-interval-ms interval))))
     :timeout :tools.agents.openai/wait-timeout
     :pending {"id" "f" "status" "in_progress"}
@@ -55,11 +52,8 @@
     :result  {"id" "f" "status" "processed"}
     :seen    (fn [data] (get-in data [:file "status"]))}])
 
-(defmacro ^:private each-poll [[binding] & body]
-  `(doseq [~binding polls] (testing (:name ~binding) ~@body)))
-
 (deftest a-poll-ends-by-its-deadline
-  (each-poll [{:keys [call timeout pending seen]}]
+  (doseq [{:keys [call timeout pending seen]} polls]
     (doseq [[deadline interval] [[1000 60000] [1000 1000] [1000 999] [10000 3000] [1 5000]]]
       (testing (str "deadline " deadline " interval " interval)
         (let [{:keys [data now requests]} (run-poll {} [{:body pending}] (call deadline interval))]
@@ -69,7 +63,7 @@
           (is (= (quot (dec (+ deadline interval)) interval) (count requests))))))))
 
 (deftest a-poll-gives-each-request-only-the-time-that-is-left
-  (each-poll [{:keys [call pending]}]
+  (doseq [{:keys [call pending]} polls]
     (is (= [10000 7000 4000 1000]
            (map :timeout-ms (:requests (run-poll {} [{:body pending}] (call 10000 3000))))))
     (is (= [500 500 500 500]
@@ -80,7 +74,7 @@
         "a client without a timeout gets one")))
 
 (deftest a-stalled-poll-ends-in-the-timeout-of-the-poll
-  (each-poll [{:keys [call timeout pending seen]}]
+  (doseq [{:keys [call timeout pending seen]} polls]
     (doseq [retries [0 2]]
       (testing (str "max-retries " retries)
         (let [{:keys [data now]} (run-poll {:max-retries retries} [{:body pending} {:takes 1000000 :body pending}] (call 5000 1000))]
@@ -89,7 +83,7 @@
           (is (= 5000 now)))))))
 
 (deftest a-poll-counts-the-backoff-of-its-retries
-  (each-poll [{:keys [call timeout pending]}]
+  (doseq [{:keys [call timeout pending]} polls]
     (let [{:keys [data now requests]}
           (run-poll {:max-retries 5} [{:status 503 :headers {"retry-after" "60"} :body {}}] (call 5000 1000))]
       (is (= timeout (:type data)))
@@ -103,12 +97,12 @@
         (is (= [0 2000 3000 4000] (map :at requests)))))))
 
 (deftest a-final-answer-wins-over-the-deadline
-  (each-poll [{:keys [call pending final result]}]
+  (doseq [{:keys [call pending final result]} polls]
     (is (= result (:value (run-poll {} [{:takes 9000 :deaf? true :body final}] (call 5000 1000)))))
     (is (= result (:value (run-poll {} [{:body pending} {:takes 9000 :deaf? true :body final}] (call 5000 1000)))))))
 
 (deftest a-poll-without-time-asks-once
-  (each-poll [{:keys [call timeout pending final result]}]
+  (doseq [{:keys [call timeout pending final result]} polls]
     (doseq [deadline [0 -5]]
       (is (= result (:value (run-poll {} [{:takes 300 :body final}] (call deadline 1000)))))
       (let [{:keys [data requests sleeps]} (run-poll {} [{:takes 300 :body pending}] (call deadline 1000))]
@@ -116,7 +110,7 @@
         (is (= [1 []] [(count requests) sleeps]))))))
 
 (deftest a-deadline-does-not-follow-the-wall-clock
-  (each-poll [{:keys [call pending final result]}]
+  (doseq [{:keys [call pending final result]} polls]
     (let [clock (atom 0)
           http  (let [n (atom 0)]
                   (fn [_] {:status 200 :headers {} :body (oai/write-json (if (< (swap! n inc) 3) pending final))}))
@@ -128,7 +122,7 @@
       (is (= 2000 @clock)))))
 
 (deftest an-http-error-of-a-poll-is-not-a-timeout
-  (each-poll [{:keys [call pending]}]
+  (doseq [{:keys [call pending]} polls]
     (is (= [:tools.agents.openai/not-found-error 404]
            ((juxt :type :status) (:data (run-poll {} [{:body pending} {:status 404 :body {}}] (call 5000 1000))))))
     (is (= [:tools.agents.openai/api-connection-error true]
