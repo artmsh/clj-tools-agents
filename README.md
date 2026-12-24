@@ -241,7 +241,7 @@ openai (and so openai.agents) and gemini clients:
   of the fetch makes a token that expires stale.
 - A source that returns no usable token (nil, blank, not a String, or with a
   control character) throws the client's `invalid-credentials`, and nothing is
-  sent.
+  sent. `token-cache` does not keep such a token: the next call fetches again.
 - On a 401 the client calls `(token/invalidate! src used-token)` and retries
   **once**, outside `:max-retries` and without backoff. A second 401 throws
   the usual authentication error (openai also invalidates the token again, as
