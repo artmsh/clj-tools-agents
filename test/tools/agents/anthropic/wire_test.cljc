@@ -9,7 +9,7 @@
             [tools.agents.anthropic.batches :as batches]
             [tools.agents.anthropic.credentials :as creds]
             [tools.agents.anthropic.support :refer [default-source err-type expired-creds json-reply leaks? oauth-config
-                                                    profile-dir recorder thrown]]
+                                                    oidc-config profile-dir profile-file recorder thrown]]
             [tools.agents.token :as token]))
 
 (defn- run
@@ -199,13 +199,14 @@
         (is (not (leaks? e "SECRET")))))))
 
 (deftest error-body-of-a-stream-has-to-end-in-time ; R75
-  (let [writer (java.io.PipedOutputStream.)
-        reader (java.io.PipedInputStream. writer)
-        client (a/client {:api-key "k" :max-retries 0 :timeout-ms 100
-                          :http (constantly {:status 400 :headers {} :body reader})})
-        e      (deref (future (thrown #(a/messages-stream client {}))) 10000 nil)]
-    (is (= [:tools.agents.anthropic.error/api-connection true] ((juxt :type :timeout?) (ex-data e))))
-    (.close writer)))
+  (doseq [[op call] {"messages-stream" #(a/messages-stream % {}) "events-stream" #(ma/sessions-events-stream % "s")}]
+    (let [writer (java.io.PipedOutputStream.)
+          reader (java.io.PipedInputStream. writer)
+          client (a/client {:api-key "k" :max-retries 0 :timeout-ms 100
+                            :http (constantly {:status 400 :headers {} :body reader})})
+          e      (deref (future (thrown #(call client))) 10000 nil)]
+      (is (= [:tools.agents.anthropic.error/api-connection true] ((juxt :type :timeout?) (ex-data e))) op)
+      (.close writer))))
 
 (deftest interruption-reaches-the-caller-and-nothing-is-sent-again ; R24
   (doseq [[what opts] {"a request" {:api-key "k"}
@@ -223,6 +224,30 @@
                             (catch Exception e e)
                             (finally (Thread/interrupted)))))
         (is (= 1 (count @requests)))))))
+
+(deftest interruption-does-not-cost-the-login ; R24
+  (testing "between the refresh and the write-back: the rotated token is stored"
+    (doseq [config [oauth-config (oidc-config)]]
+      (let [dir   (profile-dir config expired-creds)
+            src   (default-source dir (fn [_]
+                                        (.interrupt (Thread/currentThread))
+                                        (json-reply {"access_token" "new" "refresh_token" "rotated" "expires_in" 600})))
+            token (try (token/token! src) (catch Exception e e))
+            flag  (Thread/interrupted)]
+        (is (= ["new" true] [token flag]) "the caller still learns that it was interrupted")
+        (is (= "new" (get (a/read-json (slurp (profile-file dir "credentials"))) "access_token"))))))
+  (testing "before the file is read"
+    (let [src (default-source (profile-dir oauth-config (assoc expired-creds "expires_at" 99999999999)) (constantly nil))]
+      (.interrupt (Thread/currentThread))
+      (let [token (try (token/token! src) (catch Exception e e))]
+        (is (= ["OLDACCESSSECRET" true] [token (Thread/interrupted)]))))))
+
+(deftest request-body-that-is-no-json-is-refused-before-any-request ; R67, and one spelling per field
+  (doseq [body   [{:messages (java.io.ByteArrayInputStream. (byte-array 1))} (java.io.ByteArrayInputStream. (byte-array 1))
+                  {:model "a" "model" "b"}]
+          [op call] {"messages-create" #(a/messages-create %1 %2) "request!" #(a/request! %1 "t" {:path "/v1/x" :body %2})}]
+    (let [{:keys [error requests]} (run [(json-reply {})] {} #(call % body))]
+      (is (= [:tools.agents.anthropic.error/json-encode []] [(err-type error) requests]) (str op " " (type body))))))
 
 (deftest interrupted-refresh-of-a-profile ; R24
   (let [dir (profile-dir oauth-config expired-creds)
