@@ -370,3 +370,33 @@
       (is (= [InterruptedException 1] (posting cancel (java.io.IOException. "x" (InterruptedException. "y")) 202)))
       (is (= [transport-error 1] (posting (mcp/request 1 "x/y") lost 202)))
       (is (= [transport-error 1] (posting (mcp/notification "notifications/x") lost 202))))))
+
+(deftest a-cancellation-lost-on-a-real-connection-arrives
+  ;; The first connection is closed when the request has been read, without a
+  ;; byte in answer.
+  (with-open [server (java.net.ServerSocket. 0 5 (java.net.InetAddress/getByName "127.0.0.1"))]
+    (let [posts (atom 0)
+          serve (fn []
+                  (with-open [socket (.accept server)]
+                    (.setSoTimeout socket 10000)
+                    (let [in (.getInputStream socket)]
+                      (loop [text ""]
+                        (when-not (str/includes? text "requestId")
+                          (let [c (.read in)] (when-not (neg? c) (recur (str text (char c))))))))
+                    (when (= 2 (swap! posts inc))
+                      (doto (.getOutputStream socket)
+                        (.write (.getBytes "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\n\r\n" "UTF-8"))
+                        (.flush)))))
+          served (in-thread (fn [] (serve) (serve) :served))
+          t (http/connect! (str "http://127.0.0.1:" (.getLocalPort server) "/mcp"))]
+      (is (nil? ((:send! t) (mcp/cancelled-notification 1))))
+      (is (= :served (deref served 10000 :blocked)))
+      (is (= 2 @posts)))))
+
+(def ^:private ^:dynamic *who* nil)
+
+(deftest an-injected-http-sees-the-bindings-of-the-caller
+  (let [seen (atom nil)
+        t (http/connect! url {:http (fn [_] (reset! seen *who*) {:status 202 :headers {} :body ""})})]
+    (binding [*who* "me"] ((:send! t) (mcp/notification "notifications/x")))
+    (is (= "me" @seen))))
