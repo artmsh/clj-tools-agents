@@ -344,3 +344,9 @@
            (ex-data (thrown #(ts/client {:api-key "k" :max-retries n})))) (pr-str n))
     (is (= [:tools.agents.typesafe/invalid-options 0 0]
            (refused (assoc (ts/client {:api-key "k"}) :max-retries n))) (pr-str n))))
+
+(deftest a-body-no-transport-may-return-is-a-connection-error
+  (doseq [status [200 500] body [42 {}]]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status status :headers {} :body body}))
+          e (no-sleep (fn [] (thrown #(ts/decide (ts/client {:api-key "k" :http http :max-retries 1}) {}))))]
+      (is (= [:tools.agents.typesafe/api-connection-error 2] [(:type (ex-data e)) (count @calls)]) (pr-str status body)))))

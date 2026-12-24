@@ -500,3 +500,16 @@
       (is (= [:tools.agents.gemini/json-parse-error 1] (listing {nil body})) body)))
   (testing "no page has a model"
     (is (= [[] 1] (listing {nil "{}"})) "protobuf leaves an empty list out")))
+
+(deftest a-wrong-shape-is-a-typed-error
+  (doseq [chunk [42 "x" nil [] true]]
+    (is (= :tools.agents.gemini/json-parse-error
+           (:type (ex-data (thrown #(g/accumulate-stream [{"candidates" []} chunk]))))) (pr-str chunk)))
+  (testing "a body no transport may return is a failure of the injected :http"
+    (doseq [status [200 500] body [42 {} (input-stream "{}")]]
+      (let [{:keys [http calls]} (recording-http (fn [_] {:status status :headers {} :body body}))
+            e (binding [g/*sleep-fn* (fn [_])] (thrown #(g/generate-content (fake-client http :max-retries 1) "m" {})))]
+        (is (= [:tools.agents.gemini/api-connection-error 2] [(:type (ex-data e)) (count @calls)]) (pr-str status body))))
+    (let [{:keys [http]} (recording-http (fn [_] {:status 200 :headers {} :body 42}))
+          e (binding [g/*sleep-fn* (fn [_])] (thrown #(g/generate-content-stream (fake-client http) "m" {})))]
+      (is (= :tools.agents.gemini/api-connection-error (:type (ex-data e)))))))
