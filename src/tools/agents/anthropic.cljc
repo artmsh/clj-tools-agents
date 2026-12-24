@@ -1043,18 +1043,21 @@
       ;; Decoded here rather than via :decode, which sees only the data: the
       ;; SDK's Stream.__stream__ raises on the SSE event NAME `error` and
       ;; fills a missing data "type" from the event name.
-      :xform         (map (fn [{:keys [event data]}]
-                            (let [ev (if (= "error" event)
-                                       ;; the SDK raises even when an error
-                                       ;; event's data is not JSON
-                                       (try ((:read codec) data) (catch Exception _ nil))
-                                       ((:read codec) data))
-                                  ev (if (and (map? ev) (not (contains? ev "type")) (string? event))
-                                       (assoc ev "type" event)
-                                       ev)]
-                              (if (or (= "error" event) (error-event? ev))
-                                (throw (stream-error caller-name ev data @resp-hdrs))
-                                ev))))
+      ;; A frame with blank data is a keep-alive, in every stream.
+      :xform         (comp
+                      (remove #(str/blank? (:data %)))
+                      (map (fn [{:keys [event data]}]
+                             (let [ev (if (= "error" event)
+                                        ;; the SDK raises even when an error
+                                        ;; event's data is not JSON
+                                        (try ((:read codec) data) (catch Exception _ nil))
+                                        ((:read codec) data))
+                                   ev (if (and (map? ev) (not (contains? ev "type")) (string? event))
+                                        (assoc ev "type" event)
+                                        ev)]
+                               (if (or (= "error" event) (error-event? ev))
+                                 (throw (stream-error caller-name ev data @resp-hdrs))
+                                 ev)))))
       :on-read-error (fn [e]
                        (ex-info (str caller-name ": connection failed mid-stream: " e)
                                 {:type :tools.agents.anthropic.error/api-connection :status nil :body nil}
