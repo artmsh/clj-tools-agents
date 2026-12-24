@@ -164,8 +164,9 @@ Some JSON stays on the built-in codec: each namespace's public
 `openai.batches/batch-input-jsonl` (no client argument). A non-fn `:http` or
 a non-codec `:json` throws the client's `invalid-options` error at
 construction, and at each request for a client changed with `assoc`. A
-credential source you build yourself does not inherit the client's `:http`: pass it to `tools.agents.openai.credentials/workload-identity-source`
-and the metadata providers (`:http`), or to
+credential source you build yourself does not inherit the client's `:http`:
+pass it to `tools.agents.openai.credentials/workload-identity-source` and
+the metadata providers (`:http`), or to
 `tools.agents.anthropic.credentials` constructors (`:http-fn`). See
 [docs/divergences.md](docs/divergences.md).
 
