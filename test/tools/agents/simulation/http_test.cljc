@@ -199,7 +199,7 @@
 
 (def ^:private hosts
   ["localhost" "LocalHost" "127.0.0.1" "127.1" "127.0.0.01" "127.0.0.256" "128.0.0.1" "2130706433" "0x7f.0.0.1" "0.0.0.0" "[::1]" "[::]" "[0:0:0:0:0:0:0:1]"
-   "[::0001]" "[::ffff:127.0.0.1]" "[::1%25lo0]" "evil.example" "%6cocalhost"])
+   "[::0001]" "[::ffff:127.0.0.1]" "[::1%25lo0]" "evil.example" "%6cocalhost" "localhost.evil.example" "127.0.0.1.evil.example"])
 
 (defn- url-case [r]
   (if (one-in? r 4)
@@ -208,6 +208,14 @@
      :url (apply str (concat [(pick r ["http://" "https://" "http://" "HTTP://" "ftp://" "//" "http:/" "" " http://"])]
                              (many r 1 3 #(weighted r [[6 (pick r hosts)] [2 (pick r ["@" "." ":80" ":" "\\" "#" "?" "/" "%00" "\t" ":u:p@"])]]))
                              [(pick r ["" "" ":1" "/v1" "/@"])]))}))
+
+(defn- address-text?
+  "Is host the text of an address? InetAddress would ask a name server for
+   anything else, 3. and 127.0.0.256 too."
+  [host]
+  (or (re-matches #"\[[0-9a-fA-F:.]+\]" host)
+      (when-let [[_ & octets] (re-matches #"(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})" host)]
+        (every? #(<= (parse-long %) 255) octets))))
 
 (defn- loopback-address? [host]
   (let [address (.getHostAddress ^java.net.InetAddress (java.net.InetAddress/getByName host))]
@@ -218,7 +226,7 @@
         host    (some-> uri .getHost)
         ;; Only the text of an address is given to InetAddress, so nothing asks a name server.
         local?  (and host (or (= "localhost" (str/lower-case host))
-                              (and (re-matches #"[0-9.]+|\[[0-9a-fA-F:.%]+\]" host) (loopback-address? host))))
+                              (and (address-text? host) (loopback-address? host))))
         problem (validate/loopback-problem url)
         user    (validate/userinfo-problem url)]
     (cover! (if problem :refused :loopback))

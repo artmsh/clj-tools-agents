@@ -128,7 +128,7 @@
                   (a/request! client "caller" {:method :get :path "/v1/x" :headers headers}))
         split   (fn [s] (remove str/blank? (map str/trim (str/split (str s) #","))))
         want    (into #{} (concat (mapcat split betas) (split extra) (when agents? [ma/beta]) (when (= :auth-token auth) ["oauth-2025-04-20"])))
-        sent    (filter (fn [[k _]] (= "anthropic-beta" (str/lower-case (name k)))) @seen)
+        sent    (filter (fn [[k v]] (and (some? v) (= "anthropic-beta" (str/lower-case (name k))))) @seen)
         got     (when (seq sent) (str/split (val (first sent)) #","))]
     (cover! [auth agents? (count want)])
     (cond (> (count sent) 1)                  {:class :twice :detail sent}
