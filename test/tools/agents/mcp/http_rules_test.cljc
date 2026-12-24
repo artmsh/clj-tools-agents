@@ -123,8 +123,7 @@
             status (fn [path] (:status (transport/request! {:method :post :url (str "http://127.0.0.1:" port path) :timeout-ms 20000
                                                             :headers (http/request-headers message) :body (mcp/write-json message)})))]
         (doseq [[path expected] [["/mcp" 200] ["/mcp?a=1" 200] ["/other" 404] ["/" 404] ["/mcpx" 404] ["/mcpx/mcp" 404]
-                                 ;; the JDK's server matches a prefix (documented)
-                                 ["/mcp/x" #?(:bb 404 :clj 200)]]]
+                                 ["/mcp/x" 404] ["/mcp/" 404] ["/MCP" 404] ["/%6dcp" 404]]]
           (is (= expected (status path)) path)))
       (is (instance? java.io.IOException
                      (try (let [again (http/serve! srv {:port port})] ((:stop! again)) nil)
