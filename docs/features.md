@@ -123,31 +123,31 @@ Details: [mcp](mcp.md).
 
 ### Writing a server
 
-- **M1** declare tools, resources, templates and prompts as data and get a server, in order to test it as a function from message to response. `handle` does no I/O, and capabilities follow from what is registered. A missing handler or a duplicate tool or prompt name is refused at construction. (`926c979`)
-- **M2** return a string, vector or map from a tool, in order not to build result envelopes. An exception in a tool becomes a result with `isError`, which the model can read. Arguments are not checked against the input schema. (`926c979`)
+- **M1** declare tools, resources, templates and prompts as data and get a server, in order to test it as a function from message to response. `handle` does no I/O, and capabilities follow from what is registered. A missing handler, a name or URI used twice, or a URI template that cannot be matched is refused at construction. A template variable is one path segment and arrives still percent-encoded. (`926c979`, `cce142c`, `bde9db8`)
+- **M2** return a string, vector or map from a tool, in order not to build result envelopes. An exception in a tool becomes a result with `isError`, which the model can read. Arguments always arrive as a map but are not checked against the input schema. A value JSON cannot hold gives an error answer, and the server goes on. (`926c979`, `424cb50`)
 - **M3** have each request checked for its protocol version and client capabilities, in order to follow a revision that has no handshake. Missing metadata gives -32602; an unsupported version gives -32022 with the supported list. (`926c979`)
-- **M4** page long lists, complete arguments, and report progress and log lines, in order to serve large catalogues and slow tools. A bad cursor gives -32602, completions stop at 100 values, and progress and logs are sent only to a client that asked. (`926c979`, `b98350b`)
+- **M4** page long lists, complete arguments, and report progress and log lines, in order to serve large catalogues and slow tools. A bad cursor gives -32602, completions stop at 100 values, and progress and logs are sent only to a client that asked and only until the answer. (`926c979`, `b98350b`, `5db89e9`)
 - **M5** ask the client for input in the middle of a call, in order to confirm or complete it. The server returns an input request and the client repeats the call with the answer. Protecting `requestState` from tampering is the handler's job. (`926c979`)
-- **M6** notify subscribers of changes, in order to keep their lists fresh. A listener first gets an acknowledgment and then only what it asked for. (`926c979`, `b98350b`)
+- **M6** notify subscribers of changes, in order to keep their lists fresh. A listener first gets an acknowledgment and then only what it asked for, each change once and none after it cancelled. (`926c979`, `b98350b`, `75cc149`)
 
 ### Transports
 
-- **M7** serve over stdio, in order to be started by a desktop client. Each message is one line, stdout carries nothing else, `log!` writes to stderr, and end of input ends the server. A malformed message should get an error and leave the server running; today some end it (Known limits). (`cbb0346`, #64)
-- **M8** accept clients that still send the older `initialize`, in order to work with Claude Code. This is opt-in with `:legacy-handshake?`, and answers in the transport without changing the core. (`b39620a` → `957cfbf`)
-- **M9** serve over Streamable HTTP on both runtimes, in order to reach a server over the network. It listens on 127.0.0.1 unless told otherwise; port 0 picks a free port and `:stop!` releases it. Only POST is accepted, mismatched mirrored headers give 400, and a foreign `Origin` gives 403 only when `:allowed-origins` is set. (`b8bf4c3` → `678ec02`, #59)
+- **M7** serve over stdio, in order to be started by a desktop client. Each message is one line, stdout carries nothing else, what a handler prints and `log!` go to stderr, and end of input ends the server. A malformed message gets an error and leaves the server running. (`cbb0346`, #64, `be5184e`)
+- **M8** accept clients that still send the older `initialize`, in order to work with Claude Code. This is opt-in with `:legacy-handshake?`, and answers in the transport without changing the core. The answer names the instructions and the kinds of things the server has, for the revisions 2024-11-05 to 2025-11-25. (`b39620a` → `957cfbf` → `75cc149`)
+- **M9** serve over Streamable HTTP on both runtimes, in order to reach a server over the network. It listens on 127.0.0.1 unless told otherwise; port 0 picks a free port and `:stop!` releases it. Requests are handled in parallel, and a body over `:max-body-bytes` (64 MiB) gives 413. Only POST is accepted, mirrored headers that contradict the body give 400, and an `Origin` that is neither loopback nor in `:allowed-origins` gives 403. (`b8bf4c3` → `678ec02`, #59, `8a4c245`, `3ad29d9`, `60afd3c`)
 
 ### Using a server
 
-- **M10** discover a server, call its tools, and read its resources and prompts, in order to use it from code. Protocol errors are thrown with their own types; a tool's `isError` result is returned. (`1e11fc0`)
+- **M10** discover a server, call its tools, and read its resources and prompts, in order to use it from code. Protocol errors are thrown with their own types; a tool's `isError` result is returned. An answer the protocol does not allow is an error too, never a result. (`1e11fc0`, `28c9d3a`)
 - **M11** have a server's input requests answered by my handlers, in order to finish such calls automatically. At most 5 rounds are made, and a request for a capability I did not declare is refused. (`1e11fc0`)
-- **M12** start a stdio server as a child process and stop it cleanly, in order to leave no process behind. `:close!` closes its input and waits for it to exit. (`cbb0346`)
-- **M13** receive HTTP notifications as they arrive, in order to react while a stream is open. Sending a listen request blocks its thread for the life of the stream; `cancel!` or `:close!` ends it. (`5e21549`, #44)
+- **M12** start a stdio server as a child process and stop it cleanly, in order to leave no process behind. `:close!` closes its input, waits 2 seconds (`:close-timeout-ms`), and then ends it with a signal. Many threads can share one client, and a server that dies gives each waiting call an error. (`cbb0346`, `084acd4`)
+- **M13** receive HTTP notifications as they arrive, in order to react while a stream is open. Sending a listen request blocks its thread for the life of the stream; `cancel!` or `:close!` ends it, and any other request, at any moment. A tool's `x-mcp-header` arguments are mirrored in headers once the tool has been listed. (`5e21549`, #44, `2e32ad9`)
 - **M14** start from working examples, in order to see each part of the protocol in use. The everything server has 16 tools, 107 resources, 3 templates and 4 prompts (**main**); weather and search are small ones. (`b98350b`, `cbb0346`, `e595fe9`)
 
 ## Known limits
 
-- **Stdio server:** valid JSON that is not a request object, a batch, or `params` or `_meta` of the wrong shape ends the process, as does very deep nesting. The -32700 reply has no `"id": null`. (#64, dk 2124)
-- **Older MCP handshake:** the reply omits `:instructions`, echoes any protocol version, and always advertises `tools` alone, so such a client is not told of resources or prompts (`src/tools/agents/mcp/stdio.cljc:151-165`). (#64, #65, dk 2136)
+- **Stdio server:** it handles one message at a time, so a slow tool holds up the next request, a `ping` and a cancellation. (`cbb0346`)
+- **Older MCP handshake:** such a client is not told of list changes or resource updates, because it cannot open a listen stream, and a JSON-RPC batch is refused. (`75cc149`, #64, #65)
 - **HTTP server streams:** notifications are collected and sent with the response, so progress is not live and a listen stream ends after its acknowledgment. The JVM matches `:path` as a prefix and Babashka exactly. (`b8bf4c3`, `678ec02`)
 - **MCP Tasks and other revisions** are not implemented, apart from the older handshake over stdio. (`926c979`)
 - **Anthropic profile write-back:** a process killed during it can leave a temporary file with tokens, mode 0600, beside the credentials file. (`700b6f5`)
@@ -157,16 +157,3 @@ Details: [mcp](mcp.md).
 - **Not ported from python-genai:** files, caches, tunings, embeddings, chats, the Live API and Vertex AI. (`97cea99`)
 - **Reused connections:** one the server has already closed fails once. Retries hide this, but `http/request!` and `:max-retries 0` show it. (#48)
 - **Minimum Babashka:** CI installs the latest release, so 1.12.206 is not tested on each change. Windows is not tested at all. (`71547e5`, `eb06c7a`)
-
-## Contradictions
-
-Left as they are, because this pass writes no other document. The code was run on Babashka where a line says "run"; the others were compared by reading.
-
-- **HTTP code per runtime:** `src/tools/agents/mcp/stdio.cljc:7-9` describes a leaf behind a reader conditional; `http/request!` has none, as `docs/openai.md` and `docs/divergences.md` say. (`83237b6`)
-- **Records or maps:** `docs/mcp.md:16-19` and `src/tools/agents/mcp/server.cljc:96-97` say the provider clients are plain maps; they are records, and only the MCP server and client are maps (run). (`7190a4e`)
-- **Suite sizes:** `docs/mcp.md:563-565` gives old counts for every suite but MCP and omits TypeSafe; **main** has 118 core, 320 Anthropic, 342 OpenAI, 78 Gemini, 9 fusion and 16 TypeSafe tests on the JVM. (`cbb0346`)
-- **Listening over stdio:** a comment at `src/tools/agents/mcp/stdio.cljc:335-338` says `:send!` cannot carry it; `docs/mcp.md:312` says it can, and it did (run). (`5e21549`)
-- **MCP transport failures:** `docs/mcp.md:416` types any failure as `transport`; `docs/mcp.md:118-119` says all but a timeout propagate unwrapped, and a refused connection did (run). (`cc2d767`)
-- **MCP parse error id:** `docs/mcp.md:612` promises a null id; the reply has no `id` key (run). (#64)
-- **Advertised capabilities:** `docs/mcp.md:217` says a server cannot advertise tools it lacks; the older handshake always advertises them, also for a server with resources only (run). (`957cfbf`)
-- **Misplaced header annotations:** `src/tools/agents/mcp/http.cljc:217-218` says `validate-x-mcp-headers` reports an `x-mcp-header` under `items` as unreachable; it returns no problem (run). (`b8bf4c3`)

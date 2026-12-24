@@ -39,13 +39,21 @@
    conditional; `search!` above it is plain, portable clojure.core, and takes
    its `http-get!` as an argument so it is exact rather than approximate to
    test."
-  (:require [tools.agents.schema :as schema]
+  (:require [clojure.string :as str]
+            [tools.agents.schema :as schema]
+            [tools.agents.mcp :as mcp]
             [tools.agents.mcp.server :as server]
             [tools.agents.mcp.stdio :as stdio]
             #?@(:bb [[babashka.http-client]] :clj [])))
 
 
 (def default-searxng-url "https://sear.xng")
+
+(defn searxng-url
+  "The instance to use for the value of SEARXNG_URL: a blank variable counts
+   as unset."
+  [env-value]
+  (if (str/blank? env-value) default-searxng-url env-value))
 
 (defn- url-encode
   "Percent-encode a query-string value. `URLSearchParams` did this in the TS
@@ -97,7 +105,7 @@
 (defn search-server
   "`new McpServer({ name: \"search-mcp\", version: \"1.0.0\" })` plus its one
    `server.tool(\"search\", ...)` registration."
-  ([] (search-server http-get! (or (System/getenv "SEARXNG_URL") default-searxng-url)))
+  ([] (search-server http-get! (searxng-url (System/getenv "SEARXNG_URL"))))
   ([fetch searxng-url]
    (server/server
     {:name "search-mcp"
@@ -106,7 +114,11 @@
      [{:name "search"
        :description "Search the web via a self-hosted SearXNG instance. Returns results as JSON."
        :input-schema (schema/object {:query (schema/string {"description" "Search query"})} [:query])
-       :handler (fn [_ctx args] (search! fetch searxng-url (get args "query")))}]})))
+       :handler (fn [_ctx args]
+                  (let [query (get args "query")]
+                    (when-not (string? query)
+                      (mcp/invalid-params! "\"query\" must be a string"))
+                    (search! fetch searxng-url query)))}]})))
 
 ;; TS original's `await server.connect(new StdioServerTransport())`.
 (defn -main [& _]

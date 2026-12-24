@@ -223,6 +223,12 @@
            "id" id
            "error" (prune {"code" code "message" message "data" data})})))
 
+(defn request-id?
+  "Can x be the id of a request? The schema types RequestId as string or
+   number; an answer to anything else carries no id at all."
+  [x]
+  (or (string? x) (number? x)))
+
 (defn request? [m] (and (map? m) (contains? m "method") (contains? m "id")))
 (defn notification? [m] (and (map? m) (contains? m "method") (not (contains? m "id"))))
 (defn error-response? [m] (and (map? m) (contains? m "error")))
@@ -291,16 +297,24 @@
   [message]
   (error! header-mismatch message))
 
+(defn throwable-text
+  "What may be said about a throwable to the other side: its message, or its
+   class name when it has none. Never `(str e)`, which for an ex-info prints
+   the ex-data as well."
+  [^Throwable e]
+  (let [message (ex-message e)]
+    (if (str/blank? message) (.getName (class e)) message)))
+
 (defn error-ex->response
-  "Turn an exception thrown by a handler into a JSON-RPC error response. A
+  "Turn anything a handler threw into a JSON-RPC error response. A
    `error!`-thrown protocol error keeps its code and data; anything else is
-   -32603, with the message but never the stack trace."
+   -32603, with the message but never the ex-data or the stack trace."
   [id e]
   (let [d (ex-data e)]
     (if (= :tools.agents.mcp.error/protocol (:type d))
       (error-response id (:code d) (or (ex-message e) "error") (:data d))
       (error-response id internal-error
-                      (str "Internal error: " (or (ex-message e) (str e)))))))
+                      (str "Internal error: " (throwable-text e))))))
 
 ;; ---------------------------------------------------------------------------
 ;; `_meta`
