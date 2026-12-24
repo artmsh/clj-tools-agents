@@ -318,7 +318,9 @@ the end-turn event arrives before retrieve reports idle and an immediate
 archive would fail. `(ma/wait-for-idle-status client sid max-wait-ms)`
 overrides that deadline; expiration returns nil too. At least one poll is
 made, and the deadline bounds the whole call: a poll's timeout and its retries
-are cut to the time left. Only a token exchange keeps its own 30 s.
+are cut to the time left. Only a token exchange keeps its own 30 s. With a
+deadline of 0 there is one poll, with the client's own timeout and no retry. An
+HTTP error is thrown whatever the deadline, also when no time is left to retry it.
 
 As in the Python helper, termination returns nil immediately without
 polling, EOF proceeds to the idle poll, and other idle reasons (including
@@ -375,8 +377,10 @@ session was rescheduled after it), a termination
 throws `session-terminated`, and a paused `requires_action` is returned with
 the `event_ids` the guide names as the calls still to answer. Otherwise it
 awaits the stream, and also when a user event that starts work (a message, a
-tool result, a confirmation; not an interrupt) follows the last idle: a turn is
-pending then. A `session.error` the history already has for the turn in
+tool result, a confirmation; not an interrupt) follows the last idle, or was
+sent before it and is still queued, with a `processed_at` of null: a turn is
+pending then. A message queued behind a `requires_action` does not count, it waits
+for the answers to the open calls. A `session.error` the history already has for the turn in
 progress counts as if the stream had brought it, a terminal one at once;
 `:on-event` sees only the events of the stream. `current-idle` is the bare locator (the last status event
 when it is an idle, whatever its stop reason).

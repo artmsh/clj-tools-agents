@@ -534,12 +534,13 @@
 (defn- generate-refresh []
   {:kind (pick [:user-oauth :user-oauth :oidc])
    :ops  (times (+ 3 (rint 22))
-                #(let [op (weighted [:token 30 :advance 22 :back 5 :invalidate 10 :server 18 :login 5 :lock 5 :unlock 5 :callers 8 :restart 4])]
+                #(let [op (weighted [:token 30 :advance 22 :back 5 :invalidate 10 :server 18 :login 5 :lock 5 :unlock 5 :callers 8 :restart 4 :interrupted 10])]
                    (case op
                      :advance [op (pick [1 30 100 299 400 700 5000])]
                      :back    [op (pick [1 100 1000 100000])]
                      :server  [op (weighted [:ok 8 :keep 3 500 2 429 1 401 2 400 1 :cut 1 :no-lifetime 1 :down 1])]
                      :callers [op (+ 2 (rint 5))]
+                     :interrupted [op (rint 4) (pick [:before-the-answer :after-the-answer])]
                      [op])))})
 
 (defn- token-endpoint
@@ -621,7 +622,11 @@
 (defn- check-refresh [{:keys [kind ops]}]
   (let [dir    (temp-dir)
         lock!  #(chmod! (file dir "credentials") (if % "r-x------" "rwx------"))
-        [http server] (token-endpoint kind)
+        [answer server] (token-endpoint kind)
+        gate   (atom nil) ; while it is set, the server takes a request and does not answer
+        http   (fn [req]
+                 (when-let [{:keys [arrived release]} @gate] (deliver arrived true) @release)
+                 (answer req))
         clock  (atom 1766500000000)
         source #(:credential-source (creds/profile-source {:profile "p" :config-dir dir :getenv {} :http-fn http
                                                            :now-ms (fn [] @clock)}))
@@ -645,7 +650,34 @@
                      (if again? (< posted posts) (not= posted posts))
                      {:problem {:kind [:posts kinds] :want posts :got posted}}
                      :else world)))
-        step   (fn [{:keys [src cache last] :as w} [op x]]
+        ;; One caller is interrupted while the server has not answered yet;
+        ;; the others come before or after the answer. What it began is done
+        ;; to its end, once, and theirs (R81).
+        interrupted
+        (fn [{:keys [src] :as w} others when-]
+          (let [{:keys [result posts world]} (expected-fetch (assoc w :now @clock) @server)
+                before  (:posts @server)
+                g       (reset! gate {:arrived (promise) :release (promise)})
+                stopped (promise)
+                thread  (doto (Thread. ^Runnable (fn [] (deliver stopped (outcome #(token/token! src))))) (.setDaemon true) (.start))
+                _       (deref (:arrived g) 20000 nil)
+                ask-all (fn [n] (mapv (fn [_] (future (call src))) (range n)))
+                early   (when (= when- :before-the-answer) (ask-all others))
+                _       (.interrupt thread)
+                error   (:error (deref stopped 20000 nil))
+                _       (do (reset! gate nil) (deliver (:release g) true))
+                answers (mapv deref (into (vec early) (ask-all (if early 1 (inc others)))))
+                posted  (- (:posts @server) before)
+                failed? (= :error (first result))
+                kinds   [(:answer @server) (first result)]]
+            (cond
+              (not (instance? InterruptedException error)) {:problem {:kind [:not-interrupted kinds] :got error}}
+              (some :leak answers) {:problem {:kind [:leak kinds] :leaked (some :leak answers)}}
+              (not (every? #(if failed? (= :error (first (:result %))) (= result (:result %))) answers))
+              {:problem {:kind [:interrupted kinds] :want result :got answers}}
+              (if failed? (< posted posts) (not= posted posts)) {:problem {:kind [:interrupted-posts kinds] :want posts :got posted}}
+              :else world)))
+        step   (fn [{:keys [src cache last] :as w} [op x when-]]
                  (case op
                    :advance    (do (swap! clock + (* 1000 x)) w)
                    :back       (do (swap! clock - (* 1000 x)) w)
@@ -666,7 +698,10 @@
                                    (put-credentials! dir kind disk)
                                    (assoc w :disk disk)))
                    :token      (ask w 1)
-                   :callers    (ask w x)))]
+                   :callers    (ask w x)
+                   :interrupted (if (and (= kind :user-oauth) (pos? (:posts (expected-fetch (assoc w :now @clock) @server))))
+                                  (interrupted w x when-)
+                                  (ask w 1))))]
     (try
       (spit (file dir "jwt") "JWTx")
       (put! dir "configs" "p"

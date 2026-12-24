@@ -115,8 +115,8 @@ The fn has exactly `request!`'s contract:
   that as its connection error and retries it);
 - for `:as :stream` the body is a `java.io.InputStream`; a String or byte[]
   body is accepted and wrapped;
-- what it writes into its own exceptions is its responsibility: the client
-  keeps them as the cause of its connection error, so leave credentials out.
+- it ends the exchange itself after `:timeout-ms`; the client sets no timer of
+  its own.
 
 What your fn writes into its own exceptions is your fn's responsibility: the
 client repeats their message and attaches them as the cause, so do not put
