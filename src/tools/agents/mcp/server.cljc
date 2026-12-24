@@ -21,7 +21,7 @@
    passes on each request'. So a server that needs it closes over its own
    atom in its handlers and takes a server-minted handle as an ordinary tool
    ARGUMENT — never as an implicit property of the connection. See
-   examples/mcp/everything.clj, which does exactly this for the session
+   examples/mcp/everything.cljc, which does exactly this for the session
    resources the pre-2026-07-28 everything server kept per connection.
 
    SPEC RULES ENFORCED HERE RATHER THAN LEFT TO EACH HANDLER — each has a
@@ -67,6 +67,8 @@
 ;; Registration
 ;; ---------------------------------------------------------------------------
 
+(declare parse-uri-template)
+
 (defn- index-by-name
   "Preserve registration order (the spec SHOULDs a deterministic `tools/list`
    order so clients can cache and prompt-cache hit), while giving O(1)
@@ -111,6 +113,8 @@
      :resource-templates  {:name :title :uri-template :description
                            :mime-type :annotations :icons :meta
                            :handler (fn [ctx uri variables] ...)}
+                          (see `match-uri-template` for what a variable
+                          matches)
      :prompts             {:name :title :description :arguments :icons :meta
                            :handler (fn [ctx arguments] ...)}
 
@@ -159,6 +163,7 @@
   (let [tools (mapv (comp (partial require-handler! "tool") (partial require-name! "tool")) tools)
         resources (mapv (comp (partial require-handler! "resource") (partial require-name! "resource")) resources)
         templates (mapv (comp (partial require-handler! "resource template") (partial require-name! "resource template")) resource-templates)
+        _ (run! (comp parse-uri-template :uri-template) templates)
         prompts (mapv (comp (partial require-handler! "prompt") (partial require-name! "prompt")) prompts)]
     (cond->
      {:info (into {} (remove (fn [[_ v]] (nil? v))
@@ -287,51 +292,106 @@
 
 ;; ---------------------------------------------------------------------------
 ;; URI templates — RFC 6570 simple string expansion, matched by scanning
-;; rather than by regex, so the split points are exactly the two the RFC
-;; defines and nothing else can be read as a metacharacter.
+;; rather than by regex, so nothing in a template can be read as a
+;; metacharacter and a URI is scanned once.
 ;; ---------------------------------------------------------------------------
+
+(defn- bad-template! [template problem]
+  (throw (ex-info (str "tools.agents.mcp.server: URI template " (pr-str template) " " problem)
+                  {:type :tools.agents.mcp.error/invalid-registration :uri-template template})))
+
+(defn- check-segments! [template segs]
+  (let [vars (keep (fn [[kind v]] (when (= :var kind) v)) segs)]
+    (doseq [v vars]
+      (when-not (re-matches #"[A-Za-z0-9_%-]+(\.[A-Za-z0-9_%-]+)*" v)
+        (bad-template! template (str "has the expression {" v "}: only a plain variable name is supported, no operator or modifier"))))
+    (when-not (or (empty? vars) (apply distinct? vars))
+      (bad-template! template "uses a variable twice"))
+    (when (some (fn [[a b]] (= :var (first a) (first b))) (partition 2 1 segs))
+      (bad-template! template "has two variables without a separator between them"))
+    (when (some (fn [[kind v]] (and (= :lit kind) (str/includes? v "}"))) segs)
+      (bad-template! template "has a } without a {"))
+    segs))
 
 (defn parse-uri-template
   "Split a template into alternating literal and variable segments:
-   \"demo://x/{id}\" -> [[:lit \"demo://x/\"] [:var \"id\"]]."
+   \"demo://x/{id}\" -> [[:lit \"demo://x/\"] [:var \"id\"]].
+
+   Takes the {var} form of RFC 6570 only. Throws
+   ::error/invalid-registration for a template that could never be matched,
+   or not in one way: an unterminated or empty {}, an operator or modifier
+   ({+path}, {?q}, {a*}), a variable used twice, two variables next to each
+   other."
   [template]
+  (when-not (and (string? template) (seq template))
+    (bad-template! template "is not a non-empty string"))
   (loop [s template acc []]
     (let [open (str/index-of s "{")]
       (if (nil? open)
-        (if (seq s) (conj acc [:lit s]) acc)
+        (check-segments! template (if (seq s) (conj acc [:lit s]) acc))
         (let [close (str/index-of s "}" open)]
           (when (nil? close)
-            (throw (ex-info (str "tools.agents.mcp.server: unterminated {var} in URI template " (pr-str template))
-                            {:type :tools.agents.mcp.error/invalid-registration})))
+            (bad-template! template "has a { without a }"))
           (recur (subs s (inc close))
                  (cond-> acc
                    (pos? open) (conj [:lit (subs s 0 open)])
                    true (conj [:var (subs s (inc open) close)]))))))))
 
+(defn- segment-value?
+  "Can v be the value of a variable? One non-empty path segment, and not the
+   dot segment that names this or the parent directory, percent-encoded or
+   not: a handler may well put it into a file name."
+  [v]
+  (not (or (= "" v)
+           (str/includes? v "/")
+           (contains? #{"." ".."} (str/replace v #"(?i)%2e" ".")))))
+
+(defn- up-to-literal
+  "[value rest] of a variable that is followed by lit: the shortest value
+   that is allowed, or nil."
+  [s lit]
+  (loop [from 1]
+    (when-let [idx (when (<= from (count s)) (str/index-of s lit from))]
+      (let [v (subs s 0 idx)]
+        (cond
+          (segment-value? v) [v (subs s (+ idx (count lit)))]
+          (str/includes? v "/") nil
+          :else (recur (inc idx)))))))
+
 (defn match-uri-template
   "Match `uri` against `template`, returning a map of variable name -> value,
-   or nil. Variables never match the empty string, and a variable followed by
-   a literal matches lazily up to that literal's next occurrence."
+   or nil.
+
+   A variable is one path segment: never empty, never with a \"/\" in it, and
+   never \".\" or \"..\" (nor %2e for a dot). It ends at the first occurrence of
+   the literal after it that leaves such a value, and the last variable takes
+   what is left: \"x://{a}-{b}\" on \"x://1-2-3\" is 1 and 2-3, \"x://{a}.json\" on
+   \"x://a.json.json\" is a.json.
+
+   The value is the text of the URI as it came, percent-encoded or not. A
+   handler that decodes it has to check the result again: %2F becomes \"/\"."
   [template uri]
   (loop [segs (parse-uri-template template) s uri vars {}]
     (if (empty? segs)
       (when (empty? s) vars)
       (let [[kind v] (first segs)
-            rest-segs (next segs)]
+            [_ lit] (second segs)
+            others (drop 2 segs)]
         (cond
           (= kind :lit)
-          (when (str/starts-with? s v) (recur rest-segs (subs s (count v)) vars))
+          (when (str/starts-with? s v) (recur (rest segs) (subs s (count v)) vars))
 
-          ;; trailing variable: takes the remainder, which must be non-empty
-          (empty? rest-segs)
-          (when (seq s) (assoc vars v s))
+          (nil? lit)
+          (when (segment-value? s) (assoc vars v s))
+
+          (empty? others)
+          (when (str/ends-with? s lit)
+            (let [value (subs s 0 (- (count s) (count lit)))]
+              (when (segment-value? value) (assoc vars v value))))
 
           :else
-          (let [[_ lit] (first rest-segs)
-                idx (str/index-of s lit)]
-            (when (and idx (pos? idx))
-              (recur (next rest-segs) (subs s (+ idx (count lit)))
-                     (assoc vars v (subs s 0 idx))))))))))
+          (when-let [[value more] (up-to-literal s lit)]
+            (recur others more (assoc vars v value))))))))
 
 (defn- find-template [srv uri]
   (some (fn [t] (when-let [vars (match-uri-template (:uri-template t) uri)]
