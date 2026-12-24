@@ -148,7 +148,7 @@ Details: [mcp](mcp.md).
 
 - **Stdio server:** it handles one message at a time, so a slow tool holds up the next request, a `ping` and a cancellation. (`cbb0346`)
 - **Older MCP handshake:** such a client is not told of list changes or resource updates, because it cannot open a listen stream, and a JSON-RPC batch is refused. (`75cc149`, #64, #65)
-- **HTTP server streams:** notifications are collected and sent with the response, so progress is not live and a listen stream ends after its acknowledgment. The JVM matches `:path` as a prefix and Babashka exactly. (`b8bf4c3`, `678ec02`)
+- **HTTP server streams:** notifications are collected and sent with the response, so progress is not live and a listen stream ends after its acknowledgment. (`b8bf4c3`, `678ec02`)
 - **MCP Tasks and other revisions** are not implemented, apart from the older handshake over stdio. (`926c979`)
 - **Anthropic profile write-back:** a process killed during it can leave a temporary file with tokens, mode 0600, beside the credentials file. (`700b6f5`)
 - **Not verified live:** Anthropic workload identity, profiles and vaults; OpenAI workload identity and Azure, and in its Agents API event streaming, vaults, templates, subagents and session updates; TypeSafe's own host, which was reached only through a gateway. They are tested against mock servers built from the vendors' documents. (`221ef42`, `700b6f5`, `6935660`, `4bd8c50`, `21ac3a4`, #49, `e5e53a3`)

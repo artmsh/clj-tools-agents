@@ -5,6 +5,7 @@
             [clojure.test :refer [deftest is testing]]
             [tools.agents.http :as transport]
             [tools.agents.mcp :as mcp]
+            [tools.agents.mcp.hostile :as hostile]
             [tools.agents.mcp.http :as http]
             [tools.agents.mcp.server :as server]))
 
@@ -49,6 +50,26 @@
         (is (= "ok" (text-of (post (:port s) (call-message "open")))))
         (is (= (repeat n "opened") (map #(deref % 20000 :timeout) calls)))))))
 
+(deftest no-more-handlers-at-once-than-the-jdk-has-cheap-threads-for
+  ;; before JDK 24 a pool of 200 threads, then one per request
+  (let [n 210
+        at-once (if (< (parse-long (System/getProperty "java.specification.version")) 24) 200 n)
+        running (atom 0)
+        gate (promise)
+        srv (server/server {:name "s" :tools [{:name "wait" :handler (fn [_ _] (swap! running inc) (deref gate 60000 "gave up"))}]})]
+    (with-server [s (http/serve! srv nil)]
+      (let [calls (mapv (fn [_] (let [p (promise)]
+                                  (doto (Thread. (fn [] (deliver p (try (text-of (post (:port s) (call-message "wait")))
+                                                                        (catch Exception e (class e))))))
+                                    (.setDaemon true) (.start))
+                                  p))
+                        (range n))]
+        (loop [left 1000] (when (and (pos? left) (< @running at-once)) (Thread/sleep 10) (recur (dec left))))
+        (Thread/sleep 300)
+        (is (= at-once @running))
+        (deliver gate "opened")
+        (is (= {"opened" n} (frequencies (map #(deref % 20000 :timeout) calls))) "those that waited are served as well")))))
+
 (defn- half-request [port text]
   (let [socket (java.net.Socket. "127.0.0.1" (int port))]
     (.write (.getOutputStream socket) (.getBytes ^String text "UTF-8"))
@@ -69,6 +90,54 @@
           (dotimes [_ 5]
             (is (= "ran" (text-of (post (:port s) (call-message "t"))))))
           (finally (run! #(.close ^java.net.Socket %) sockets)))))))
+
+(deftest a-client-that-leaves-during-its-call-is-noticed-by-no-other
+  (let [n 5
+        waiting (java.util.concurrent.CountDownLatch. (* 2 n))
+        left (promise)
+        done (java.util.concurrent.CountDownLatch. (* 2 n))
+        srv (server/server {:name "s" :tools [{:name "wait" :handler (fn [_ _]
+                                                                       (.countDown waiting)
+                                                                       (try (deref left 60000 nil) (finally (.countDown done)))
+                                                                       (str/join (repeat 100000 "x")))}
+                                              {:name "t" :handler (fn [_ _] "ran")}]})
+        message (call-message "wait")
+        body (mcp/write-json message)
+        request (str "POST /mcp HTTP/1.1\r\nHost: x\r\n"
+                     (str/join (map (fn [[k v]] (str k ": " v "\r\n")) (http/request-headers message)))
+                     "Content-Length: " (count body) "\r\n\r\n" body)
+        served? #(= "ran" (text-of (post (:port %) (call-message "t"))))]
+    (with-server [s (http/serve! srv nil)]
+      (let [sockets (mapv (fn [_] (half-request (:port s) request)) (range (* 2 n)))]
+        (is (.await waiting 10 java.util.concurrent.TimeUnit/SECONDS))
+        ;; half of them say goodbye, half reset the connection
+        (doseq [[i ^java.net.Socket socket] (map-indexed vector sockets)]
+          (when (odd? i) (.setSoLinger socket true 0))
+          (.close socket))
+        (is (served? s) "while their handlers run")
+        (deliver left true)
+        (is (.await done 10 java.util.concurrent.TimeUnit/SECONDS))
+        (dotimes [_ 20] (is (served? s) "and when there is nobody to answer"))))))
+
+(deftest what-a-handler-does-wrong-is-one-answer-on-the-socket
+  (with-server [s (http/serve! (hostile/hostile-server) nil)]
+    (let [say (fn [message]
+                (let [{:keys [status body]} (post (:port s) message)
+                      reply (mcp/read-json body)]
+                  [status (get reply "id") (or (get-in reply ["error" "code"]) (get-in reply ["result" "isError"]))
+                   (boolean (re-find (re-pattern (str hostile/marker "|\\.cljc?:|\\tat ")) body))]))
+          echo (hostile/request 2 "tools/call" {"name" "echo"})]
+      (doseq [[names tool-answer] [[["assert" "recurse" "boom" "nilmsg" "npe"] [200 1 true false]]
+                                   [["date" "set" "ratio" "fn"] [500 1 -32603 false]]]
+              n names
+              [way message] (select-keys (hostile/requests n) (if (= 200 (first tool-answer)) [:tool :resource :prompt :completion :method] [:tool :method]))]
+        (is (= (if (= :tool way) tool-answer [500 1 -32603 false]) (say message)) (str n " in a " (name way)))
+        (is (= [200 2 nil false] (say echo)) "the next request is served"))
+      ;; Over HTTP notifications are written with the response, after the tool
+      ;; has returned, so this cannot be the tool's own failure as on stdio.
+      (is (= [500 1 -32603 false]
+             (say (assoc-in (hostile/request 1 "tools/call" {"name" "log-date"}) ["params" "_meta" mcp/meta-log-level] "debug"))))
+      (is (= [200 2 nil false] (say echo))))))
 
 (deftest a-body-over-the-limit-is-refused-with-a-json-rpc-error
   (let [srv (server/server {:name "s" :tools [{:name "t" :handler (fn [_ _] "ran")}]})
