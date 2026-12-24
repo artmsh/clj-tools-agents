@@ -156,4 +156,4 @@ Details: [mcp](mcp.md).
 - **Not ported from the Anthropic SDK:** `with_options`, the stream helper object, parsed output and the guard against very long non-streaming requests. (`f8b71eb`, `5b32bb2`)
 - **Not ported from python-genai:** files, caches, tunings, embeddings, chats, the Live API and Vertex AI. (`97cea99`)
 - **Reused connections:** one the server has already closed fails once. Retries hide this, but `http/request!` and `:max-retries 0` show it. (#48)
-- **Minimum Babashka:** CI installs the latest release, so 1.12.206 is not tested on each change. Windows is not tested at all. (`71547e5`, `eb06c7a`)
+- **Minimum Babashka:** neither CI nor the merge gate runs 1.12.206, so it is not tested on each change; all suites last passed on it on 2026-12-25. Windows is not tested at all. (`71547e5`, `eb06c7a`)
