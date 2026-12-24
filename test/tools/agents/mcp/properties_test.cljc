@@ -37,7 +37,7 @@
           (and (nil? b64) (not= text header))                {:class :plain :detail header})))
 
 (deftest a-value-goes-through-a-header-and-back
-  (sim/check! "mcp, header values" {:gen (sim/mixed header-case) :check check-header :smaller sim/smaller :n 1000}))
+  (sim/check! "mcp, header values" {:gen header-case :check check-header :smaller sim/smaller :n 1000}))
 
 ;; ---------------------------------------------------------------------------
 ;; Annotations: what the client mirrors is what the server checks
@@ -94,7 +94,7 @@
 
 (deftest the-server-agrees-with-what-the-client-mirrors
   (sim/check! "mcp, mirrored arguments"
-              {:gen     (sim/mixed (fn [r] (let [schema (schema-case r)] {:schema schema :arguments (arguments-case r schema) :tamper [(pick r [:drop :change]) (.nextInt ^java.util.Random r 8)]})))
+              {:gen     (fn [r] (let [schema (schema-case r)] {:schema schema :arguments (arguments-case r schema) :tamper [(pick r [:drop :change]) (.nextInt ^java.util.Random r 8)]}))
                :check   check-mirrored
                :smaller (fn [c] (map #(assoc c :arguments %) (sim/smaller (:arguments c))))
                :n       100}))
@@ -139,7 +139,7 @@
           (not= (first all) got)                           {:class :another :detail [template (first all) got]})))
 
 (deftest a-template-matches-when-a-split-exists-and-takes-the-first
-  (sim/check! "mcp, uri templates" {:gen (sim/mixed template-case) :check check-template :n 1500
+  (sim/check! "mcp, uri templates" {:gen template-case :check check-template :n 1500
                                     :smaller (fn [c] (map #(assoc c :uri %) (sim/smaller (:uri c))))}))
 
 ;; ---------------------------------------------------------------------------
@@ -194,7 +194,7 @@
           (str/includes? (:body reply) "SECRET")             {:class :shown :detail (:body reply)})))
 
 (deftest every-transport-gives-the-messages-of-handle
-  (sim/check! "mcp, transports" {:gen (sim/mixed emit-case) :check check-transports :n 120
+  (sim/check! "mcp, transports" {:gen emit-case :check check-transports :n 120
                                  :smaller (fn [c] (map #(assoc c :steps %) (sim/drop-each (:steps c))))}))
 
 ;; ---------------------------------------------------------------------------
@@ -243,7 +243,7 @@
           (not= (if ends? (count rounds) :tools.agents.mcp.error/mrtr-exhausted) (if ends? (get result "done") result)) {:class :result :detail result})))
 
 (deftest input-rounds-echo-what-the-server-gave
-  (sim/check! "mcp, input rounds" {:gen (sim/mixed rounds-case) :check check-rounds :n 500
+  (sim/check! "mcp, input rounds" {:gen rounds-case :check check-rounds :n 500
                                    :smaller (fn [c] (map #(assoc c :rounds %) (sim/drop-each (:rounds c))))}))
 
 ;; ---------------------------------------------------------------------------
@@ -267,7 +267,7 @@
           (some? (mcp/missing-capabilities (merged has missing) needs))   {:class :incomplete :detail missing})))
 
 (deftest what-is-missing-is-what-would-have-to-be-added
-  (sim/check! "mcp, capabilities" {:gen (sim/mixed (fn [r] {:has (capabilities-case r 2) :needs (capabilities-case r 2)})) :check check-capabilities :smaller sim/smaller-parts :n 700}))
+  (sim/check! "mcp, capabilities" {:gen (fn [r] {:has (capabilities-case r 2) :needs (capabilities-case r 2)}) :check check-capabilities :smaller sim/smaller-parts :n 700}))
 
 (def ^:private a-meta {mcp/meta-protocol-version mcp/latest-protocol-version mcp/meta-client-caps {"elicitation" {}} "progressToken" "p"})
 
@@ -284,10 +284,10 @@
 
 (deftest a-stamped-request-is-complete-and-keeps-what-it-had
   (sim/check! "mcp, older requests"
-              {:gen     (sim/mixed (fn [r] (cond-> {"id" 1 "method" "tools/call"}
-                                             (not (one-in? r 6)) (assoc "params" (cond-> {"name" "t" "arguments" (sim/json r 1)}
-                                                                                   (not (one-in? r 6)) (assoc "_meta" (into {} (map (fn [[k v]] [k (if (and (one-in? r 2) (not= "progressToken" k)) (sim/json r 1) v)]))
-                                                                                                                             (sim/shuffled r (many r 0 3 #(pick r (vec a-meta)))))))))))
+              {:gen     (fn [r] (cond-> {"id" 1 "method" "tools/call"}
+                                  (not (one-in? r 6)) (assoc "params" (cond-> {"name" "t" "arguments" (sim/json r 1)}
+                                                                        (not (one-in? r 6)) (assoc "_meta" (into {} (map (fn [[k v]] [k (if (and (one-in? r 2) (not= "progressToken" k)) (sim/json r 1) v)]))
+                                                                                                                  (sim/shuffled r (many r 0 3 #(pick r (vec a-meta))))))))))
                :check   check-stamp
                :smaller sim/smaller
                :n       400}))
@@ -308,7 +308,7 @@
           (not (or (typed? list) (and (map? list) (string? (get list "resultType"))))) {:class :result :detail list})))
 
 (deftest whatever-a-server-answers-is-a-result-or-typed
-  (sim/check! "mcp, any answer" {:gen     (sim/mixed (fn [r] (nth (iterate #(sim/damage r %) (dissoc a-response (pick r ["error" "error" "result"]))) (.nextInt ^java.util.Random r 3))))
+  (sim/check! "mcp, any answer" {:gen     (fn [r] (nth (iterate #(sim/damage r %) (dissoc a-response (pick r ["error" "error" "result"]))) (.nextInt ^java.util.Random r 3)))
                                  :check   check-answer
                                  :smaller sim/smaller
                                  :n       700}))
@@ -336,14 +336,14 @@
           (not= want @seen) {:class :notifications :detail @seen})))
 
 (deftest a-stream-is-read-the-same-however-it-is-cut
-  (sim/check! "mcp, event streams" {:gen (sim/mixed stream-case) :check check-stream :n 120
+  (sim/check! "mcp, event streams" {:gen stream-case :check check-stream :n 120
                                     :smaller (fn [c] (map #(assoc c :events %) (sim/drop-each (:events c))))}))
 
 (defn- quoted "s as one word of sh." [s] (str "'" (str/replace s "'" "'\\''") "'"))
 
 (deftest a-child-is-heard-in-order-and-before-its-answer
   (sim/check! "mcp, stdio order"
-              {:gen     (sim/mixed (fn [r] (many r 1 3 #(hash-map :before (.nextInt ^java.util.Random r 5) :junk? (one-in? r 3)))))
+              {:gen     (fn [r] (many r 1 3 #(hash-map :before (.nextInt ^java.util.Random r 5) :junk? (one-in? r 3))))
                :check   (fn [requests]
                           (let [lines  (fn [i {:keys [before junk?]}]
                                          (concat (when junk? ["Listening on it's port"])

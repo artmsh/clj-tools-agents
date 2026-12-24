@@ -30,9 +30,9 @@
           (not (and (vector? got) (= (count doubles) (count got)) (every? true? (map #(.equals ^Object %1 %2) doubles got)))) {:class :values :detail [doubles got]})))
 
 (deftest an-embedding-is-the-doubles-of-its-floats
-  (sim/check! "openai, embeddings" {:gen     (sim/mixed (fn [^java.util.Random r]
-                                                          {:bits  (many r 0 6 #(weighted r [[5 (.nextInt r)] [1 (pick r [0 -2147483648 1 0x7f800000 -8388608 0x7fc00000 0x7f7fffff 0x3f800000])]]))
-                                                           :spoil (weighted r [[6 nil] [1 :short] [1 :space] [1 :padding] [1 :alphabet] [1 :number]])}))
+  (sim/check! "openai, embeddings" {:gen     (fn [^java.util.Random r]
+                                               {:bits  (many r 0 6 #(weighted r [[5 (.nextInt r)] [1 (pick r [0 -2147483648 1 0x7f800000 -8388608 0x7fc00000 0x7f7fffff 0x3f800000])]]))
+                                                :spoil (weighted r [[6 nil] [1 :short] [1 :space] [1 :padding] [1 :alphabet] [1 :number]])})
                                     :check   check-embedding
                                     :smaller (fn [c] (map #(assoc c :bits %) (sim/drop-each (:bits c))))
                                     :n       1000}))
@@ -86,7 +86,7 @@
     (when (not= want got) {:class :completion :detail [want got]})))
 
 (deftest a-completion-is-the-same-however-it-was-cut
-  (sim/check! "openai, chat chunks" {:gen (sim/mixed chat-case) :check check-chat :n 300}))
+  (sim/check! "openai, chat chunks" {:gen chat-case :check check-chat :n 300}))
 
 ;; ---------------------------------------------------------------------------
 ;; Damaged Responses events
@@ -106,10 +106,10 @@
 
 (deftest damaged-events-are-read-or-refused
   (sim/check! "openai, damaged events"
-              {:gen     (sim/mixed (fn [r] (into [] (comp (remove (fn [_] (one-in? r 4))) (map #(if (one-in? r 4) (sim/damage r %) %))
-                                                          ;; A part that is no object, and what comes after it.
-                                                          (map #(if (and (map? (get % "item")) (one-in? r 4)) (assoc-in % ["item" "content"] [(sim/json r 1)]) %)))
-                                                 events)))
+              {:gen     (fn [r] (into [] (comp (remove (fn [_] (one-in? r 4))) (map #(if (one-in? r 4) (sim/damage r %) %))
+                                               ;; A part that is no object, and what comes after it.
+                                               (map #(if (and (map? (get % "item")) (one-in? r 4)) (assoc-in % ["item" "content"] [(sim/json r 1)]) %)))
+                                      events))
                :check   (fn [es]
                           (let [t (err-type #(oai/accumulate-response-stream es))]
                             (cover! t)
@@ -142,4 +142,4 @@
           (conj (keys answers) "absent"))))
 
 (deftest an-answer-reads-the-same-from-both-providers
-  (sim/check! "openai and typesafe, answers" {:gen (sim/mixed answers-case) :check check-answers :smaller sim/smaller :n 500}))
+  (sim/check! "openai and typesafe, answers" {:gen answers-case :check check-answers :smaller sim/smaller :n 500}))
