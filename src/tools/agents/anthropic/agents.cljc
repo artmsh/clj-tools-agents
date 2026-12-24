@@ -911,6 +911,10 @@
 ;; managed_agents/utilities.py (2026-10-27).
 ;; ---------------------------------------------------------------------------
 
+;; Seams for tests, which run on a clock of their own.
+(defn- nano-time [] (System/nanoTime))
+(defn- pause! [ms] (Thread/sleep (long ms)))
+
 (defn wait-for-idle-status
   "Poll sessions-retrieve every 250 ms until its status is idle, then return
    nil. max-wait-ms defaults to 5000; expiration also returns nil, as in the
@@ -921,11 +925,11 @@
    this absorbs that race before an immediate sessions-archive."
   ([client session-id] (wait-for-idle-status client session-id 5000))
   ([client session-id max-wait-ms]
-   (let [deadline (+ (System/nanoTime) (* 1000000 max-wait-ms))]
+   (let [deadline (+ (nano-time) (* 1000000 max-wait-ms))]
      (loop []
-       (when (< (System/nanoTime) deadline)
+       (when (< (nano-time) deadline)
          (when-not (= "idle" (:status (sessions-retrieve client session-id)))
-           (Thread/sleep 250)
+           (pause! 250)
            (recur)))))))
 
 (defn stream-until-end-turn
