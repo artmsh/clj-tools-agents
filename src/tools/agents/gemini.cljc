@@ -167,6 +167,30 @@
 ;; Credentials / client construction
 ;; ---------------------------------------------------------------------------
 
+(defn- invalid-options! [fn-name option msg]
+  (throw (ex-info (str "tools.agents.gemini/" fn-name ": " option " " msg)
+                  {:type :tools.agents.gemini/invalid-options :option option})))
+
+(defn- check-base-url!
+  "url when a credential may go to it, else throws `invalid-options` without
+   showing it: with user information in it, it holds a credential itself."
+  [fn-name url]
+  (when-let [problem (if (or (not (string? url)) (str/blank? url))
+                       "must be a URL, not blank"
+                       (validate/userinfo-problem url))]
+    (invalid-options! fn-name :base-url problem))
+  url)
+
+(defn- resolve-max-retries [fn-name {:keys [max-retries]}]
+  (or (retry/max-retries max-retries default-max-retries)
+      (invalid-options! fn-name :max-retries "must be a finite number that fits a long")))
+
+(defn- env
+  "The variable's value, or nil when it is unset or blank."
+  [getenv-fn name]
+  (let [v (getenv-fn name)]
+    (when-not (str/blank? v) v)))
+
 (defn- check-credential!
   "s when it can be sent as a credential, else throws `invalid-credentials`,
    which says what is wrong with it and never shows it."
@@ -182,18 +206,18 @@
    instead of touching the real environment).
 
    Precedence: explicit :api-key -> GOOGLE_API_KEY env var -> GEMINI_API_KEY
-   env var -> throw — same order and same two env vars as python-genai's
+   env var -> throw; a blank variable counts as unset. Same order and same two env vars as python-genai's
    `get_env_api_key` (see ns docstring's AUTH section). Returns {:api-key s}.
    A key that cannot be sent as a header (blank, or with a line break or
    another control character) throws :tools.agents.gemini/invalid-credentials."
   [{:keys [api-key]} getenv-fn]
   (if (some? api-key)
     {:api-key (check-credential! "client" "the :api-key" api-key)}
-    (let [google-key (getenv-fn "GOOGLE_API_KEY")
-          gemini-key (getenv-fn "GEMINI_API_KEY")]
+    (let [google-key (env getenv-fn "GOOGLE_API_KEY")
+          gemini-key (env getenv-fn "GEMINI_API_KEY")]
       (cond
-        (seq google-key) {:api-key (check-credential! "client" "the key in GOOGLE_API_KEY" google-key)}
-        (seq gemini-key) {:api-key (check-credential! "client" "the key in GEMINI_API_KEY" gemini-key)}
+        google-key {:api-key (check-credential! "client" "the key in GOOGLE_API_KEY" google-key)}
+        gemini-key {:api-key (check-credential! "client" "the key in GEMINI_API_KEY" gemini-key)}
         :else (throw (ex-info (str "tools.agents.gemini/client: no credentials found — pass :api-key, "
                                     "or set the GOOGLE_API_KEY or GEMINI_API_KEY environment variable")
                                {:type :tools.agents.gemini/missing-credentials}))))))
@@ -234,11 +258,17 @@
                    `https://generativelanguage.googleapis.com` (also resolved
                    from GOOGLE_GEMINI_BASE_URL — not an official env var name,
                    this library's own convention, matching how tools.agents.
-                   openai resolves OPENAI_BASE_URL)
+                   openai resolves OPENAI_BASE_URL; blank counts as unset).
+                   Blank, or with user information (user:password@host),
+                   throws {:type :tools.agents.gemini/invalid-options}
      :api-version  URL version segment, default \"v1beta\" (python-genai's
                    own default for the Gemini Developer API)
      :max-retries  how many times to retry a failed request, default 4
-                   (`default-max-retries`). 0 disables retries.
+                   (`default-max-retries`). 0 disables retries, a negative
+                   number counts as 0, a fraction is truncated, no number
+                   is the default. NaN, an infinity or a number beyond a
+                   long throws {:type :tools.agents.gemini/invalid-options},
+                   also when `assoc`ed later.
      :timeout-ms   request deadline in ms, default 600000; nil disables it.
                    python-genai has NO default (`HttpOptions.timeout` None
                    -> httpx `timeout=None`); this library uses openai-python's
@@ -284,11 +314,11 @@
                      {:type :tools.agents.gemini/invalid-options :option k})))
    (let [creds (resolve-client-credentials opts getenv)]
      (map->GeminiClient
-      (cond-> (merge {:base-url    (or (:base-url opts) (getenv "GOOGLE_GEMINI_BASE_URL") default-base-url)
+      (cond-> (merge {:base-url    (check-base-url! "client" (if (some? (:base-url opts))
+                                                               (:base-url opts)
+                                                               (or (env getenv "GOOGLE_GEMINI_BASE_URL") default-base-url)))
                       :api-version (or (:api-version opts) default-api-version)
-                      :max-retries (if (number? (:max-retries opts))
-                                     (max 0 (long (:max-retries opts)))
-                                     default-max-retries)}
+                      :max-retries (resolve-max-retries "client" opts)}
                      (http/timeout-opts opts)
                      creds)
         (:http opts) (assoc :http (:http opts))
@@ -388,15 +418,16 @@
 (defn- version-url
   "Join client's base-url + api-version + \"/\" + path, e.g.
    .../v1beta/models."
-  [{:keys [base-url api-version]} path]
-  (let [base (if (str/ends-with? base-url "/") (subs base-url 0 (dec (count base-url))) base-url)]
+  [{:keys [base-url api-version]} fn-name path]
+  (let [base-url (check-base-url! fn-name base-url)
+        base     (if (str/ends-with? base-url "/") (subs base-url 0 (dec (count base-url))) base-url)]
     (str base "/" api-version "/" path)))
 
 (defn- endpoint-url
   "Join client's base-url + api-version + \"models/{model}:{method}\", e.g.
    .../v1beta/models/gemini-2.5-flash:generateContent."
   [client fn-name model method]
-  (version-url client (str (model-path fn-name model) ":" method)))
+  (version-url client fn-name (str (model-path fn-name model) ":" method)))
 
 (defn- request-headers
   "Headers for ONE attempt, plus the token they carry (nil for a static key):
@@ -441,10 +472,6 @@
   [e]
   (let [data (ex-data e)]
     (boolean (and data (keyword? (:type data)) (= "tools.agents.gemini" (namespace (:type data)))))))
-
-(defn- resolve-max-retries [client]
-  (let [n (:max-retries client)]
-    (if (number? n) (max 0 (long n)) default-max-retries)))
 
 (defn- http-status-error
   "The typed ex-info for a final non-2xx response."
@@ -494,7 +521,7 @@
   [client fn-name {:keys [method url query body] :or {method :post}}]
   (let [codec       (client-codec client)
         body-str    (when (some? body) ((:write codec) body))
-        max-retries (resolve-max-retries client)]
+        max-retries (resolve-max-retries fn-name client)]
     (retry/with-retries
      {:max-retries     max-retries
       ;; Headers are rebuilt on every attempt, so credentials that change
@@ -576,7 +603,7 @@
    Same retry policy, error hierarchy and ex-data shape as generate-content."
   ([client] (models-list client nil))
   ([client params]
-   (send-json! client "models-list" {:method :get :url (version-url client "models") :query params})))
+   (send-json! client "models-list" {:method :get :url (version-url client "models-list" "models") :query params})))
 
 (defn models-list-all
   "Lazy seq of every Model across pages, fetching the next page only when
@@ -604,7 +631,7 @@
    :tools.agents.gemini/invalid-request before any I/O."
   [client model]
   (send-json! client "models-get"
-              {:method :get :url (version-url client (model-path "models-get" model))}))
+              {:method :get :url (version-url client "models-get" (model-path "models-get" model))}))
 
 ;; ---------------------------------------------------------------------------
 ;; Public API — streaming
@@ -675,7 +702,7 @@
         url         (str (endpoint-url client fn-name model "streamGenerateContent") "?alt=sse")
         codec       (client-codec client)
         body-str    ((:write codec) request)
-        max-retries (resolve-max-retries client)
+        max-retries (resolve-max-retries fn-name client)
         ;; retries-taken of the settled opening attempt, read by the error
         ;; paths below once open! has returned.
         retries     (atom 0)

@@ -105,6 +105,30 @@
 ;; Credentials / client construction
 ;; ---------------------------------------------------------------------------
 
+(defn- invalid-options! [fn-name option msg]
+  (throw (ex-info (str "tools.agents.typesafe/" fn-name ": " option " " msg)
+                  {:type :tools.agents.typesafe/invalid-options :option option})))
+
+(defn- check-base-url!
+  "url when a credential may go to it, else throws `invalid-options` without
+   showing it: with user information in it, it holds a credential itself."
+  [fn-name url]
+  (when-let [problem (if (or (not (string? url)) (str/blank? url))
+                       "must be a URL, not blank"
+                       (validate/userinfo-problem url))]
+    (invalid-options! fn-name :base-url problem))
+  url)
+
+(defn- resolve-max-retries [fn-name {:keys [max-retries]}]
+  (or (retry/max-retries max-retries default-max-retries)
+      (invalid-options! fn-name :max-retries "must be a finite number that fits a long")))
+
+(defn- env
+  "The variable's value, or nil when it is unset or blank."
+  [getenv-fn name]
+  (let [v (getenv-fn name)]
+    (when-not (str/blank? v) v)))
+
 (defn- check-credential!
   "s when it can be sent as a credential, else throws `invalid-credentials`,
    which says what is wrong with it and never shows it."
@@ -116,15 +140,16 @@
 
 (defn resolve-credentials
   "Explicit :api-key -> TYPESAFE_API_KEY (via getenv-fn) -> throw
-   {:type :tools.agents.typesafe/missing-credentials}. Returns {:api-key s}.
+   {:type :tools.agents.typesafe/missing-credentials}; a blank variable counts
+   as unset. Returns {:api-key s}.
    A key that cannot be sent as a header (blank, or with a line break or
    another control character) throws
    :tools.agents.typesafe/invalid-credentials."
   [{:keys [api-key]} getenv-fn]
   (if (some? api-key)
     {:api-key (check-credential! "client" "the :api-key" api-key)}
-    (let [k (getenv-fn "TYPESAFE_API_KEY")]
-      (if (seq k)
+    (let [k (env getenv-fn "TYPESAFE_API_KEY")]
+      (if k
         {:api-key (check-credential! "client" "the key in TYPESAFE_API_KEY" k)}
         (throw (ex-info (str "tools.agents.typesafe/client: no credentials found — pass :api-key, "
                              "or set the TYPESAFE_API_KEY environment variable")
@@ -141,19 +166,23 @@
      :api-key      Bearer key (falls back to TYPESAFE_API_KEY)
      :base-url     API root, host only, default `https://api.typesafe.ai`
                    (also TYPESAFE_BASE_URL). `experiential-base-url` for
-                   Experiential Labs, or a switch.yard URL.
+                   Experiential Labs, or a switch.yard URL. Not with user
+                   information (user:password@host)
      :headers      extra headers sent on every request, e.g.
                    {\"x-switchyard-provider\" \"experiential\"}; names are
                    lower-cased, values stringified
      :max-retries  retries after the first attempt, default 2; negatives
-                   clamp to 0, a non-number falls back to the default
+                   clamp to 0, a fraction is truncated, a non-number falls
+                   back to the default
      :timeout-ms / :connect-timeout-ms
                    as every client here (600000 / 5000; nil disables)
      :http         request fn with tools.agents.http/request!'s contract
      :json         codec {:read :write}
 
-   A non-fn :http, non-codec :json or bad timeout throws
-   {:type :tools.agents.typesafe/invalid-options :option k}."
+   A non-fn :http, non-codec :json, bad timeout, blank :base-url or one with
+   user information, and a :max-retries that is NaN, infinite or beyond a long
+   throw {:type :tools.agents.typesafe/invalid-options :option k}. A blank
+   environment variable counts as unset."
   ([] (client {}))
   ([opts]
    (when (and (contains? opts :json) (not (json/codec-map? (:json opts))))
@@ -171,11 +200,11 @@
                      {:type :tools.agents.typesafe/invalid-options :option k})))
    (let [creds (resolve-credentials opts getenv)]
      (map->TypeSafeClient
-      (cond-> (merge {:base-url    (or (:base-url opts) (getenv "TYPESAFE_BASE_URL") default-base-url)
+      (cond-> (merge {:base-url    (check-base-url! "client" (if (some? (:base-url opts))
+                                                               (:base-url opts)
+                                                               (or (env getenv "TYPESAFE_BASE_URL") default-base-url)))
                       :headers     (lower-case-headers (:headers opts))
-                      :max-retries (if (number? (:max-retries opts))
-                                     (max 0 (long (:max-retries opts)))
-                                     default-max-retries)}
+                      :max-retries (resolve-max-retries "client" opts)}
                      (http/timeout-opts opts)
                      creds)
         (:http opts) (assoc :http (:http opts))
@@ -305,13 +334,13 @@
                            body-str (assoc "content-type" "application/json"))
                          (:headers client)
                          (lower-case-headers headers))
-         n        (:max-retries client)]
+         url      (endpoint-url (check-base-url! fn-name (:base-url client)) path)]
      (retry/with-retries
-      {:max-retries (if (number? n) (max 0 (long n)) default-max-retries)
+      {:max-retries (resolve-max-retries fn-name client)
        :attempt     (fn [_]
                       ((or (:http client) http/request!)
                        (cond-> (http/with-timeouts {:method method
-                                                    :url (endpoint-url (:base-url client) path)
+                                                    :url url
                                                     :headers hdrs}
                                                    client)
                          body-str (assoc :body body-str))))
