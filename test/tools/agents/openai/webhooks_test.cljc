@@ -82,7 +82,7 @@
     "webhook-signature" (str "v1," (wh/compute-signature payload "evt_synthetic" timestamp secret))}))
 
 (deftest signature-forms-and-secret-encodings
-  (doseq [[secret key-secret] [[raw-secret raw-secret] [prefixed-secret raw-secret] ["" ""]]
+  (doseq [[secret key-secret] [[raw-secret raw-secret] [prefixed-secret raw-secret]]
           body [payload (.getBytes ^String payload "UTF-8")]
           form [:prefixed :bare :multiple]]
     (testing (str [secret (if (string? body) :text :bytes) form])
@@ -100,15 +100,36 @@
     (.init mac (javax.crypto.spec.SecretKeySpec. key "HmacSHA256"))
     (.encodeToString (java.util.Base64/getEncoder) (.doFinal mac (.getBytes msg "UTF-8")))))
 
-(deftest raw-prefixed-and-empty-secret-keys
+(deftest raw-and-prefixed-secret-keys
   (is (= (wh/compute-signature payload "evt_synthetic" "1" raw-secret)
          (wh/compute-signature payload "evt_synthetic" "1" prefixed-secret)
-         (hmac-b64 (.getBytes ^String raw-secret "UTF-8") (str "evt_synthetic.1." payload))))
-  ;; Python's hmac accepts b""; SecretKeySpec does not. HMAC zero-pads keys
-  ;; to the 64-byte block, so "" must sign like any all-zero key.
-  (is (= (hmac-b64 (byte-array 1) (str "evt_synthetic.1." payload))
-         (wh/compute-signature payload "evt_synthetic" "1" "")
-         (wh/compute-signature payload "evt_synthetic" "1" "whsec_"))))
+         (hmac-b64 (.getBytes ^String raw-secret "UTF-8") (str "evt_synthetic.1." payload)))))
+
+(deftest a-secret-without-key-bytes-never-verifies
+  ;; HMAC pads a key with zeros to the block size, so anybody can sign for an
+  ;; empty key. The SDK accepts it; this library does not, on purpose.
+  (let [forged {"webhook-id" "evt_synthetic" "webhook-timestamp" (str now)
+                "webhook-signature" (str "v1," (hmac-b64 (byte-array 64) (str "evt_synthetic." now "." payload)))}]
+    (doseq [secret ["" "whsec_" "whsec_=" "whsec_***" "whsec_ä!" "whsec_\r\n"]
+            :let [;; "" falls through to the environment of this process.
+                  want (if (= "" secret)
+                         #{:tools.agents.openai/missing-webhook-secret :tools.agents.openai/invalid-webhook-signature-error}
+                         #{:tools.agents.openai/invalid-webhook-secret})]]
+      (testing (pr-str secret)
+        (is (contains? want (err-type #(wh/verify-signature payload forged {:secret secret :now-s now}))))
+        (is (contains? want (err-type #(wh/unwrap payload forged {:client {:webhook-secret secret} :now-s now})))
+            "as the client's secret")
+        (is (= :tools.agents.openai/invalid-webhook-secret
+               (err-type #(wh/compute-signature payload "evt_synthetic" "1" secret))))))))
+
+(deftest a-prefixed-secret-is-strict-base64
+  (doseq [secret [(str prefixed-secret "\n") (str prefixed-secret "*") (str prefixed-secret "YQ")
+                  (str "whsec_" (subs prefixed-secret 6 12) " " (subs prefixed-secret 12))]]
+    (testing (pr-str secret)
+      (let [e (err #(wh/verify-signature payload (signed-headers) {:secret secret :now-s now}))]
+        (is (= :tools.agents.openai/invalid-webhook-secret (:type (ex-data e))))
+        (is (not (str/includes? (str (ex-message e) (ex-data e) (ex-cause e)) (subs prefixed-secret 6 20)))
+            "the secret is not shown")))))
 
 (deftest replay-window-boundaries
   (doseq [[delta tolerance msg] [[0 0 nil] [-300 300 nil] [300 300 nil]
@@ -169,7 +190,12 @@
 
 (deftest secret-resolution
   (is (= "explicit" (wh/resolve-webhook-secret {:secret "explicit"} (constantly "env"))))
-  (is (= "" (wh/resolve-webhook-secret {:secret ""} (constantly "env"))))
+  (testing "an empty secret counts as not given"
+    (is (= "env" (wh/resolve-webhook-secret {:secret ""} (constantly "env"))))
+    (is (= "env" (wh/resolve-webhook-secret {:client {:webhook-secret ""}} (constantly "env"))))
+    (is (= "from-client" (wh/resolve-webhook-secret {:secret "" :client {:webhook-secret "from-client"}} (constantly "env"))))
+    (is (= :tools.agents.openai/missing-webhook-secret
+           (err-type #(wh/resolve-webhook-secret {:secret ""} (constantly ""))))))
   (is (= "env" (wh/resolve-webhook-secret {} {"OPENAI_WEBHOOK_SECRET" "env"})))
   (testing "client :webhook-secret sits between :secret and the env var"
     (let [c (oai/client {:api-key "k" :base-url "http://x/v1" :webhook-secret "from-client"})]
