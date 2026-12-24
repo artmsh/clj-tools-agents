@@ -3,8 +3,9 @@
 # on the files of this checkout. The merge gate (hooks/reference-transaction) runs it on an export of a commit.
 #
 #   lint     script/lint.sh: clj-kondo, no warnings, on the :clj and on the :bb reader branches
-#   static   script/static_check.clj on both runtimes: src and examples load, without reflection in src,
-#            and the library has no dependencies; the shell scripts parse
+#   static   Clojure files lie only where they belong, none in place of another; script/static_check.clj on
+#            both runtimes: src and examples load, without reflection in src, and the library has no
+#            dependencies; the shell scripts parse
 #   test     script/test-all.sh: every suite on both runtimes, no suite empty
 #   gate     script/gate_test.clj: the gate's own test, in throwaway repositories
 #
@@ -43,10 +44,28 @@ done
 need() { for t in "$@"; do command -v "$t" >/dev/null || { echo "FAILED tools: $t is not on PATH"; exit 1; }; done; }
 [ -z "$lint" ] || need clj-kondo
 [ -z "$static$test" ] || need clojure java bb
+[ -z "$static" ] || need git
 [ -z "$gate" ] || need bb git perl
+
+# Files that would decide what runs without being asked: src, test and the top directory are on the class path, where
+# Clojure loads user.clj and data_readers.clj by itself, a clojure/test.clj would stand in for the real one, and
+# of two files for one namespace each runtime picks its own. A .cpcache in git would stand in for deps.edn.
+layout() {
+  local files stray twice
+  files=$(git ls-files -co --exclude-standard | while IFS= read -r f; do [ ! -e "$f" ] || printf '%s\n' "$f"; done) || return 1
+  [ -n "$files" ] || { echo "git lists no files"; return 1; }
+  stray=$(grep -E '^\.cpcache/|\.(clj[a-z]*|bb|class|jar)$' <<<"$files" |
+    grep -vE '^(src/tools/agents|test/tools/agents|examples|script|\.spec)/' || true)
+  twice=$(sed -nE 's#^(src|test)/(.*)\.(clj[a-z]*|bb|class)$#\2#p' <<<"$files" | sort | uniq -d)
+  [ -z "$stray" ] || printf 'does not belong here: %s\n' $stray
+  [ -z "$twice" ] || printf 'more than one file for this namespace: %s\n' $twice
+  [ -z "$stray$twice" ]
+}
 
 static_checks() {
   local rc=0 f first n=0
+  echo "── layout"
+  layout || rc=1
   echo "── JVM"
   clojure -Sdeps '{:aliases {:root {:extra-paths ["."]}}}' -M:root script/static_check.clj || rc=1
   echo "── Babashka"

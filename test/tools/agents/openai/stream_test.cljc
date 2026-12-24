@@ -9,6 +9,7 @@
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [tools.agents.openai :as oai]
+            [tools.agents.openai.agents :as agents]
             [tools.agents.sse :as sse]
             [tools.agents.stream :as stream]
             [tools.agents.test-support :refer [closed-port start-server! start-abort-server! start-stall-server! sse-chunks rotating-token-cache]]))
@@ -535,6 +536,29 @@
 ;; ---------------------------------------------------------------------------
 ;; Timeouts against a stalling server
 ;; ---------------------------------------------------------------------------
+
+(deftest a-frame-with-blank-data-is-skipped-on-every-stream
+  ;; R87. With and without a name and an id, before, between and after events.
+  (doseq [[what route open events] [["responses" r-route #(oai/responses-stream % {"model" "m"})
+                                     [r-created (r-terminal "response.completed" "completed" "hi")]]
+                                    ["chat" "/v1/chat/completions" #(oai/chat-completions-stream % {"model" "m"})
+                                     [{"object" "chat.completion.chunk" "choices" [{"index" 0 "delta" {"content" "h"}}]}
+                                      {"object" "chat.completion.chunk" "choices" [{"index" 0 "delta" {"content" "i"}}]}]]
+                                    ["agents" "/v1/agents/sessions/s/events" #(agents/sessions-events-stream % "s")
+                                     [{"type" "agent.session.in_progress"} {"type" "agent.session.idle"}]]]
+          blank ["data:\n\n" "data\n\n" "data: \n\n" "data:   \n\n" "data:\ndata:\n\n" "event: ping\nid: 9\ndata:\n\n"]
+          done  [true false]]
+    (testing (str what " " (pr-str blank) (when done " [DONE]"))
+      (with-server route
+        (fn [_] {:status 200 :headers sse-headers
+                 :body   (str blank (sse "one" (ev-json (first events))) blank blank (sse "two" (ev-json (second events))) blank
+                              (when done "data: [DONE]\n\n"))})
+        (fn [client]
+          (let [s   (open client)
+                got (into [] s)]
+            (is (= events got))
+            (is (= ["one" "two"] (map (comp :tools.agents.sse/event meta) got)))
+            (is (= (if done :done :eof) (stream/outcome s)))))))))
 
 (deftest a-stalled-server-times-out-is-retried-and-typed
   (let [{:keys [port stop! accepted]} (start-stall-server! {:mode :no-headers})

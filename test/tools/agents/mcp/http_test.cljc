@@ -128,16 +128,16 @@
              "properties" {"a" {"type" "string" "x-mcp-header" "X-Dup"}
                            "b" {"type" "string" "x-mcp-header" "x-dup"}}}))))
 
-(deftest annotations-reached-only-through-non-properties-branches-are-invisible
+(deftest annotations-reached-only-through-non-properties-branches-give-no-header
   ;; The spec confines x-mcp-header to statically reachable `properties`
-  ;; chains, so an annotation under `items` or `oneOf` is never collected and
-  ;; therefore never produces a header.
+  ;; chains, so an annotation under `items` or `oneOf` never produces a
+  ;; header, and makes the definition invalid.
   (let [schema {"type" "object"
                 "properties" {"xs" {"type" "array"
                                     "items" {"type" "object"
                                              "properties"
                                              {"h" {"type" "string" "x-mcp-header" "X-H"}}}}}}]
-    (is (= [] (http/validate-x-mcp-headers schema)))
+    (is (= 1 (count (http/validate-x-mcp-headers schema))))
     (is (= {} (http/x-mcp-header-values schema {"xs" [{"h" "v"}]})))))
 
 (deftest header-values-come-only-from-arguments-that-are-present
@@ -373,3 +373,62 @@
     (is (= "text/event-stream" (get (:headers r) "Content-Type")))
     (is (= {:id 1 :filter {"toolsListChanged" true}} (:subscription r)))
     (is (= ["notifications/subscriptions/acknowledged"] (mapv #(get % "method") events)))))
+
+;; ---------------------------------------------------------------------------
+;; Origin without :allowed-origins, and the other forms of the option (R39)
+;; ---------------------------------------------------------------------------
+
+(def ^:private counting-srv
+  (let [calls (atom 0)]
+    (assoc (server/server {:name "counting" :tools [{:name "t" :handler (fn [_ _] (swap! calls inc) "ran")}]})
+           ::calls calls)))
+
+(defn- origin-status
+  "HTTP status for a tools/call with this Origin, and whether the tool ran."
+  [origin opts]
+  (let [message (a-message "tools/call" {"name" "t"})
+        before @(::calls counting-srv)
+        r (http/handle-http counting-srv {:request-method :post
+                                          :headers (cond-> (http/request-headers message)
+                                                     origin (assoc "Origin" origin))
+                                          :body (mcp/write-json message)}
+                            opts)]
+    [(:status r) (- @(::calls counting-srv) before)]))
+
+(def ^:private loopback-origins
+  ["http://localhost" "http://localhost:3000" "https://localhost:8443" "HTTP://LOCALHOST:3000"
+   "http://127.0.0.1:5173" "http://127.9.9.9" "http://[::1]:3000"])
+
+(def ^:private foreign-origins
+  ["https://evil.example" "null" "" "http://localhost.evil.example" "http://127.0.0.1.evil.example"
+   "http://localhost:3000.evil.example" "http://localhost@evil.example" "http://evil.example/localhost"
+   "file://" "chrome-extension://localhost" "http://192.168.0.7:3000" "http://0.0.0.0"])
+
+(deftest without-allowed-origins-only-loopback-and-no-origin-are-served
+  (doseq [opts [nil {} {:allowed-origins nil}]]
+    (is (= [200 1] (origin-status nil opts)))
+    (doseq [o loopback-origins] (is (= [200 1] (origin-status o opts)) o))
+    (doseq [o foreign-origins] (is (= [403 0] (origin-status o opts)) o))))
+
+(deftest allowed-origins-is-a-collection-a-predicate-or-any
+  (doseq [o (concat loopback-origins foreign-origins)]
+    (is (= [200 1] (origin-status o {:allowed-origins :any})) o))
+  (testing "a collection is matched exactly, and replaces the default"
+    (doseq [allowed [#{"https://app.example"} ["https://app.example"]]]
+      (is (= [200 1] (origin-status "https://app.example" {:allowed-origins allowed})))
+      (doseq [o ["https://app.example:443" "https://APP.example" "https://app.example/" "http://localhost:3000"]]
+        (is (= [403 0] (origin-status o {:allowed-origins allowed})) o)))
+    (is (= [403 0] (origin-status "http://localhost" {:allowed-origins #{}}))))
+  (testing "anything else is refused when it is given, before a request is served"
+    (doseq [bad [:all "https://app.example" true 5]
+            f [#(origin-status nil {:allowed-origins bad}) #(http/serve! counting-srv {:allowed-origins bad})]]
+      (let [e (try (let [r (f)] (when-let [stop! (:stop! r)] (stop!)) nil) (catch Exception e e))]
+        (is (= [:tools.agents.mcp.error/invalid-options :allowed-origins]
+               ((juxt :type :option) (ex-data e)))
+            (pr-str bad))))))
+
+(deftest the-origin-is-checked-on-every-method-and-message
+  (doseq [req [{:request-method :get :body ""}
+               {:request-method :post :body "{not json"}
+               {:request-method :post :body (mcp/write-json (mcp/cancelled-notification 1))}]]
+    (is (= 403 (:status (http/handle-http srv (assoc req :headers {"origin" "https://evil.example"})))))))

@@ -14,7 +14,7 @@
             [tools.agents.openai.fine-tuning :as ft]
             [tools.agents.openai.images :as images]
             [tools.agents.openai.realtime :as realtime]
-            [tools.agents.test-support :refer [closed-port recording-http start-abort-server! start-server!]]
+            [tools.agents.test-support :refer [closed-port recording-http start-abort-server! start-raw-server! start-server!]]
             [tools.agents.token :as token]))
 
 (defn- caught [f] (try (f) nil (catch Exception e e)))
@@ -106,6 +106,89 @@
                  [(:method @seen) (:path @seen) (get-in @seen [:headers "x-extra"]) (get-in @seen [:headers "authorization"])]))
           (is (= #{"a[b]=c" "l[]=1" "l[]=2"}
                  (set (str/split (java.net.URLDecoder/decode ^String (:query @seen) "UTF-8") #"&")))))))))
+
+(defn- with-header-lines
+  "(f client header): (header n) is every value the last request had for the
+   header n, one per line on the wire. The mock server of the JVM shows only
+   the first line of a name."
+  [f]
+  (let [{:keys [port stop! heads]} (start-raw-server! "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")]
+    (try
+      (f (oai/client {:api-key "k" :base-url (str "http://127.0.0.1:" port "/v1") :max-retries 0})
+         (fn [n] (vec (for [line (peek @heads)
+                            :let [[k v] (str/split line #":\s*" 2)]
+                            :when (= n (str/lower-case k))]
+                        v))))
+      (finally (stop!)))))
+
+(deftest an-extra-header-replaces-the-clients-own-in-any-letter-case
+  ;; Review C3, R82: read from the wire, where both lines would arrive.
+  (let [send! (fn [client headers] (oai/request! client {:path "/x" :body {} :headers headers}))]
+    (with-header-lines
+      (fn [client header]
+        (let [client (assoc client :organization "org" :project "proj")]
+          (doseq [[own other] {"authorization" "Bearer CALLER" "content-type" "application/x"
+                               "openai-organization" "org-2" "openai-project" "proj-2"}
+                  spelling    [own (str/upper-case own) (str/capitalize own) (keyword own) (keyword (str/upper-case own))]]
+            (testing (pr-str spelling)
+              (send! client {spelling other})
+              (is (= [other] (header own)))
+              (send! client {spelling nil})
+              (is (= [] (header own)) "nil leaves the header out"))))))
+    (testing "seen by an injected :http, one name each"
+      (let [{:keys [client calls]} (fake ok)]
+        (send! client {"Authorization" "Bearer CALLER" "X-Extra" ["a" "b"] :Accept "text/x"})
+        (is (= {"authorization" "Bearer CALLER" "content-type" "application/json" "x-extra" ["a" "b"] "accept" "text/x"}
+               (:headers (first @calls))))))
+    (testing "a multipart body keeps one content-type"
+      (let [{:keys [client calls]} (fake ok)]
+        (oai/request! client {:path "/x" :multipart [{:name "a" :content "b"}] :headers {"Content-Type" "multipart/x"}})
+        (is (= {"authorization" "Bearer k" "content-type" "multipart/x"} (:headers (first @calls))))))))
+
+(deftest a-vector-value-is-one-header-line-per-element
+  (with-header-lines
+    (fn [client header]
+      (oai/request! client {:path "/x" :headers {"X-Extra" ["a" "b"]}})
+      (is (= ["a" "b"] (header "x-extra"))))))
+
+(deftest the-agents-beta-flag-is-joined-with-a-callers-own
+  (doseq [[given want] {{"OpenAI-Beta" "other=v1"}               "agents=v1,other=v1"
+                        {"openai-beta" ["other=v1" "third=v2"]}  "agents=v1,other=v1,third=v2"
+                        {:openai-beta "agents=v1, other=v1"}     "agents=v1,other=v1"
+                        {"openai-beta" nil}                      "agents=v1"
+                        nil                                      "agents=v1"}]
+    (testing (pr-str given)
+      (let [{:keys [client calls]} (fake ok)]
+        (#'agents/send-request! client "x" :get "/agents" nil {:headers given})
+        (is (= {"authorization" "Bearer k" "content-type" "application/json" "openai-beta" want}
+               (:headers (first @calls))))))))
+
+(deftest json-that-is-no-object-is-an-invalid-response
+  ;; Review C6, R86. The functions that take ids are in path_ids_test.
+  (doseq [[fname f] (merge (update-vals (dissoc body-fns "sessions-events-create") (fn [f] #(f % {})))
+                           {"models-list" oai/models-list "files-list" files/files-list "batches-list" batches/batches-list
+                            "jobs-list" ft/jobs-list "agents-list" agents/agents-list "sessions-list" agents/sessions-list
+                            "environments-templates-list" agents/environments-templates-list "vaults-list" agents/vaults-list})
+          body ["[]" "42" "\"s\"" "null" "true"]]
+    (testing (str fname " " body)
+      (let [{:keys [client calls]} (fake {:status 200 :headers {"x-request-id" "r1"} :body body} :max-retries 2)
+            e (caught #(f client))]
+        (is (= {:type :tools.agents.openai/invalid-response :status 200 :body body
+                :headers {"x-request-id" "r1"} :request-id "r1" :retries-taken 0} (ex-data e)))
+        (is (str/includes? (str (ex-message e)) (str "/" fname ": ")))
+        (is (= 1 (count @calls)) "not asked again")))))
+
+(deftest request-returns-what-it-decoded-unless-told-otherwise
+  (doseq [[body value] {"[]" [] "42" 42 "null" nil "{}" {} "" nil}]
+    (testing (pr-str body)
+      (let [client (:client (fake {:status 200 :headers {} :body body}))]
+        (is (= value (oai/request! client {:path "/x"})))
+        (is (= (if (contains? #{"{}" ""} body) [value nil] [nil :tools.agents.openai/invalid-response])
+               (try [(oai/request! client {:path "/x" :object? true}) nil]
+                    (catch Exception e [nil (:type (ex-data e))])))
+            "an empty body is still nil")
+        (is (= body (oai/request! client {:path "/x" :as :string :object? true})))
+        (is (= value (agents/sessions-events-create client "s" {"events" []})) "its document promises nothing")))))
 
 (deftest request-refuses-what-it-cannot-do-before-any-request
   (doseq [[what type req] [["an unknown :as" :tools.agents.openai/invalid-request {:path "/x" :as :xml}]

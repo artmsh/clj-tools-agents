@@ -38,7 +38,7 @@
                   {:type :tools.agents.openai/invalid-request})))
 
 (defn- send! [client fn-name req]
-  (oai/request! client (str ns-prefix fn-name) req))
+  (oai/request! client (str ns-prefix fn-name) (assoc req :object? true)))
 
 (defn- field [m k]
   (let [v (get m k)]

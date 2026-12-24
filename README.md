@@ -115,8 +115,8 @@ The fn has exactly `request!`'s contract:
   that as its connection error and retries it);
 - for `:as :stream` the body is a `java.io.InputStream`; a String or byte[]
   body is accepted and wrapped;
-- what it writes into its own exceptions is its responsibility: the client
-  keeps them as the cause of its connection error, so leave credentials out.
+- it ends the exchange itself after `:timeout-ms`; the client sets no timer of
+  its own.
 
 What your fn writes into its own exceptions is your fn's responsibility: the
 client repeats their message and attaches them as the cause, so do not put
@@ -358,14 +358,15 @@ list.
 | Stage | Checks |
 |---|---|
 | `lint` | clj-kondo over `src`, `test`, `examples` and `script`: no warnings, on the `:clj` and on the `:bb` reader branches |
-| `static` | every namespace under `src` and `examples` loads on JVM Clojure and on Babashka; the compiler reports no reflection or boxing in `src`; `deps.edn` has no dependency but Clojure; the shell scripts parse |
+| `static` | no Clojure file lies outside `src/tools/agents`, `test/tools/agents`, `examples` and `script`, and none stands in for another; every namespace under `src` and `examples` loads on JVM Clojure and on Babashka; the compiler reports no reflection or boxing in `src`; `deps.edn` has no dependency but Clojure; the shell scripts parse |
 | `test` | `script/test-all.sh`: all seven suites (core, anthropic, openai, gemini, mcp, fusion, typesafe) on both runtimes |
 | `gate` | `script/gate_test.clj`: the merge gate's own test, in throwaway repositories |
 
 One suite alone: `clojure -M:test-core` or `bb test-core`, and the same for the other names. Test files are
 found by name: `test/tools/agents/<suite>_test.cljc` and every `*_test.clj[c]` under
 `test/tools/agents/<suite>/` belong to that suite, any other test file to core. A suite or a test file without
-tests fails, and so does a `deftest` in a file with another name.
+tests fails, and so does a `deftest` in a file with another name, a suite that ran fewer tests than it has, and a
+test file that changes `clojure.test`.
 
 The suites are hermetic — mock servers and in-process loopbacks only, no outbound network. Independent of the
 shell's environment: tests that exercise env fallback inject the lookup, so an exported `OPENAI_API_KEY`,
@@ -383,7 +384,8 @@ documented in those namespaces' docstrings.
 
 ### The merge gate
 
-`main` moves only to a commit whose files pass `script/check.sh`. A git `reference-transaction` hook sees to
+`main` moves forward only to a commit whose files pass `script/check.sh`; it may go back to any of its ancestors
+without a check, and a failing commit inside a merged branch is such an ancestor. A git `reference-transaction` hook sees to
 that for commits, merges, fast-forwards, rebases, resets, pulls, pushes into the clone and `update-ref`, and
 `--no-verify` does not skip it. It is local configuration, so every clone installs it once, for all its worktrees:
 
@@ -397,16 +399,21 @@ bb gate [REV]              # check a commit now (HEAD by default), so that movin
   `.git/gate` for the same files, checks and tool versions; the last 20 logs are there too. One run at a time,
   1800 seconds at most (`GATE_LIMIT`), so that a busy machine does not refuse a good commit. Git holds the lock on
   `main` during the run; `bb gate` beforehand avoids that.
-- Moving `main` back to one of its ancestors is not checked. Deleting or renaming `main`, renaming a branch onto it
-  and making it a symbolic ref are refused.
-- A commit that changes the checks (`script/`, `.clj-kondo/config.edn`, the test runner) must pass `main`'s version
-  of them and its own. To drop a check, or to loosen the lint configuration for code that needs it, move `main` twice:
-  first with the change to the checks, then with the rest.
+- Deleting or renaming `main`, renaming a branch onto it, making it a symbolic ref and writing it in other upper and
+  lower case are refused. Replacement objects (`git replace`) are ignored.
+- A commit that changes the checks (`script/`, `.clj-kondo/config.edn`, `deps.edn`, `bb.edn`, the test runner) must
+  pass `main`'s version of them and its own. To drop a check, to loosen the lint configuration for code that needs it,
+  or to change an alias or task that `main`'s checks cannot do without, move `main` twice: first with the change to
+  the checks, then with the rest. A changed hook is tested by `main`'s `script/gate_test.clj`.
 - **After a refused fast-forward, merge or reset** the working tree already has the refused files, while `main` stayed.
   The gate prints the failing stage, the log and the command that puts the files back, such as
   `git read-tree -m -u <refused commit> HEAD` or `git merge --abort`. After a refused commit the changes are still staged.
 - It is a safeguard, not a security boundary: `git -c core.hooksPath=/dev/null ...` bypasses it, and
   `git branch -C <branch> main` calls no hook.
+- Nor does it see through tests written to deceive it. A test file runs in the process that counts the tests, so one
+  that prints `Ran 1 tests` and calls `(System/exit 0)` passes (without the line it fails). A test that is deleted,
+  commented out or asserts nothing, and a `#_:clj-kondo/ignore` or `:clj-kondo/config` in a source file, are left to
+  whoever reads the diff.
 - `release-install-hook` and `local-ci-hook` use the same hook file. Do not run their `ensure --apply` here: it would
   replace the gate. `bb install-gate --check` tells.
 - Remove it with `rm "$(git rev-parse --git-common-dir)"/hooks/{reference-transaction,merge-gate}`.

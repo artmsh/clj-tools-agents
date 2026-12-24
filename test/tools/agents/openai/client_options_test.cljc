@@ -30,6 +30,13 @@
     (let [opts (into {} (map (fn [[_ k]] [k (str "opt-" (name k))])) from-env)]
       (is (= opts (select-keys (client-in env opts) (keys opts)))))))
 
+(deftest a-refused-http-or-json-names-its-option
+  (doseq [[k bads] {:http [nil "request!" {:method :get} :http] :json [nil {} {:write oai/write-json} "jsonista"]}
+          bad      bads]
+    (testing (str k " " (pr-str bad))
+      (is (= {:type :tools.agents.openai/invalid-options :option k}
+             (ex-data (thrown #(client-in (constantly nil) {:api-key "k" k bad}))))))))
+
 (deftest a-blank-variable-is-unset
   (doseq [blank ["" "  " "\t"]]
     (testing (pr-str blank)
@@ -66,6 +73,35 @@
         (doseq [e [(thrown #(oai/client (assoc opts k v)))
                    (thrown #(oai/responses-create (assoc (oai/client opts) k v) {}))]]
           (is (= [:tools.agents.openai/invalid-options k] ((juxt :type :option) (ex-data e))))
+          (is (not (str/includes? (text-of e) "MARKER"))))
+        (is (= [] @calls))))))
+
+(deftest a-webhook-secret-that-is-no-string-is-refused-unseen
+  ;; Review C11, R83: here, and where the client is used after assoc.
+  (doseq [v [(.getBytes "whsec-MARKER") 42 :whsec-MARKER ["whsec-MARKER"]]
+          :let [client (client-in (constantly nil) {:api-key "k"})
+                refused? (fn [k f]
+                           (let [e (thrown f)]
+                             (is (= [:tools.agents.openai/invalid-options k] ((juxt :type :option) (ex-data e))))
+                             (is (not (str/includes? (text-of e) "MARKER")))))]]
+    (testing (str (type v))
+      (refused? :webhook-secret #(client-in (constantly "env") {:api-key "k" :webhook-secret v}))
+      (refused? :webhook-secret #(webhooks/verify-signature "{}" {} {:client (assoc client :webhook-secret v)}))
+      (refused? :webhook-secret #(webhooks/unwrap "{}" {} {:client (assoc client :webhook-secret v)}))
+      (refused? :secret #(webhooks/verify-signature "{}" {} {:secret v}))
+      (let [e (thrown #(webhooks/compute-signature "{}" "id" "1" v))]
+        (is (= :tools.agents.openai/invalid-webhook-secret (:type (ex-data e))))
+        (is (not (str/includes? (text-of e) "MARKER")))))))
+
+(deftest a-credential-source-that-is-none-is-refused-after-assoc-too
+  ;; R83.
+  (doseq [v ["sk-MARKER" 42 {:token "sk-MARKER"}]]
+    (testing (pr-str (type v))
+      (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))
+            opts {:base-url "https://fake.example/v1" :http http}]
+        (doseq [e [(thrown #(oai/client (assoc opts :credential-source v)))
+                   (thrown #(oai/responses-create (assoc (oai/client (assoc opts :api-key "k")) :credential-source v) {}))]]
+          (is (= :tools.agents.openai/invalid-credentials (:type (ex-data e))))
           (is (not (str/includes? (text-of e) "MARKER"))))
         (is (= [] @calls))))))
 

@@ -41,6 +41,7 @@
             [tools.agents.mcp.server :as server]
             [tools.agents.sse :as sse]
             [tools.agents.stream :as stream]
+            [tools.agents.validate :as validate]
             #?@(:bb [[org.httpkit.server :as hk]] :clj [])))
 
 ;; ---------------------------------------------------------------------------
@@ -181,15 +182,17 @@
        (every? (fn [c] (let [n (int c)] (or (<= 0x21 n 0x7E) (= n 0x20) (= n 0x09)))) v)
        (not (and (str/starts-with? v sentinel-prefix) (str/ends-with? v sentinel-suffix)))))
 
+(defn- header-text
+  "The text a header carries for a body value."
+  [v]
+  (if (or (keyword? v) (symbol? v)) (mcp/json-key->str v) (str v)))
+
 (defn encode-header-value
   "Encode a value for `Mcp-Name` / `Mcp-Param-{Name}`. Plain ASCII goes
    as-is; anything else — and any plain value that would be mistaken for the
    sentinel — is Base64'd inside the sentinel markers."
   [v]
-  (let [s (cond (string? v) v
-                (true? v) "true"
-                (false? v) "false"
-                :else (str v))]
+  (let [s (header-text v)]
     (if (header-safe? s) s (str sentinel-prefix (base64-encode s) sentinel-suffix))))
 
 (defn decode-header-value
@@ -210,60 +213,110 @@
 (def ^:private tchar-set
   (set "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"))
 
-(defn- statically-reachable-headers
-  "Walk `properties` chains only. An `x-mcp-header` annotation reached
-   through `items`, `oneOf`/`anyOf`/`allOf`/`not`, `if`/`then`/`else` or
-   `$ref` is invalid by the spec, so those branches are simply not walked —
-   an annotation there is never collected, and `validate-x-mcp-headers`
-   reports it as unreachable."
-  [schema path]
-  (mapcat (fn [[pname pschema]]
-            (let [p (conj path pname)]
-              (concat (when-let [h (get pschema "x-mcp-header")]
-                        [{:header h :path p :schema pschema}])
-                      (statically-reachable-headers pschema p))))
-          (get schema "properties")))
+(defn- field
+  "Member k, a String, of a map that becomes a JSON object: its keys may be
+   strings or keywords. nil for anything but a map."
+  [m k]
+  (when (map? m)
+    (if (contains? m k) (get m k) (get m (keyword k)))))
+
+(def ^:private schema-keys
+  "Keywords whose value is a schema or an array of schemas."
+  ["items" "additionalItems" "prefixItems" "contains" "propertyNames" "additionalProperties"
+   "unevaluatedItems" "unevaluatedProperties" "oneOf" "anyOf" "allOf" "not" "if" "then" "else"])
+
+(def ^:private schema-map-keys
+  "Keywords whose value is a map of name -> schema."
+  ["patternProperties" "$defs" "definitions" "dependentSchemas"])
+
+(defn- subschemas [{:keys [schema path chain?]}]
+  (concat
+   (for [[pname s] (field schema "properties")]
+     {:schema s :path (conj path (mcp/json-key->str pname)) :chain? chain? :property? true})
+   (for [k schema-keys
+         s (let [v (field schema k)] (if (sequential? v) v [v]))]
+     {:schema s :path (conj path k)})
+   (for [k schema-map-keys
+         [n s] (let [v (field schema k)] (when (map? v) v))]
+     {:schema s :path (conj path k (mcp/json-key->str n))})))
+
+(defn- annotations
+  "Every x-mcp-header in an input schema, as {:header :path :schema
+   :reachable?}. Only a chain of properties from the root reaches a property
+   (the specification excludes items, oneOf, $defs, ...). A property that is
+   named x-mcp-header, and data under default, const, enum or examples, is no
+   annotation. Loops instead of recursing, since a schema may come from a
+   server."
+  [input-schema]
+  (loop [todo (list {:schema input-schema :path [] :chain? true}) found []]
+    (if-let [{:keys [schema path chain? property?] :as node} (first todo)]
+      (if (map? schema)
+        (recur (into (rest todo) (reverse (subschemas node)))
+               (cond-> found
+                 (or (contains? schema "x-mcp-header") (contains? schema :x-mcp-header))
+                 (conj {:header (field schema "x-mcp-header") :path path :schema schema
+                        :reachable? (boolean (and chain? property?))})))
+        (recur (rest todo) found))
+      found)))
+
+(defn- annotation-problem [{:keys [header path schema reachable?]}]
+  (let [t (field schema "type")]
+    (cond
+      (not reachable?)
+      (str "x-mcp-header at " (pr-str path) " is not a property that a chain of \"properties\" from the root reaches")
+
+      (not (and (string? header) (seq header)))
+      (str "x-mcp-header at " (pr-str path) " must be a non-empty string")
+
+      (not (every? tchar-set header))
+      (str "x-mcp-header " (pr-str header) " is not a valid HTTP field-name token")
+
+      (not (contains? #{"string" "integer" "boolean"} t))
+      (str "x-mcp-header " (pr-str header) " annotates a property of type "
+           (pr-str t) "; only string, integer and boolean are permitted"
+           (when (= "number" t) " (number is explicitly excluded)")))))
+
+(defn- repeated-headers [found]
+  (->> (keep :header found) (filter string?) (map str/lower-case) frequencies
+       (keep (fn [[k n]] (when (> n 1) k)))))
 
 (defn validate-x-mcp-headers
   "Check every `x-mcp-header` annotation in a tool's inputSchema against the
    spec's constraints, returning a vector of human-readable problems (empty
-   when valid).
+   when valid). An annotation that cannot be reached through `properties`
+   alone, one under `items`, `oneOf` or `$defs` for example, is a problem too.
 
    A CLIENT using Streamable HTTP MUST reject a tool definition that
    violates any of these — 'reject' meaning exclude that one tool from
    `tools/list`, not discard the whole list — and SHOULD log why. Hence a
    vector of reasons rather than a boolean."
   [input-schema]
-  (let [found (statically-reachable-headers input-schema [])
-        names (map :header found)
-        lowered (map str/lower-case (filter string? names))
-        dupes (->> (frequencies lowered) (keep (fn [[k n]] (when (> n 1) k))))]
-    (vec
-     (concat
-      (mapcat (fn [{:keys [header path schema]}]
-                (let [t (get schema "type")]
-                  (concat
-                   (when-not (and (string? header) (seq header))
-                     [(str "x-mcp-header at " (pr-str path) " must be a non-empty string")])
-                   (when (and (string? header) (not (every? tchar-set header)))
-                     [(str "x-mcp-header " (pr-str header) " is not a valid HTTP field-name token")])
-                   (when-not (contains? #{"string" "integer" "boolean"} t)
-                     [(str "x-mcp-header " (pr-str header) " annotates a property of type "
-                           (pr-str t) "; only string, integer and boolean are permitted"
-                           (when (= "number" t) " (number is explicitly excluded)"))]))))
-              found)
-      (map (fn [d] (str "x-mcp-header " (pr-str d) " is not case-insensitively unique")) dupes)))))
+  (let [found (annotations input-schema)]
+    (into (vec (keep annotation-problem found))
+          (map (fn [d] (str "x-mcp-header " (pr-str d) " is not case-insensitively unique")))
+          (repeated-headers found))))
+
+(defn- usable-annotations
+  "The annotations that name a header: an invalid or repeated one is reported
+   by `validate-x-mcp-headers` and never becomes a header name."
+  [input-schema]
+  (let [found (annotations input-schema)
+        repeated (set (repeated-headers found))]
+    (remove #(or (annotation-problem %) (repeated (str/lower-case (:header %)))) found)))
+
+(defn- argument-at [arguments path]
+  (reduce field arguments path))
 
 (defn x-mcp-header-values
   "The `Mcp-Param-{Name}` headers a `tools/call` MUST carry, given the tool's
    inputSchema and the call arguments. A property absent from the arguments,
-   or present as null, contributes no header."
+   or present as null, contributes no header, nor does an invalid annotation
+   (see `validate-x-mcp-headers`)."
   [input-schema arguments]
   (into {} (keep (fn [{:keys [header path]}]
-                   (let [v (get-in arguments path ::absent)]
-                     (when-not (or (= ::absent v) (nil? v))
-                       [(str "Mcp-Param-" header) (encode-header-value v)])))
-                 (statically-reachable-headers input-schema []))))
+                   (when-some [v (argument-at arguments path)]
+                     [(str "Mcp-Param-" header) (encode-header-value v)])))
+        (usable-annotations input-schema)))
 
 ;; ---------------------------------------------------------------------------
 ;; Standard request headers
@@ -334,27 +387,64 @@
                                      " does not match body value " (pr-str name-body))))))
     true))
 
+(defn- validate-notification-headers!
+  "Header/body agreement for a notification. This revision defines no headers
+   for a notification POST, so an absent one is accepted; one that says
+   something else than the body is not."
+  [headers message]
+  (let [h (lower-keys headers)
+        method (get h "mcp-method")
+        pv (get h "mcp-protocol-version")
+        params (get message "params")
+        pv-body (when (map? params) (get-in params ["_meta" mcp/meta-protocol-version]))]
+    (when (and method (not= method (get message "method")))
+      (mcp/header-mismatch! (str "Header mismatch: Mcp-Method " (pr-str method)
+                                 " does not match body value " (pr-str (get message "method")))))
+    (when (and pv pv-body (not= pv pv-body))
+      (mcp/header-mismatch! (str "Header mismatch: MCP-Protocol-Version " (pr-str pv)
+                                 " does not match body value " (pr-str pv-body))))))
+
+(defn- agrees?
+  "Does the decoded text of a header say what the argument says? Numbers are
+   compared as numbers, as the specification asks: 42.0 is 42."
+  [text argument]
+  (or (= text (header-text argument))
+      (and (number? argument)
+           (some? (re-matches #"-?\d{1,40}(\.\d{1,40})?([eE][+-]?\d{1,3})?" text))
+           (zero? (compare (bigdec text) (bigdec argument))))))
+
 (defn validate-param-headers!
   "Validate the `Mcp-Param-*` headers of a `tools/call` against the tool's
    `x-mcp-header` annotations and the call's own arguments. A conforming
    client sends exactly one header per annotated property that has a
-   non-null value, so a missing, extra or disagreeing one is -32020."
+   non-null value, so a missing or disagreeing one is -32020, and so is one
+   whose argument is absent. A `Mcp-Param-*` header that no annotation names
+   is ignored. `tool` is a definition with an `inputSchema`."
   [headers message tool]
-  (when (and tool (= "tools/call" (get message "method")))
-    (let [h (lower-keys headers)
-          expected (x-mcp-header-values (get tool "inputSchema")
-                                        (get-in message ["params" "arguments"] {}))]
-      (doseq [[hname hval] expected]
-        (let [got (get h (str/lower-case hname))]
-          (when (nil? got)
-            (mcp/header-mismatch! (str "Missing required header: " hname)))
-          (let [decoded (try (decode-header-value got)
-                             (catch Exception _
-                               (mcp/header-mismatch! (str hname " contains invalid characters"))))]
-            (when (not= decoded (decode-header-value hval))
-              (mcp/header-mismatch! (str "Header mismatch: " hname " " (pr-str decoded)
-                                         " does not match the request body"))))))))
-  true)
+  (let [arguments (get-in message ["params" "arguments"])]
+    (when (and tool (= "tools/call" (get message "method"))
+               ;; anything else is refused for its shape
+               (or (nil? arguments) (map? arguments)))
+      (let [h (lower-keys headers)]
+        (doseq [{:keys [header path]} (usable-annotations (get tool "inputSchema"))
+                :let [hname (str "Mcp-Param-" header)
+                      got (get h (str/lower-case hname))
+                      argument (argument-at arguments path)]]
+          (cond
+            (and (nil? argument) (some? got))
+            (mcp/header-mismatch! (str "Header mismatch: " hname " is present, but the request body has no value for it"))
+
+            (and (some? argument) (nil? got))
+            (mcp/header-mismatch! (str "Missing required header: " hname))
+
+            (some? argument)
+            (let [decoded (try (decode-header-value got)
+                               (catch Exception _
+                                 (mcp/header-mismatch! (str hname " contains invalid characters"))))]
+              (when-not (agrees? decoded argument)
+                (mcp/header-mismatch! (str "Header mismatch: " hname " " (pr-str decoded)
+                                           " does not match the request body"))))))))
+    true))
 
 ;; ---------------------------------------------------------------------------
 ;; Server: HTTP request -> HTTP response, purely
@@ -399,6 +489,21 @@
   (let [resp (mcp/error-response id code message data)]
     {:status (error-code->status code) :headers json-headers :body ((:write codec) resp)}))
 
+(defn- validate-origins-option! [caller {:keys [allowed-origins]}]
+  (when-not (or (nil? allowed-origins) (= :any allowed-origins)
+                (set? allowed-origins) (sequential? allowed-origins)
+                (fn? allowed-origins) (var? allowed-origins))
+    (throw (ex-info (str "tools.agents.mcp.http/" caller ": :allowed-origins must be a set or vector of"
+                         " origins, a predicate, or :any, got: " (pr-str allowed-origins))
+                    {:type :tools.agents.mcp.error/invalid-options :option :allowed-origins}))))
+
+(defn- origin-allowed? [allowed-origins origin]
+  (cond
+    (= :any allowed-origins) true
+    (nil? allowed-origins) (nil? (validate/loopback-problem origin))
+    (or (set? allowed-origins) (sequential? allowed-origins)) (boolean (some #(= origin %) allowed-origins))
+    :else (boolean (allowed-origins origin))))
+
 (defn handle-http
   "Map one HTTP request onto the MCP server. Pure — no sockets, no atoms, no
    clock. `req` is {:request-method :headers :body}, `body` a string.
@@ -407,23 +512,32 @@
    a `subscriptions/listen` and the host should now hold the stream open and
    keep writing `sse-event`s to it.
 
+   A body is checked in this order: is it a well-formed request (-32700,
+   -32600, -32602), do the headers agree with it (-32020), is its protocol
+   version supported (-32022).
+
    Options:
-     :allowed-origins  a set, or a predicate. Servers MUST validate `Origin`
-                       to prevent DNS rebinding; an invalid one is 403. An
-                       absent Origin header is not checked (it is not a
-                       browser request).
-     :tools-by-name    map of name -> tool definition, enabling the
-                       `Mcp-Param-*` half of header validation. Optional:
-                       without it the standard headers are still checked."
+     :allowed-origins  Servers MUST validate `Origin`, to prevent DNS
+                       rebinding; one that is not allowed gets 403 and no
+                       handler runs. By default an Origin is allowed when its
+                       host is this machine: localhost, 127.0.0.0/8 or ::1.
+                       A set or vector of origins, matched exactly, or a
+                       predicate replaces that rule; :any turns the check
+                       off. A request without an Origin header does not come
+                       from a browser and is served.
+     :tools-by-name    map of name -> tool definition, whose `x-mcp-header`
+                       annotations decide which `Mcp-Param-*` headers a call
+                       must carry. Optional: a tool it does not name is
+                       checked against the server's own definition."
   ([srv req] (handle-http srv req nil))
-  ([srv {:keys [request-method headers body]} {:keys [allowed-origins tools-by-name]}]
+  ([srv {:keys [request-method headers body]} {:keys [allowed-origins tools-by-name] :as opts}]
+   (validate-origins-option! "handle-http" opts)
    (let [h (lower-keys headers)
          origin (get h "origin")
          codec (mcp/codec-of srv)
          write (:write codec)]
      (cond
-       (and (some? origin) allowed-origins
-            (not (if (fn? allowed-origins) (allowed-origins origin) (contains? (set allowed-origins) origin))))
+       (and (some? origin) (not (origin-allowed? allowed-origins origin)))
        {:status 403 :headers json-headers
         :body (write (mcp/error-response nil mcp/invalid-request
                                          (str "Forbidden origin: " origin)))}
@@ -434,97 +548,314 @@
                                          "The MCP endpoint accepts POST only"))}
 
        :else
-       (let [parsed (try [::ok ((:read codec) body)] (catch Exception e [::bad e]))]
-         (if (= ::bad (first parsed))
-           (error-http codec nil mcp/parse-error (str "Parse error: " (ex-message (second parsed))) nil)
-           (let [message (second parsed)
-                 id (when (map? message) (get message "id"))]
-             (if (mcp/notification? message)
-               ;; A notification the server accepts gets 202 and no body.
-               {:status 202 :headers {} :body ""}
-               (try
-                 (validate-headers! headers message)
+       (let [[message bad] (try [((:read codec) body) nil] (catch Throwable t [nil t]))
+             id (when (map? message) (get message "id"))
+             error (when-not bad (server/message-error message))]
+         (try
+           (cond
+             bad
+             (error-http codec nil mcp/parse-error (str "Parse error: " (mcp/throwable-text bad)) nil)
+
+             error
+             {:status (error-code->status (get-in error ["error" "code"]))
+              :headers json-headers
+              :body (write error)}
+
+             ;; A notification the server accepts gets 202 and no body.
+             (mcp/notification? message)
+             (do (validate-notification-headers! headers message)
+                 {:status 202 :headers {} :body ""})
+
+             :else
+             (do
+               (validate-headers! headers message)
+               (let [tool-name (get-in message ["params" "name"])]
                  (validate-param-headers! headers message
-                                          (get tools-by-name (get-in message ["params" "name"])))
-                 (let [{:keys [response notifications subscription]} (server/handle srv message)]
-                   (cond
-                     subscription
-                     {:status 200 :headers sse-headers
-                      :body (str/join (map #(sse-event srv %) notifications))
-                      :subscription subscription}
+                                          (or (get tools-by-name tool-name)
+                                              (some-> (get (:tools-by-name srv) tool-name) server/tool->wire))))
+               (let [{:keys [response notifications subscription]} (server/handle srv message)]
+                 (cond
+                   subscription
+                   {:status 200 :headers sse-headers
+                    :body (str/join (map #(sse-event srv %) notifications))
+                    :subscription subscription}
 
-                     (seq notifications)
-                     ;; Request-scoped notifications precede the final
-                     ;; response on that request's own stream, and the
-                     ;; response terminates it.
-                     {:status 200 :headers sse-headers
-                      :body (str (str/join (map #(sse-event srv %) notifications)) (sse-event srv response))}
+                   (seq notifications)
+                   ;; Request-scoped notifications precede the final
+                   ;; response on that request's own stream, and the
+                   ;; response terminates it.
+                   {:status 200 :headers sse-headers
+                    :body (str (str/join (map #(sse-event srv %) notifications)) (sse-event srv response))}
 
-                     :else
-                     {:status (if (mcp/error-response? response)
-                                (error-code->status (get-in response ["error" "code"]))
-                                200)
-                      :headers json-headers
-                      :body (write response)}))
-                 (catch Exception e
-                   (let [d (ex-data e)]
-                     (if (= :tools.agents.mcp.error/protocol (:type d))
-                       (error-http codec id (:code d) (or (:message d) (ex-message e)) (:data d))
-                       (error-http codec id mcp/internal-error
-                                   (str "Internal error: " (or (ex-message e) (str e))) nil))))))))))))) 
+                   :else
+                   {:status (if (mcp/error-response? response)
+                              (error-code->status (get-in response ["error" "code"]))
+                              200)
+                    :headers json-headers
+                    :body (write response)}))))
+           (catch Throwable e
+             (let [d (ex-data e)]
+               (if (= :tools.agents.mcp.error/protocol (:type d))
+                 (error-http codec id (:code d) (or (:message d) (ex-message e)) (:data d))
+                 ;; `handle` answers whatever a handler throws, so this is
+                 ;; a result JSON cannot hold. The message is not shown: it
+                 ;; may quote the value. The built-in codec writes it, as
+                 ;; the server's own may be what failed.
+                 {:status 500 :headers json-headers
+                  :body (mcp/write-json
+                         (mcp/error-response id mcp/internal-error
+                                             "Internal error: the result cannot be encoded as JSON"))})))))))))
 
-(defn- response-to?
-  "True when `m` is the JSON-RPC response to request `msg`."
+;; ---------------------------------------------------------------------------
+;; Client: what a caller gets for what the server, or the network, did
+;; ---------------------------------------------------------------------------
+
+(defn- transport-error
+  ([problem data] (transport-error problem data nil))
+  ([problem data cause]
+   (ex-info (str "tools.agents.mcp.http: " problem)
+            (merge {:type :tools.agents.mcp.error/transport} data)
+            cause)))
+
+(defn- invalid-option! [option problem]
+  (throw (ex-info (str "tools.agents.mcp.http/connect!: " problem)
+                  {:type :tools.agents.mcp.error/invalid-options :option option})))
+
+(defn- url-problem
+  "What is wrong with the endpoint, without a part of it: nil when it is an
+   absolute http(s) URL with a host and no user information."
+  [url]
+  (or (validate/userinfo-problem url)
+      (let [^java.net.URI uri
+            (when (string? url)
+              (try (java.net.URI. url) (catch java.net.URISyntaxException _ nil)))]
+        (when-not (and uri
+                       (contains? #{"http" "https"} (some-> (.getScheme uri) str/lower-case))
+                       (.getHost uri))
+          "is not an absolute http(s) URL with a host"))))
+
+(defn- validate-headers-option!
+  "Refuses a header that cannot be sent, before one is. Its value may be a
+   credential, and a name that is none may be a misplaced one: neither is
+   shown."
+  [headers]
+  (when-not (or (nil? headers) (map? headers))
+    (invalid-option! :headers ":headers must be a map"))
+  (doseq [[k v] headers
+          :let [n (if (or (keyword? k) (symbol? k)) (name k) (str k))]]
+    (when-not (and (seq n) (every? tchar-set n))
+      (invalid-option! :headers "a header name in :headers is not a valid HTTP field name"))
+    (doseq [v (if (sequential? v) v [v])
+            :when (some? v)]
+      (when-let [problem (validate/header-value-problem (str v))]
+        (invalid-option! :headers (str "the header " n " " problem))))))
+
+(defn- typed-failure
+  "What a caller gets for what a POST threw."
+  [msg e]
+  (let [{:keys [type problem option]} (ex-data e)]
+    (cond
+      (http/interruption e) (http/interruption e)
+
+      ;; its message says what is wrong, and never the value
+      (= :tools.agents.http/invalid-request type)
+      (ex-info (str "tools.agents.mcp.http: the request cannot be sent: " (ex-message e))
+               {:type :tools.agents.mcp.error/invalid-options
+                :option (or option (when (= :url problem) :url) :headers)})
+
+      (= "tools.agents.mcp.error" (some-> type namespace)) e
+
+      (http/timeout-exception? e)
+      (transport-error (str "request timed out: " (ex-message e)) {:timeout? true :request msg} e)
+
+      (instance? Exception e)
+      (transport-error (str "the request failed: " (mcp/throwable-text e)) {:request msg} e)
+
+      :else e)))
+
+(defn- answer?
+  "Is m a JSON-RPC answer, whatever its id?"
+  [m]
+  (and (map? m) (not (contains? m "method")) (or (contains? m "result") (contains? m "error"))))
+
+(defn- checked-answer
+  "m, when it is the answer to msg. An error without an id is one too: the
+   server could not read the id, and this exchange has no other request."
   [msg m]
-  (and (map? m)
-       (= (get m "id") (get msg "id"))
-       (or (contains? m "result") (contains? m "error"))))
+  (if (and (answer? m)
+           (or (= (get msg "id") (get m "id"))
+               (and (nil? (get m "id")) (contains? m "error"))))
+    m
+    (throw (ex-info "tools.agents.mcp.http: the server sent something else than the answer to this request"
+                    {:type :tools.agents.mcp.error/protocol-violation :request msg :response m}))))
 
-(defn- slurp-body
-  "Read a streamed response body to a UTF-8 String, closing it."
-  [^java.io.InputStream in]
-  (if in
-    (with-open [in in] (String. (.readAllBytes in) "UTF-8"))
-    ""))
+(defn- message-on-stream
+  "Dispatches one message of an SSE answer: (reduced answer), or nil for one
+   that went to on-notification."
+  [msg m on-notification]
+  (if (and (map? m) (not (answer? m)))
+    (do (on-notification m) nil)
+    (reduced (checked-answer msg m))))
+
+;; ---------------------------------------------------------------------------
+;; Client: an exchange that can be ended from another thread
+;;
+;; An exchange is an atom that is also its own lock:
+;;   :id          the id of its request
+;;   :cancelled?  its :send! is to return nil
+;;   :thread      the thread that is in a call only an interruption ends: the
+;;                wait for the headers, or for a body that is read whole
+;;   :stream      the SSE body that is being read, which close! ends
+;; ---------------------------------------------------------------------------
+
+(defn- cancel-exchange! [exchange]
+  (locking exchange
+    (let [{:keys [thread stream]} (swap! exchange assoc :cancelled? true)]
+      (when thread (.interrupt ^Thread thread))
+      (when stream (stream/close! stream)))))
+
+(defn- interruptible
+  "[:value (f)], or [:cancelled v] when the exchange was cancelled before f
+   returned; v is what f returned all the same, or nil. The interruption that
+   cancels it does not outlive this call."
+  [exchange f]
+  (locking exchange (swap! exchange assoc :thread (Thread/currentThread)))
+  (let [[value error] (if (:cancelled? @exchange)
+                        [nil nil]
+                        (try [(f) nil] (catch Throwable t [nil t])))]
+    (locking exchange
+      (swap! exchange dissoc :thread)
+      (cond
+        (:cancelled? @exchange) (do (Thread/interrupted) [:cancelled value])
+        error (throw error)
+        :else [:value value]))))
+
+(defn- content-type [resp]
+  (let [c (get (:headers resp) "content-type")]
+    (str/lower-case (str (if (sequential? c) (first c) c)))))
+
+(defn- event-stream? [resp] (str/includes? (content-type resp) "text/event-stream"))
+
+(defn- two-xx? [resp] (<= 200 (:status resp) 299))
+
+(defn- post!
+  "One exchange up to the point where a body is read whole, or an SSE answer
+   to a request begins (then :body is the open stream)."
+  [send-http request notification?]
+  (let [resp (send-http request)]
+    (cond
+      (not (and (two-xx? resp) (event-stream? resp)))
+      (assoc resp :body (http/error-body resp (:timeout-ms request)))
+
+      ;; whatever a server streams for a notification, nobody waits for it
+      notification?
+      (do (.close (http/stream-body (:body resp))) (assoc resp :body ""))
+
+      :else (update resp :body http/stream-body))))
 
 (defn- read-sse-response!
   "Consume one request's SSE stream incrementally. Every message is decoded
    and dispatched as it arrives: the response to `msg` ends the stream
-   (`reduced`, which closes the body); anything else goes to
+   (`reduced`, which closes the body); anything that is no answer goes to
    `on-notification`. Returns the response, or nil when the stream was
    cancelled. Throws ::error/transport when the body ends, or breaks,
    before the response arrives."
-  [msg resp {:keys [codec on-notification register! unregister!]}]
+  [msg resp {:keys [read-message on-notification exchange]}]
   (let [s (stream/open-event-stream
            {:request {:method :post}
             ;; The response is already open (its headers chose this path);
             ;; hand it over instead of sending a second request.
             :send! (fn [_] resp)
             :on-read-error (fn [e]
-                             (ex-info (str "tools.agents.mcp.http: SSE stream broke before responding: "
-                                           (ex-message e))
-                                      {:type :tools.agents.mcp.error/transport :request msg}
-                                      e))})]
-    (register! s)
+                             (transport-error (str "SSE stream broke before responding: " (ex-message e))
+                                              {:request msg} e))})]
+    (locking exchange
+      (swap! exchange assoc :stream s)
+      (when (:cancelled? @exchange) (stream/close! s)))
     (try
-      (let [result (reduce (fn [_ ev]
-                             (let [data (:data ev)]
-                               (if (str/blank? data)
-                                 nil
-                                 (let [m ((:read codec) data)]
-                                   (if (response-to? msg m)
-                                     (reduced m)
-                                     (do (on-notification m) nil))))))
+      (let [result (reduce (fn [_ {:keys [data]}]
+                             (when-not (str/blank? data)
+                               (message-on-stream msg (read-message data) on-notification)))
                            nil s)]
         (case (stream/outcome s)
           :reduced result
           :cancelled nil
-          (throw (ex-info "tools.agents.mcp.http: server closed the SSE stream before responding"
-                          {:type :tools.agents.mcp.error/transport :request msg
-                           :status (:status resp) :headers (:headers resp)}))))
+          (throw (transport-error "server closed the SSE stream before responding"
+                                  {:request msg :status (:status resp) :headers (:headers resp)}))))
       (finally
-        (unregister! s)
         (stream/close! s)))))
+
+(defn- read-whole-answer
+  "The answer in a response whose body is a String."
+  [msg {:keys [status body] :as resp} {:keys [read-message on-notification]}]
+  (let [request? (mcp/request? msg)
+        unusable (fn [problem]
+                   (transport-error (str problem ", HTTP " status) {:status status :request msg :response resp}))
+        ;; what a proxy or a login page answers is no JSON-RPC, and its status
+        ;; says more than a parse error would
+        read-error (fn [text] (let [m (try (read-message text) (catch Exception _ nil))]
+                                (when (or (answer? m) (and (map? m) (contains? m "method"))) m)))]
+    (cond
+      (and (two-xx? resp) (not request?)) nil
+      (str/blank? body) (throw (unusable "empty response body"))
+
+      ;; A non-2xx SSE answer (handle-http never sends one; other servers may)
+      (event-stream? resp)
+      (let [answer (reduce (fn [_ {:keys [data]}]
+                             (when-let [m (read-error data)]
+                               (message-on-stream msg m on-notification)))
+                           nil (sse/parse-string body))]
+        (or answer (throw (unusable "SSE body without a response"))))
+
+      (two-xx? resp) (checked-answer msg (read-message body))
+
+      :else
+      (let [m (read-error body)]
+        (cond
+          (not (answer? m)) (throw (unusable "the server refused the request"))
+          request? (checked-answer msg m)
+          :else m)))))
+
+;; ---------------------------------------------------------------------------
+;; Client: tools with x-mcp-header annotations
+;; ---------------------------------------------------------------------------
+
+(defn- definition-problems [tool]
+  (validate-x-mcp-headers (get tool "inputSchema")))
+
+(defn- learn-tools!
+  "A tools/list answer without the tools whose annotations are invalid: the
+   specification has a client of this transport leave them out. `tools` keeps
+   {name -> {:tool definition :problems [...]}} of every annotated tool the
+   server listed, for the calls that follow."
+  [answer tools on-rejected-tool]
+  (let [listed (get-in answer ["result" "tools"])]
+    (if-not (sequential? listed)
+      answer
+      (let [checked (mapv (fn [t] {:tool t :name (get t "name") :problems (definition-problems t)}) listed)]
+        (swap! tools (fn [known]
+                       (reduce (fn [m {:keys [name tool problems]}]
+                                 (if (or (seq problems) (seq (annotations (get tool "inputSchema"))))
+                                   (assoc m name {:tool tool :problems problems})
+                                   (dissoc m name)))
+                               known checked)))
+        (doseq [t checked :when (seq (:problems t))] (on-rejected-tool t))
+        (assoc-in answer ["result" "tools"] (into [] (comp (remove (comp seq :problems)) (map :tool)) checked))))))
+
+(defn- tool-for-call!
+  "The definition that decides the `Mcp-Param-*` headers of msg, or nil. An
+   invalid one is refused before anything is sent."
+  [msg tools-by-name tools]
+  (when (= "tools/call" (get msg "method"))
+    (let [tool-name (get-in msg ["params" "name"])
+          {:keys [tool problems]} (if-let [t (get tools-by-name tool-name)]
+                                    {:tool t :problems (definition-problems t)}
+                                    (get @tools tool-name))]
+      (when (seq problems)
+        (throw (ex-info (str "tools.agents.mcp.http: the tool " (pr-str tool-name)
+                             " cannot be called over HTTP, its definition is invalid: " (str/join "; " problems))
+                        {:type :tools.agents.mcp.error/invalid-options :tool tool-name :problems problems})))
+      tool)))
 
 (defn connect!
   "A Streamable HTTP client transport. Returns
@@ -535,43 +866,56 @@
    the required headers off the body, POSTs, and returns the JSON-RPC
    response, whether the server answered with one JSON object or with an
    SSE stream — from the caller's point of view the two are the same value.
+   It may be called from several threads at once.
 
-   AN SSE ANSWER IS READ LIVE (tools.agents.stream): each message is handed
-   to `:on-notification` the moment its event arrives, not when the stream
-   ends. Everything on the stream other than the response to this request's
-   id goes there — notifications, and any other JSON-RPC message; this
-   revision has no server-to-client requests. The response closes the
-   stream, which is also how a `subscriptions/listen` ends gracefully: the
-   server's closure response (`server/close-subscription`) carries the
-   listen request's id. A body that ends, or breaks, before the response
-   throws ::error/transport.
+   `url` is an absolute http(s) URL without user information; send a
+   credential in `:headers` (name -> value). Both are checked here:
+   ::error/invalid-options names the option, never its value.
 
-   CANCELLATION closes the stream, and a cancelled `:send!` returns nil:
-     - `:send!` of `notifications/cancelled` closes the in-flight stream of
-       the request it names, then POSTs the notification, so
-       `client/cancel!` ends a listen on HTTP as it does on stdio;
-     - `:close!` closes every in-flight stream of this transport.
+   AN SSE ANSWER IS READ LIVE (tools.agents.stream): each notification is
+   handed to `:on-notification` the moment its event arrives, not when the
+   stream ends. The response closes the stream, which is also how a
+   `subscriptions/listen` ends gracefully: the server's closure response
+   (`server/close-subscription`) carries the listen request's id.
 
-   `:tools-by-name` (name -> tool definition, e.g. from
-   `client/list-all-tools!`) enables the `Mcp-Param-*` headers that
-   `x-mcp-header` annotations demand. A client MUST send them when the tool
-   asks for them, so a caller that has the definitions should pass them.
+   CANCELLATION. A cancelled `:send!` returns nil, at any moment of the
+   exchange: before the response headers, in a JSON body or in a stream.
+     - `:send!` of `notifications/cancelled` ends the exchange of the
+       request it names, then POSTs the notification, so `client/cancel!`
+       ends a listen on HTTP as it does on stdio;
+     - `:close!` ends every exchange of this transport.
+   The wait for the headers is ended by an interruption of the waiting
+   thread, which an injected `:http` has to let through.
 
-   A JSON answer is returned whatever its status: a 4xx/5xx carrying a
-   JSON-RPC error is that error response, for `client/result-of` to type.
-   Notifications POST with no expectation of a body: 202 Accepted returns
-   nil. A transport failure before any response propagates unwrapped.
+   TOOLS WITH `x-mcp-header` ANNOTATIONS. The transport remembers the annotated
+   tools of every `tools/list` it carries and sends the `Mcp-Param-*` headers
+   they demand; `:tools-by-name` (name -> tool definition) comes before what it
+   remembers, for a caller that has the definitions already. A tool whose
+   annotations are invalid (`validate-x-mcp-headers`) is left out of the
+   answer, as the specification asks, and `:on-rejected-tool` is called with
+   {:name :problems :tool}, for a log; a call of it is
+   ::error/invalid-options and nothing is sent.
+
+   ANSWERS AND ERRORS. A JSON-RPC answer is returned whatever its status: a
+   4xx/5xx with a JSON-RPC error is that error response, for
+   `client/result-of` to type. Any 2xx answers a notification, with nil.
+     ::error/transport           no usable answer: the POST failed (the
+                                 exception is the cause), a timeout
+                                 (:timeout? true), a non-2xx status without a
+                                 JSON-RPC body (:status), an empty body, a
+                                 stream that ends or breaks too early
+     ::error/json-parse          a 2xx body that is not JSON
+     ::error/protocol-violation  a message that is no answer to this request
+     ::error/invalid-options     a request that cannot be built
+   An InterruptedException reaches the caller as it is.
 
    TIMEOUTS: `:timeout-ms` (default 600000) and `:connect-timeout-ms`
    (default 5000), the provider clients' SDK defaults; nil disables either.
-   Every POST is `:as :stream`, so `:timeout-ms` bounds only the wait for
-   the response headers: a JSON answer's body and an SSE stream's body are
-   never timed, and a `subscriptions/listen` stream lives as long as the
-   server keeps it open, provided the server sends its headers within
-   `:timeout-ms`. (This revision has no GET stream.) A timeout throws
-   ::error/transport with :timeout? true and the HttpTimeoutException as
-   cause; other transport failures propagate unwrapped. Anything but nil
-   or a positive number throws ::error/invalid-options.
+   `:timeout-ms` bounds the wait for the response headers, and the body too
+   when it is JSON. An SSE stream is never timed: a `subscriptions/listen`
+   lives as long as the server keeps it open, provided the server sends its
+   headers within `:timeout-ms`. (This revision has no GET stream.) Anything
+   but nil or a positive number throws ::error/invalid-options.
 
    `:http` replaces tools.agents.http/request! for every POST: a request fn
    with request!'s contract, called with `:as :stream` (a String or byte[]
@@ -582,79 +926,54 @@
    and responses, JSON or SSE; default the built-in codec. A non-codec throws
    ::error/invalid-options."
   ([url] (connect! url nil))
-  ([url {:keys [headers on-notification tools-by-name http]
-         :or {on-notification (fn [_])}
+  ([url {:keys [headers on-notification on-rejected-tool tools-by-name http]
+         :or {on-notification (fn [_]) on-rejected-tool (fn [_])}
          :as opts}]
+   (when-let [problem (url-problem url)]
+     (invalid-option! :url (str "the URL " problem)))
+   (validate-headers-option! headers)
    (when (and (contains? opts :http) (not (http/request-fn? http)))
-     (throw (ex-info (str "tools.agents.mcp.http/connect!: :http must be a request fn with "
-                          "tools.agents.http/request!'s contract, got: " (pr-str (type http)))
-                     {:type :tools.agents.mcp.error/invalid-options :option :http})))
+     (invalid-option! :http (str ":http must be a request fn with tools.agents.http/request!'s contract, got: "
+                                 (pr-str (type http)))))
    (mcp/validate-json-option! "tools.agents.mcp.http/connect!" opts)
    (doseq [k [:timeout-ms :connect-timeout-ms]
            :when (and (contains? opts k) (not (http/timeout-option? (get opts k))))]
-     (throw (ex-info (str "tools.agents.mcp.http/connect!: " k " must be nil or a positive number of milliseconds, got: "
-                          (pr-str (get opts k)))
-                     {:type :tools.agents.mcp.error/invalid-options :option k})))
+     (invalid-option! k (str k " must be nil or a positive number of milliseconds, got: " (pr-str (get opts k)))))
    (let [send-http (or http http/request!)
          codec (mcp/codec-of opts)
          timeouts (http/timeout-opts opts)
-         in-flight (atom {})          ; stream -> request id
-         close-where (fn [pred]
-                       (doseq [[s id] @in-flight :when (pred id)]
-                         (stream/close! s)))]
+         tools (atom {})
+         in-flight (atom #{})
+         cancel-where (fn [pred] (run! cancel-exchange! (filter #(pred (:id @%)) @in-flight)))
+         exchange! (fn [msg req-headers exchange]
+                     (let [request (merge timeouts {:method :post :url url :headers req-headers
+                                                    :body ((:write codec) msg) :as :stream})
+                           [how resp] (try
+                                        (interruptible exchange #(post! send-http request (not (mcp/request? msg))))
+                                        (catch Throwable e (throw (typed-failure msg e))))
+                           body (:body resp)
+                           reading {:read-message (:read codec) :on-notification on-notification :exchange exchange}]
+                       (cond
+                         (= :cancelled how) (do (when (instance? java.io.InputStream body) (.close ^java.io.InputStream body)) nil)
+                         (string? body) (read-whole-answer msg resp reading)
+                         :else (read-sse-response! msg resp reading))))]
      {:url url
-      :close! (fn [] (close-where (constantly true)))
+      :close! (fn [] (cancel-where (constantly true)))
       :send!
       (fn [msg]
         (when (= "notifications/cancelled" (get msg "method"))
-          ;; Close first: the client stops reading at once, and a server
-          ;; that serves one exchange at a time is freed to take the POST.
+          ;; First, so that the client stops waiting at once.
           (let [target (get-in msg ["params" "requestId"])]
-            (close-where #(= target %))))
-        (let [tool (get tools-by-name (get-in msg ["params" "name"]))
-              req-headers (merge (request-headers msg tool) headers)
-              resp (-> (try
-                         (send-http (merge timeouts
-                                           {:method :post :url url :headers req-headers
-                                            :body ((:write codec) msg) :as :stream}))
-                         (catch Exception e
-                           (if (http/timeout-exception? e)
-                             (throw (ex-info (str "tools.agents.mcp.http: request timed out: " (ex-message e))
-                                             {:type :tools.agents.mcp.error/transport :timeout? true :request msg}
-                                             e))
-                             (throw e))))
-                       (update :body http/stream-body))
-              status (:status resp)
-              ctype (let [c (get (:headers resp) "content-type")]
-                      (str/lower-case (str (if (sequential? c) (first c) c))))]
-          (cond
-            (= 202 status)
-            (do (slurp-body (:body resp)) nil)
-
-            (and (<= 200 status 299) (str/includes? ctype "text/event-stream"))
-            (read-sse-response! msg resp
-                                {:codec codec
-                                 :on-notification on-notification
-                                 :register! #(swap! in-flight assoc % (get msg "id"))
-                                 :unregister! #(swap! in-flight dissoc %)})
-
-            :else
-            (let [body (slurp-body (:body resp))]
-              (cond
-                (str/includes? ctype "text/event-stream")
-                ;; A non-2xx SSE answer (handle-http never sends one; other servers
-                ;; may): kept buffered, same dispatch as the live path.
-                (let [msgs (->> (sse/parse-string body)
-                                (remove (comp str/blank? :data))
-                                (map (comp (:read codec) :data)))]
-                  (or (some (fn [m] (if (response-to? msg m) m (do (on-notification m) nil))) msgs)
-                      (throw (ex-info (str "tools.agents.mcp.http: SSE body without a response, HTTP " status)
-                                      {:type :tools.agents.mcp.error/transport
-                                       :response (assoc resp :body body)}))))
-                (seq body) ((:read codec) body)
-                :else (throw (ex-info (str "tools.agents.mcp.http: empty response body, HTTP " status)
-                                      {:type :tools.agents.mcp.error/transport
-                                       :response (assoc resp :body body)})))))))})))
+            (cancel-where #(and (some? %) (= target %)))))
+        (let [tool (tool-for-call! msg tools-by-name tools)
+              exchange (atom {:id (get msg "id")})]
+          (swap! in-flight conj exchange)
+          (try
+            (let [answer (exchange! msg (merge (request-headers msg tool) headers) exchange)]
+              (if (= "tools/list" (get msg "method"))
+                (learn-tools! answer tools on-rejected-tool)
+                answer))
+            (finally (swap! in-flight disj exchange)))))})))
 
 ;; ---------------------------------------------------------------------------
 ;; Host adapter — com.sun.net.httpserver on the JVM, httpkit under bb
@@ -667,9 +986,63 @@
   [srv method headers body opts]
   (try
     (handle-http srv {:request-method (str/lower-case method) :headers headers :body body} opts)
-    (catch Exception e
+    (catch Throwable e
       {:status 500 :headers {"Content-Type" "application/json"}
-       :body (mcp/write-json (mcp/error-response nil mcp/internal-error (str e)))})))
+       :body (mcp/write-json (mcp/error-response nil mcp/internal-error (mcp/throwable-text e)))})))
+
+(def default-max-body-bytes
+  "Default `:max-body-bytes` of `serve!`: 64 MiB."
+  67108864)
+
+(defn- validate-max-body-bytes! [n]
+  (when-not (and (pos-int? n) (<= n Integer/MAX_VALUE))
+    (throw (ex-info (str "tools.agents.mcp.http/serve!: :max-body-bytes must be a positive integer up to "
+                         Integer/MAX_VALUE ", got: " (pr-str n))
+                    {:type :tools.agents.mcp.error/invalid-options :option :max-body-bytes}))))
+
+(defn- double-limit
+  "How much of a body is taken from the wire at most. A client reads the 413
+   only once its own body is gone, so what is over the limit is read and
+   thrown away, but not for ever."
+  [max-body-bytes]
+  (int (min (* 2 max-body-bytes) (- Integer/MAX_VALUE 8))))
+
+(defn- too-large-response [max-body-bytes]
+  {:status 413 :headers json-headers
+   :body (mcp/write-json (mcp/error-response nil mcp/invalid-request
+                                             (str "The request body is larger than " max-body-bytes " bytes")))})
+
+(defn- body-text
+  "The body as a String, or nil when it is longer than the limit."
+  [^java.io.InputStream in max-body-bytes]
+  (if in
+    (let [all (double-limit max-body-bytes)
+          bs (.readNBytes in (int (min (inc max-body-bytes) all)))]
+      (if (<= (alength bs) max-body-bytes)
+        (String. bs "UTF-8")
+        (let [buffer (byte-array 8192)]
+          (loop [left (- all (alength bs))]
+            (when (pos? left)
+              (let [n (.read in buffer 0 (int (min left 8192)))]
+                (when (pos? n) (recur (- left n))))))
+          nil)))
+    ""))
+
+(defn- handler-executor
+  "One virtual thread per request, so that a slow handler or client costs
+   next to nothing and no number of them keeps the others waiting. A JDK
+   before 21 has none (hence the reflection): 200 threads at most there."
+  ^java.util.concurrent.ExecutorService []
+  (try
+    (.invoke (.getMethod java.util.concurrent.Executors "newVirtualThreadPerTaskExecutor" (make-array Class 0))
+             nil (object-array 0))
+    (catch NoSuchMethodException _
+      (doto (java.util.concurrent.ThreadPoolExecutor.
+             200 200 60 java.util.concurrent.TimeUnit/SECONDS
+             (java.util.concurrent.LinkedBlockingQueue.)
+             (reify java.util.concurrent.ThreadFactory
+               (newThread [_ r] (doto (Thread. ^Runnable r) (.setDaemon true)))))
+        (.allowCoreThreadTimeOut true)))))
 
 (defn serve!
   "Bind an HTTP endpoint and host `handle-http` on it. Zero external
@@ -680,8 +1053,17 @@
    Binds 127.0.0.1 by default: the spec SHOULDs localhost-only for a local
    server, because binding 0.0.0.0 exposes it to the network. `:port` 0 (the
    default) asks the OS for a free port. Returns {:port <bound port>
-   :server <the runtime's server object> :stop! (fn [])}; `:stop!` returns
-   once the port is released.
+   :server <the runtime's server object> :stop! (fn [])}.
+
+   HANDLERS RUN IN PARALLEL, each request on a virtual thread of its own (on
+   a JDK before 21: at most 200 threads), so state they share has to be an
+   atom or the like. `:stop!` interrupts the ones that still run, returns
+   once the port is released, and may be called again.
+
+   `:max-body-bytes` (default 64 MiB) limits a request body; a longer one is
+   answered with 413 and a JSON-RPC error, and no handler runs. More than
+   twice the limit is not read: Babashka's httpkit answers it with a 413 in
+   plain text, the JDK's server closes the connection after its answer.
 
    `:path` defaults to \"/mcp\"; other paths answer 404. The JDK
    prefix-matches it (\"/mcp/x\" is still served), httpkit is matched
@@ -689,9 +1071,17 @@
    on both runtimes, so the stream ends with the acknowledgment rather than
    staying open. Options are otherwise `handle-http`'s."
   ([srv] (serve! srv nil))
-  ([srv {:keys [port host path allowed-origins tools-by-name]
-         :or {port 0 host "127.0.0.1" path "/mcp"}}]
-   (let [opts {:allowed-origins allowed-origins :tools-by-name tools-by-name}]
+  ([srv {:keys [port host path allowed-origins tools-by-name max-body-bytes]
+         :or {port 0 host "127.0.0.1" path "/mcp" max-body-bytes default-max-body-bytes}
+         :as options}]
+   (validate-origins-option! "serve!" options)
+   (validate-max-body-bytes! max-body-bytes)
+   (let [opts {:allowed-origins allowed-origins :tools-by-name tools-by-name}
+         respond (fn [method headers body]
+                   (if-let [text (body-text body max-body-bytes)]
+                     (host-request srv method headers text opts)
+                     (too-large-response max-body-bytes)))
+         executor (handler-executor)]
      ;; each branch has a let of its own, which clj-kondo would like merged into the outer one
      #?(:bb
         #_{:clj-kondo/ignore [:redundant-let]}
@@ -700,34 +1090,40 @@
                         (if (not= path (:uri req))
                           {:status 404 :headers {"Content-Type" "text/plain"} :body "Not Found"}
                           (let [{:keys [status headers body]}
-                                (host-request srv (name (:request-method req)) (:headers req)
-                                              (if-let [b (:body req)] (slurp b) "") opts)]
+                                (respond (name (:request-method req)) (:headers req) (:body req))]
                             {:status status
                              :headers (into {} (map (fn [[k v]] [(str k) (str v)])) headers)
                              :body (or body "")})))
-                      {:ip host :port port :legacy-return-value? false})]
+                      {:ip host :port port :legacy-return-value? false
+                       :worker-pool executor :max-body (double-limit max-body-bytes)})
+              stop (delay @(hk/server-stop! server) (.shutdownNow executor) nil)]
           {:port (hk/server-port server)
            :server server
-           :stop! (fn [] @(hk/server-stop! server) nil)})
+           :stop! (fn [] @stop)})
         :clj
         #_{:clj-kondo/ignore [:redundant-let]}
         (let [server (com.sun.net.httpserver.HttpServer/create
-                      (java.net.InetSocketAddress. ^String host (int port)) 0)]
+                      (java.net.InetSocketAddress. ^String host (int port)) 0)
+              stop (delay (.stop server 0) (.shutdownNow executor) nil)]
           (.createContext
            server ^String path
            (reify com.sun.net.httpserver.HttpHandler
              (handle [_ exchange]
-               (let [hs (into {} (map (fn [[k v]] [k (first v)])
-                                      (.getRequestHeaders exchange)))
-                     {:keys [status headers body]}
-                     (host-request srv (.getRequestMethod exchange) hs
-                                   (slurp (.getRequestBody exchange)) opts)
-                     ^String text (or body "")
-                     out (.getBytes text "UTF-8")]
-                 (doseq [[k v] headers] (.set (.getResponseHeaders exchange) (str k) (str v)))
-                 (.sendResponseHeaders exchange (int status) (long (alength out)))
-                 (with-open [os (.getResponseBody exchange)] (.write os out))))))
+               ;; Closing the exchange, also when the client is gone or :stop!
+               ;; interrupts, releases its connection.
+               (with-open [exchange exchange]
+                 (let [;; a header sent twice agrees with no single value
+                       hs (into {} (map (fn [[k v]] [k (str/join "," v)]))
+                                (.getRequestHeaders exchange))
+                       {:keys [status headers body]}
+                       (respond (.getRequestMethod exchange) hs (.getRequestBody exchange))
+                       ^String text (or body "")
+                       out (.getBytes text "UTF-8")]
+                   (doseq [[k v] headers] (.set (.getResponseHeaders exchange) (str k) (str v)))
+                   (.sendResponseHeaders exchange (int status) (long (alength out)))
+                   (with-open [os (.getResponseBody exchange)] (.write os out)))))))
+          (.setExecutor server executor)
           (.start server)
           {:port (.getPort (.getAddress server))
            :server server
-           :stop! (fn [] (.stop server 0))})))))
+           :stop! (fn [] @stop)})))))

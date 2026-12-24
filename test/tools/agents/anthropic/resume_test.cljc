@@ -63,6 +63,18 @@
     (is (= [:returned "x" nil false]
            (outcome (into [(running "r") (idle "i1" "requires_action")] after) [(running "r2") (idle "x" "end_turn")]))
         (pr-str after)))
+  (testing "so does one queued during the turn that the server has not processed yet"
+    (let [queued (fn [type at] (assoc (event "u" type) "processed_at" at))]
+      (doseq [[ev reason expected]
+              [[(queued "user.message" nil) "end_turn" [:returned "x" nil false]]
+               [(queued "user.tool_confirmation" nil) "requires_action" [:returned "x" nil false]]
+               ;; It stays queued until the calls are answered: waiting would never end.
+               [(queued "user.message" nil) "requires_action" [:returned "i1" nil true]]
+               [(queued "user.message" "2026-10-20T00:00:00Z") "end_turn" [:returned "i1" nil true]]
+               [(event "u" "user.message") "end_turn" [:returned "i1" nil true]]
+               [(queued "user.interrupt" nil) "end_turn" [:returned "i1" nil true]]]]
+        (is (= expected (outcome [(running "r") ev (idle "i1" reason)] [(running "r2") (idle "x" "end_turn")])) (pr-str ev)))
+      (is (= terminated (first (outcome [(running "r") (queued "user.message" nil) (event "t" "session.status_terminated")] []))))))
   (testing "an interrupt, or an event that starts nothing, does not"
     (doseq [type ["user.interrupt" "span.model_request_end" "agent.message"]]
       (is (= [:returned "i1" nil true]
@@ -122,7 +134,7 @@
            ["a poll slower than the limit" 1000 (constantly (assoc busy :take 90000)) {} nil]
            ["the same without a client timeout" 1000 (constantly (assoc busy :take 90000)) {:timeout-ms nil} nil]
            ["a slow second poll" 1000 (fn [i _] (assoc busy :take (if (zero? i) 100 90000))) {} nil]
-           ["a server that is down" 1000 (constantly {:status 503 :body {}}) {:max-retries 50} nil]]]
+           ["a server that is down, then slow" 1000 (fn [i _] (if (zero? i) {:status 503 :body {}} (assoc busy :take 90000))) {} 2]]]
     (testing what
       (let [r (wait limit respond opts)]
         (is (nil? (:result r)))
@@ -137,6 +149,19 @@
     (is (= [:tools.agents.anthropic.error/not-found 1] [(err-type (:error r)) (:requests r)])))
   (let [r (wait 60000 (constantly {:status 500 :body {}}) {:max-retries 1})]
     (is (= [:tools.agents.anthropic.error/internal-server 2] [(err-type (:error r)) (:requests r)]))))
+
+(deftest errors-of-the-server-reach-the-caller-whatever-the-limit ; C10, R87
+  (doseq [[what limit reply opts [type requests]]
+          [["a limit of 0, an answer after 20 ms" 0 {:status 404 :body {} :take 20} {} [:not-found 1]]
+           ["a limit below 0" -5 {:status 404 :body {} :take 20} {} [:not-found 1]]
+           ["a limit of 0, no time for a retry" 0 {:status 503 :body {}} {} [:internal-server 1]]
+           ["a limit that ends the retries" 1000 {:status 503 :body {}} {:max-retries 50} [:internal-server nil]]
+           ["a limit of 0, the client's own timeout" 0 (assoc busy :take 90000) {:timeout-ms 700} [:api-connection 1]]]]
+    (testing what
+      (let [r (wait limit (constantly reply) opts)]
+        (is (= (keyword "tools.agents.anthropic.error" (name type)) (err-type (:error r))))
+        (when requests (is (= requests (:requests r))))
+        (is (<= (:elapsed r) (max 700 limit)))))))
 
 (deftest polls-every-250-ms-for-5-s-by-default ; ANT-89
   (let [now    (atom 0)

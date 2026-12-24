@@ -274,9 +274,9 @@ It returns a `tools.agents.token` source; pass it as `:credential-source`:
 |---|---|---|
 | config | `workload_identity={identity_provider_id, service_account_id, provider: {token_type, get_token}, refresh_buffer_seconds?}` (`_workload.py:26-43`), mutually exclusive with `api_key` (`_client.py:235-236`) | same keys, kebab-case; with `:api-key` → `invalid-credentials` |
 | env vars | none | none |
-| exchange | `POST https://auth.openai.com/oauth/token` (fixed, not `base_url`), JSON `{grant_type: urn:ietf:params:oauth:grant-type:token-exchange, subject_token, subject_token_type, identity_provider_id, service_account_id}`, 10 s timeout, no redirects (`_workload.py:355-380`) | same; `:token-exchange-url` overrides the URL (the SDK's `WorkloadIdentityAuth(token_exchange_url=)`); one with user information is `invalid-credentials` |
+| exchange | `POST https://auth.openai.com/oauth/token` (fixed, not `base_url`), JSON `{grant_type: urn:ietf:params:oauth:grant-type:token-exchange, subject_token, subject_token_type, identity_provider_id, service_account_id}`, 10 s timeout, no redirects (`_workload.py:355-380`) | same; `:token-exchange-url` overrides the URL (the SDK's `WorkloadIdentityAuth(token_exchange_url=)`). **Divergence:** it has to be https, or http to a loopback host, and without user information, else `invalid-credentials`: the subject token is sent there |
 | `subject_token_type` | `jwt` → `urn:ietf:params:oauth:token-type:jwt`, `id` → `…:id_token` (`_workload.py:20-23`) | same (`:jwt`/`:id` or the strings) |
-| response | 400/401/403 → `OAuthError` (message = `error_description`); other non-2xx → `OpenAIError`; 2xx needs a non-empty string `access_token` and numeric `expires_in` (`_workload.py:283-310`) | `:tools.agents.openai/oauth-error` `{:status :error}`; `:tools.agents.openai/token-exchange-error` `{:status}`. Only a 2xx counts as a token, and `expires_in` has to be above 0 and at most 1e12 s. `error_description` is the message, with the subject token and any received token masked; nothing else of the body is in a message, `ex-data` or a cause |
+| response | 400/401/403 → `OAuthError` (message = `error_description`); other non-2xx → `OpenAIError`; 2xx needs a non-empty string `access_token` and numeric `expires_in` (`_workload.py:283-310`) | `:tools.agents.openai/oauth-error` `{:status :error}`; `:tools.agents.openai/token-exchange-error` `{:status}`. Only a 2xx counts as a token, and `expires_in` has to be above 0 and at most 1e12 s. An `access_token` that cannot be a header value (blank, a line break) is refused here, so it is never cached. `error_description` is the message, with the subject token and any received token masked; nothing else of the body is in a message, `ex-data` or a cause |
 | cache / refresh | single-flight; refresh at `expires_in - min(buffer, expires_in/2)`, buffer 1200 s (`_workload.py:227-254,325-328`) | `token-cache` with `:refresh-skew-ms` = buffer, same formula, single-flight |
 | API 401 | invalidate the token sent on every 401, retry once (`_client.py:579-589`; invalidation at `:582` precedes the `retried` check) | same: `request!` invalidates on every 401, including a second consecutive one, so the next call exchanges again; retries once outside `:max-retries` |
 | exchange retries | runs inside the API request's retry loop: a non-`OpenAIError` (transport failure, timeout, raw provider exception) is retried with the client's `max_retries`, then `APIConnectionError`; `OpenAIError`s are not retried (`_base_client.py:1076-1111`) | the source retries the same failures with its own `:max-retries` (default 2), then `:tools.agents.openai/api-connection-error`; typed errors are not retried |
@@ -293,6 +293,11 @@ Divergences:
   with `:max-retries 0` still retries a failed exchange unless the source
   also gets `:max-retries 0`; in the SDK that is one knob.
 - X.509 (mTLS) workload identity (`auth/_x509.py`) is not ported.
+
+An interrupted exchange loses nothing: nothing is stored on disk, and every
+exchange, a retry too, asks the provider's `:get-token` for its subject token.
+The next caller exchanges again. A provider of your own whose tokens can be
+used once has to return a new one on each call.
 
 Not verified against the live `auth.openai.com`; tests use a local mock.
 
@@ -330,7 +335,7 @@ header, no query string) plus Microsoft's documentation.
 | `ChatCompletionStreamState.handle_chunk` / `get_final_completion()` | `(accumulate-chat-completion-chunk acc chunk)` / `(accumulate-chat-completion-stream s)` + `(stream-complete? r)` | ChatCompletion-shaped map (`"object" "chat.completion"`): choices merged by index, `delta` merged by `accumulate_delta` (content/refusal concatenated, `tool_calls` by their `index`, whatever order they arrive in, with `function.arguments` concatenated), `finish_reason`, `logprobs` arrays, `usage` from the `include_usage` chunk. `completion-text` and `tool-calls` work on it. Complete means the stream hit `[DONE]`, visible to `stream-complete?` only when the stream itself is passed; for a wrapped stream check `(stream/outcome s)`. |
 | `client.responses.stream(...)` / `client.chat.completions.stream(...)` helper events (`snapshot`, `parsed`, `response_format`/`text_format`) | *(not implemented)* | Raw events plus the accumulators only; no structured-output parsing. |
 | `client.embeddings.create(**params)` | `(tools.agents.openai.embeddings/embeddings-create client params)` | `POST /embeddings` (`resources/embeddings.py`). Omitted `encoding_format` → sent as `"base64"` and each string `data[].embedding` decoded as little-endian float32 into doubles (`lib/_parsing/_embeddings.py`); an explicit `"float"`/`"base64"` is returned untouched. With the implicit format, empty `data` and an embedding that is malformed base64 or no whole number of floats are `:tools.agents.openai/invalid-response`. Helper: `decode-embedding-base64`. |
-| `client.webhooks.verify_signature(payload, headers, secret=, tolerance=300)` / `client.webhooks.unwrap(payload, headers, secret=)` | `(tools.agents.openai.webhooks/verify-signature payload headers {:secret :tolerance :now-s})` / `(tools.agents.openai.webhooks/unwrap payload headers opts)` | Pure, no HTTP (`lib/_webhooks.py`). Standard Webhooks HMAC-SHA256 over `{webhook-id}.{webhook-timestamp}.{body}`; `payload` must be the raw body (String or `byte[]`). Two-sided 300 s window, `whsec_` secrets base64-decoded, strictly (others used as raw bytes), space-separated `v1,<b64>` or bare signatures, constant-time compare. Secret: `:secret` → `(:webhook-secret client)` (pass `{:client c}` in opts; `client` resolves `:webhook-secret` → `OPENAI_WEBHOOK_SECRET`, as `_client.py` does for `webhook_secret`) → `OPENAI_WEBHOOK_SECRET`; a blank one counts as not given. **Deviation:** a `whsec_` secret that is malformed or decodes to nothing is `:tools.agents.openai/invalid-webhook-secret`, because with an empty key anybody can sign (openai-python accepts it). `unwrap` returns the event parsed by `read-json`. |
+| `client.webhooks.verify_signature(payload, headers, secret=, tolerance=300)` / `client.webhooks.unwrap(payload, headers, secret=)` | `(tools.agents.openai.webhooks/verify-signature payload headers {:secret :tolerance :now-s})` / `(tools.agents.openai.webhooks/unwrap payload headers opts)` | Pure, no HTTP (`lib/_webhooks.py`). Standard Webhooks HMAC-SHA256 over `{webhook-id}.{webhook-timestamp}.{body}`; `payload` must be the raw body (String or `byte[]`). Two-sided 300 s window, `whsec_` secrets base64-decoded, strictly (others used as raw bytes), space-separated `v1,<b64>` or bare signatures, constant-time compare. Secret: `:secret` → `(:webhook-secret client)` (pass `{:client c}` in opts; `client` resolves `:webhook-secret` → `OPENAI_WEBHOOK_SECRET`, as `_client.py` does for `webhook_secret`) → `OPENAI_WEBHOOK_SECRET`; a blank one counts as not given, and one that is not a String is `invalid-options`. **Deviation:** a `whsec_` secret that is malformed or decodes to nothing is `:tools.agents.openai/invalid-webhook-secret`, because with an empty key anybody can sign (openai-python accepts it). `unwrap` returns the event parsed by `read-json`. |
 | `client.realtime.client_secrets.create(**params)` | `(tools.agents.openai.realtime/realtime-client-secrets-create client params)` | `POST /realtime/client_secrets` (`resources/realtime/client_secrets.py`); `expires_after` / `session` pass through verbatim. |
 | `client.models.list()` / `.retrieve(model)` / `.delete(model)` | `(models-list client)` / `(models-retrieve client model)` / `(models-delete client model)` | `GET /models` (one unpaged `{"object" "list" "data" [...]}`), `GET`/`DELETE /models/{model}` (`resources/models.py`). The path is joined onto the base-url, which carries `/v1`, so a router base such as `https://router.example/v1` gives `https://router.example/v1/models`. The model is encoded as the SDK's `path_template` (`tools.agents.http/encode-path-segment`): a fine-tuned `ft:...` id keeps its `:`s. `delete` works on fine-tuned models only. A model that is empty, `.`, `..` or no String throws `:tools.agents.openai/invalid-request` before I/O. |
 | `client.files.create(file=, purpose=, expires_after=)` | `(tools.agents.openai.files/files-create client {"file" f "purpose" p "expires_after" {...}})` | `POST /files` multipart (`resources/files.py`, `types/file_create_params.py`). Fields go first, bracket-flattened as `_serialize_multipartform` does (`expires_after[anchor]`, `expires_after[seconds]`), then the `file` part. `file` is a `java.io.File` / `java.nio.file.Path` (streamed from disk, Content-Length kept, filename = the file's name) or `{:content byte[]\|File\|Path :filename :content-type}`. No InputStream: a retry would resend an already-drained stream. A missing `purpose` or a file that does not exist or cannot be read is `:tools.agents.openai/invalid-request` before I/O. `purpose` (`assistants`, `batch`, `fine-tune`, `vision`, `user_data`, `evals`; `types/file_purpose.py`) is sent verbatim, not validated. **Deviations:** the part Content-Type defaults to `application/octet-stream` (httpx guesses it from the filename; the API infers the type from the filename anyway); a bare `byte[]` (httpx would name it `upload`) or a String is rejected with `:tools.agents.openai/invalid-request`. |
@@ -430,18 +435,18 @@ Non-status error types:
 |---|---|
 | malformed request/response JSON | `:tools.agents.openai/json-encode-error` / `:tools.agents.openai/json-parse-error` |
 | missing credentials (client construction or a hand-built client map) | `:tools.agents.openai/missing-credentials` |
-| `:credential-source` not a `TokenSource`, or combined with `:api-key`; a key or token that cannot be a header value, or a source that returned none (the value is never shown); an `authorization` header of your own that cannot be sent; invalid `workload-identity-source` options | `:tools.agents.openai/invalid-credentials` |
+| `:credential-source` not a `TokenSource` (after `assoc` too), or combined with `:api-key`; a key or token that cannot be a header value, or a source that returned none (the value is never shown); an `authorization` header of your own that cannot be sent; invalid `workload-identity-source` options | `:tools.agents.openai/invalid-credentials` |
 | workload identity token exchange: HTTP 400/401/403 (`OAuthError`; `ex-data` `{:type :status :error}`) | `:tools.agents.openai/oauth-error` |
-| workload identity token exchange: other non-2xx, malformed 2xx body, empty subject token, `expires_in` ≤ 0 or above 1e12 (`ex-data` `{:type :status}`, never a token) | `:tools.agents.openai/token-exchange-error` |
+| workload identity token exchange: other non-2xx, malformed 2xx body, an `access_token` no header can carry, empty subject token, `expires_in` ≤ 0 or above 1e12 (`ex-data` `{:type :status}`, never a token) | `:tools.agents.openai/token-exchange-error` |
 | built-in subject token provider failed (k8s file, Azure IMDS, GCP metadata; `SubjectTokenProviderError`) | `:tools.agents.openai/subject-token-provider-error` |
 | a callable `:api-key` returned a non-string or blank value (value never included) | `:tools.agents.openai/invalid-api-key` |
-| `:http` is not a fn; `:json` is not a `{:read :write}` codec map; `:base-url` is blank, no String or has user information; `:organization` or `:project` cannot be a header value; `:max-retries` is NaN, infinite or beyond a long (at construction, and for the last three after `assoc` too; `:option` in `ex-data`); a `:base-url` that is no absolute http(s) URL, or a bad timeout given to `request!` (when the request is built) | `:tools.agents.openai/invalid-options` |
+| `:http` is not a fn; `:json` is not a `{:read :write}` codec map; `:base-url` is blank, no String or has user information; `:organization` or `:project` cannot be a header value; `:max-retries` is NaN, infinite or beyond a long; `:webhook-secret` is not a String (at construction, and for all but `:http` and `:json` after `assoc` too; `:option` in `ex-data`); a `:base-url` that is no absolute http(s) URL, or a bad timeout given to `request!` (when the request is built) | `:tools.agents.openai/invalid-options` |
 | `:stream true` requested from a non-streaming function | `:tools.agents.openai/streaming-unsupported` |
 | while reducing a stream: an `error` event, or an event with a top-level `"error"` object (`:error` and `:event` in ex-data, `:body` the raw data, `:status` nil) | `:tools.agents.openai/stream-error` |
 | while reducing a stream: the connection fails mid-body | `:tools.agents.openai/api-connection-error` |
 | request rejected before any I/O (bad `:as`; files/images: missing/unsupported file or required field; a model, file, batch, agent, session or other id that is empty, `.`, `..` or no String — the SDK's `ValueError`; batches: a request that is no map or has a bad `custom_id` in `batch-input-jsonl`, named by its position, no result file id in `batches-results`), or one that cannot be built: a header (`:header` is its name; the value is not shown), the path, the method or the content type of a part. Never retried | `:tools.agents.openai/invalid-request` |
 | `files-wait-for-processing` gave up after `:max-wait-ms` (the SDK's `RuntimeError`; not an HTTP timeout; never retried) | `:tools.agents.openai/wait-timeout` |
-| response has no `"output"` / `"choices"` array, or an empty `"choices"`; a batch result line without a string `custom_id`, or a repeated one; malformed base64 in an embedding or image; a file, batch or turn list of the wrong shape; a negative, fractional or, for a chat tool call, missing index in a stream | `:tools.agents.openai/invalid-response` |
+| a resource function got JSON that is no object (with `:status`, `:body`, `:headers`); response has no `"output"` / `"choices"` array, or an empty `"choices"`; a batch result line without a string `custom_id`, or a repeated one; malformed base64 in an embedding or image; a file, batch or turn list of the wrong shape; a negative, fractional or, for a chat tool call, missing index in a stream | `:tools.agents.openai/invalid-response` |
 | structurally wrong content (non-array `"content"`, non-string `"text"`, non-string non-null `"content"`) | `:tools.agents.openai/invalid-content-shape` |
 | webhook: bad timestamp format, timestamp outside tolerance, or no matching signature (`InvalidWebhookSignatureError`) | `:tools.agents.openai/invalid-webhook-signature-error` |
 | webhook: `webhook-id` / `webhook-timestamp` / `webhook-signature` header absent (`:header` in ex-data) | `:tools.agents.openai/missing-webhook-header` |
@@ -718,17 +723,24 @@ public function, so there is exactly one copy of the retry loop:
                :body    {...}           ;; JSON value, encoded once; or
                ;; :multipart [{:name :content :filename :content-type}]
                :headers {"openai-beta" "agents=v1"}  ;; merged over defaults
+               :object? true            ;; other JSON is invalid-response; default false
                :as      :json})         ;; :json (default) | :string | :bytes | :stream
 ```
 
 - Headers (`Authorization`, `OpenAI-Organization`/`OpenAI-Project`,
   `content-type: application/json` unless multipart, then `:headers`) are
-  rebuilt before every attempt.
+  rebuilt before every attempt. A header of yours replaces the default of the
+  same name in any letter case, `nil` leaves it out, and a vector is sent as
+  one header per element.
 - `:as :json` decodes a 2xx body; an empty 2xx body returns `nil` (since #41
   for every method; before it, openai's own POST methods threw
   `json-parse-error` on an empty body, agents returned `nil`). `:string`
   returns the raw text and `:bytes` the raw `byte[]` (file and artifact
   content). Error bodies in `ex-data` are always Strings.
+- `request!` returns any JSON it decoded. The resource functions promise an
+  object and set `:object? true`: a 2xx body that is other JSON (`[]`, `null`)
+  is `invalid-response`, with `:status`, `:body` and `:headers`, not retried.
+  Only `sessions-events-create`, whose answer has no documented shape, does not.
 - Errors, retries and `:retries-taken` are exactly as described in Retries
   and the error table. The `fn-name` argument labels messages: a bare name gets
   the `tools.agents.openai/` prefix, a qualified name
@@ -742,7 +754,7 @@ public function, so there is exactly one copy of the retry loop:
   `tools.agents.openai.agents/sessions-events-stream`).
 - A `stream` true body field or multipart part throws `streaming-unsupported`
   before any I/O, except with `:as :stream`.
-- `post-json!` stays public as `(request! client fn-name {:path path :body request})`.
+- `post-json!` stays public as `(request! client fn-name {:path path :body request :object? true})`.
 - **401:** for a `:credential-source` client the loop invalidates the token
   the failed attempt sent and retries once outside `:max-retries`; a second
   401 invalidates again (`_client.py:582`) and throws. A static or callable `:api-key` 401 is never retried (a

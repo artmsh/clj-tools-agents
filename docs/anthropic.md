@@ -127,7 +127,9 @@ static env credential shadows configured WIF: this library has no logger.
   `ANTHROPIC_BASE_URL`) — override it to point at a local mock server or a
   third-party Anthropic-compatible gateway (see `examples/anthropic/custom_gateway.clj`).
   A blank one, or one with user information (`user:password@`), throws
-  `invalid-options`, without showing it.
+  `invalid-options`, without showing it. The base URL, the credential and
+  `:max-retries` are checked again at each request, for a client changed with
+  `assoc`.
 - `:betas` — a seq of beta-feature flag strings (e.g.
   `["advanced-tool-use-2025-11-20"]` for Programmatic Tool Calling), sent as
   a comma-joined `anthropic-beta` header. Analogous to the Python SDK's
@@ -192,7 +194,8 @@ Exchange (`_workload.py:249-364`):
   sends `anthropic-python/<ver>`, this library sends none anywhere.
 - One POST with a 30 s timeout (`_constants.py:16`), through
   `tools.agents.http/request!`, not the messages retry loop: a failed exchange
-  or refresh ends the call and is not retried under `:max-retries`. A 401 from
+  or refresh ends the call and is not retried under `:max-retries`. Only a 2xx
+  answer is read for a token; a redirect is not followed. A 401 from
   the endpoint is retried once, re-reading the identity token, as the SDK's
   cache does (`_cache.py:88-103`).
 - Response: `access_token` and `expires_in` (seconds; a numeric string is
@@ -312,13 +315,18 @@ On POSIX a symlink or any group/other permission bit is refused
   no usable string makes the reply an error and the file stays as it was.
   Non-200 is an error. A refresh is posted once, also on a 401: the refresh
   token may be used up by then.
+- Once it has begun, a refresh, POST and write-back together, runs to its end
+  on a daemon thread of its own, within the exchange timeout. A caller that is
+  interrupted gets its `InterruptedException` at once; every other caller of the
+  client joins the refresh that is running, and one that comes later finds its
+  result in the file. A failure goes to those who wait for it and is not kept.
+  A caller interrupted before the refresh begins posts nothing. The end of the
+  process does end a refresh.
 - Write-back (`_providers.py:447-487,608-615`): the existing file map with
   `version`, `type`, `access_token`, `expires_at` (seconds) and
   `refresh_token` updated, unknown fields kept. A temp file is created
   **0600** in the same directory (parent created 0700 if missing), written,
-  fsynced, then renamed over the target with `ATOMIC_MOVE`. An
-  interruption of the thread does not stop the write and is handed on
-  afterwards. On failure the
+  fsynced, then renamed over the target with `ATOMIC_MOVE`. On failure the
   temp file is removed, the original is untouched, and the call **throws**
   `profile`: the server may already have rotated the refresh token. No file
   lock (the SDK has none): two processes refreshing at once can invalidate
@@ -329,7 +337,9 @@ On POSIX a symlink or any group/other permission bit is refused
 `oidc_federation` (`_providers.py:634-680`): the Workload Identity Federation
 exchange above, with `credentials/<profile>.json` as a cross-process cache.
 A disk token is reused while `now < expires_at - 30 s`. After an exchange the
-file is rewritten the same atomic way, but an I/O failure is ignored.
+file is rewritten the same atomic way, but an I/O failure is ignored. An
+interruption during the write does not stop it and is handed on afterwards; one
+during the exchange ends it, and the next caller exchanges again.
 
 401 and force (`_cache.py:76-103,177-185`): a 401 on an API request
 invalidates the token and arms a one-shot force flag, so the next fetch skips
@@ -402,11 +412,9 @@ rationale as `resolve-credentials` being public — so it's unit-testable with
 a fake attempt-fn and no mock server; bind `*sleep-fn*` to a no-op in tests to
 skip real waiting.
 
-`messages-create`/`count-tokens` build the URL, headers, and JSON body ONCE
-before entering the retry loop, not on every attempt — an earlier version
-recomputed all three (including re-serializing the whole request) on every
-retry, pure wasted CPU/latency for work that's provably identical across
-attempts.
+The URL and the JSON body are built once, before the retry loop. The headers are
+built for every attempt, because a `:credential-source` may have a new token by
+then.
 
 ### count-tokens
 
@@ -449,8 +457,8 @@ for those functions' own failures) and `ex-data` `{:type <keyword> :status
 | WIF or profile refresh token endpoint unreachable, non-2xx, or oversized/malformed response; assertion over 16 KiB; `user_oauth` with `client_id` but no `refresh_token`; `oidc_federation` profile without `federation_rule_id`/`organization_id`. `ex-data` `{:type :status :body <redacted> :request-id}` | `:tools.agents.anthropic.error/token-exchange` |
 | WIF identity token file missing, unreadable, a directory or empty; `ANTHROPIC_IDENTITY_TOKEN` removed after discovery. `ex-data` `{:type :path}` | `:tools.agents.anthropic.error/identity-token` |
 | `:max-retries` is not a non-negative integer (client construction) | `:tools.agents.anthropic.error/invalid-max-retries` |
-| `:http` is not a fn, `:json` not a `{:read :write}` codec map, `:base-url` blank, no string or with user information, or a timeout not positive or too large (client construction); a base URL no request can go to (at the call). `:option` in `ex-data` | `:tools.agents.anthropic.error/invalid-options` |
-| a request that cannot be built because of a method or a header that is no credential (its name in `:header`, never its value; a credential header is `invalid-credentials`). Not retried, nothing is sent | `:tools.agents.anthropic.error/invalid-request` |
+| `:http` is not a fn, `:json` not a `{:read :write}` codec map, `:base-url` blank, no string or with user information, or a timeout not positive or too large (client construction); a base URL that by itself is no absolute http(s) URL (at the call). `:option` in `ex-data` | `:tools.agents.anthropic.error/invalid-options` |
+| `request!` with a `:path` that does not begin with `/` or that makes no valid URL; a request that cannot be built because of a method or a header that is no credential (its name in `:header`, never its value; a credential header is `invalid-credentials`). Not retried, nothing is sent | `:tools.agents.anthropic.error/invalid-request` |
 | `:stream true` requested on `messages-create` (use `messages-stream`) | `:tools.agents.anthropic.error/streaming-unsupported` |
 | 2xx body that is JSON but no object where the function needs one (`request!` returns whatever was decoded unless it is given `:object? true`); a list page whose `data` is no list, or a repeated page cursor (`*-list-all`); stream events that break the protocol (`accumulate-event`, see Accumulating below) | `:tools.agents.anthropic.error/invalid-response` |
 | response has no `"content"` array | `:tools.agents.anthropic.error/invalid-response` |
@@ -877,7 +885,7 @@ being read.
 | no connection after retries | from `messages-stream` | `api-connection` |
 | `event: error` (or data `"type": "error"`) | from the reduce; nothing after it is delivered | from `error.type`: `invalid_request_error` → `bad-request`, `authentication_error` → `authentication`, `permission_error` → `permission-denied`, `not_found_error` → `not-found`, `rate_limit_error` → `rate-limit`, `api_error` → `internal-server`, `overloaded_error` → `overloaded`, anything else → `api-status`. `:status nil`, `:body` the raw `data:` string, `:headers` the 2xx response's, `:error-type` the wire string, `:error` the error object, `:event` the decoded event. An `event: error` whose data is not JSON still throws (`api-status`, `:event` nil), as the SDK falls back to the raw data. The connection is closed ([rule](divergences.md#in-stream-error-events)) |
 | connection lost mid-stream | from the reduce | `api-connection`, cause the `IOException` |
-| undecodable event | from the reduce | `json-parse` |
+| undecodable event (a frame whose data is blank is skipped) | from the reduce | `json-parse` |
 
 **Divergence: error typing.** The SDK raises an in-stream error through
 `_make_status_error`, which dispatches on the HTTP status only. A stream's
@@ -1010,8 +1018,8 @@ vs swallowing), `:profile`, config format and env fill-in, base URL and
 `anthropic-workspace-id` through `client`, externally rotated files, refresh
 request shape (exact beta), write-back content, 0600 mode, rotation and no
 temp residue, strict expiry under a fake clock, 8 concurrent callers sharing
-one refresh, a messages 401 forcing past a fresh disk token, the token
-endpoint's 401 retried once, an unwritable directory leaving the original
+one refresh, a messages 401 forcing past a fresh disk token, a refresh that is
+posted once also when the token endpoint answers 401, an unwritable directory leaving the original
 bytes intact, malformed refresh responses writing nothing, credentials-file
 refusals (0644, symlink, bad JSON, ISO `expires_at`) without leaking
 tokens, and `oidc_federation` profiles with the 30 s disk cache and

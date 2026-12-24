@@ -185,6 +185,10 @@
            ["a credential header" {} {:headers {"X-Api-Key" "SECRET\n"}} [:invalid-credentials nil "x-api-key"]]
            ["the other credential header" {} {:headers {"authorization" "SECRET\n"}} [:invalid-credentials nil "authorization"]]
            ["a method" {} {:method "GE T"} [:invalid-request nil nil]]
+           ;; R89: the base URL is blamed only when it is unusable by itself.
+           ["a path with a space" {} {:path "/v1/SECRET x"} [:invalid-request nil nil]]
+           ["a path with a bad escape" {:base-url "http://127.0.0.1:1/api/"} {:path "/v1/%zz"} [:invalid-request nil nil]]
+           ["both" {:base-url "http://127.0.0.1:1/a b"} {:path "/v1/a b"} [:invalid-options :base-url nil]]
            ["a timeout of the request" {} {:timeout-ms ##Inf} [:invalid-options :timeout-ms nil]]]]
     (testing what
       (let [slept (atom 0)
@@ -197,6 +201,14 @@
         (is (str/starts-with? (str (ex-message e)) "t: "))
         (is (= 0 @slept) "not retried")
         (is (not (leaks? e "SECRET")))))))
+
+(deftest path-that-does-not-begin-with-a-slash-is-refused ; R90
+  (doseq [path ["@evil.example/x" ".evil.example/x" ":80/x" "v1/x" "" " /v1/x" "https://evil.example/x" "?a=b" nil :v1 5]
+          base ["https://x.example" "https://x.example/"]
+          as   [:json :stream]]
+    (let [{:keys [error requests slept]} (run [(json-reply {})] {:base-url base} #(a/request! % "t" {:path path :as as}))]
+      (is (= [:tools.agents.anthropic.error/invalid-request [] []] [(err-type error) requests slept]) (pr-str base path))
+      (is (str/starts-with? (str (ex-message error)) "t: ")))))
 
 (deftest error-body-of-a-stream-has-to-end-in-time ; R75
   (doseq [[op call] {"messages-stream" #(a/messages-stream % {}) "events-stream" #(ma/sessions-events-stream % "s")}]
@@ -225,22 +237,164 @@
                             (finally (Thread/interrupted)))))
         (is (= 1 (count @requests)))))))
 
+(defn- stored [dir field] (get (a/read-json (slurp (profile-file dir "credentials"))) field))
+
+(defn- rotating-server
+  "A token endpoint that takes each refresh token once and answers when
+   :release is delivered. A status in :failing is answered once, instead."
+  [& {:keys [failing]}]
+  (let [s {:posts (atom []) :arrived (promise) :release (promise) :failing (atom failing)}]
+    (assoc s :http (fn [{:keys [body]}]
+                     (let [sent (get (a/read-json body) "refresh_token")
+                           n    (count (swap! (:posts s) conj sent))]
+                       (deliver (:arrived s) true)
+                       @(:release s)
+                       (if-let [status @(:failing s)]
+                         (do (reset! (:failing s) nil) (json-reply status {"error" "server_error"}))
+                         (if (= n (count (distinct @(:posts s))))
+                           (json-reply {"access_token" (str "AT" n) "refresh_token" (str "RT" n) "expires_in" 600})
+                           (json-reply 400 {"error" "invalid_grant"}))))))))
+
+(defn- caller
+  "A thread asking src for a token: {:thread :result}, :result a promise of the
+   token or the exception."
+  [src]
+  (let [result (promise)]
+    {:result result
+     :thread (doto (Thread. ^Runnable (fn [] (deliver result (try (token/token! src) (catch Throwable e e)))))
+               (.setDaemon true)
+               (.start))}))
+
+(defn- result-of [{:keys [result]}] (deref result 20000 :no-answer))
+(defn- interrupt! [{:keys [^Thread thread] :as c}] (.interrupt thread) (class (result-of c)))
+
+(defn- eventually [f]
+  (loop [n 0] (or (f) (when (< n 1000) (Thread/sleep 10) (recur (inc n))))))
+
+(deftest interrupted-refresh-runs-to-its-end-and-is-posted-once ; C1, R81
+  (doseq [waiters [0 1 3]]
+    (testing (str waiters " waiting callers")
+      (let [{:keys [http posts arrived release]} (rotating-server)
+            dir     (profile-dir oauth-config expired-creds)
+            src     (default-source dir http)
+            first-  (caller src)
+            _       (deref arrived 20000 nil)
+            others  (mapv (fn [_] (caller src)) (range waiters))]
+        (is (= InterruptedException (interrupt! first-)) "at once: the server has not answered")
+        (let [late (caller src)]
+          (deliver release true)
+          (is (= (repeat (inc waiters) "AT1") (map result-of (conj others late)))))
+        (is (= ["AT1" "RT1"] [(stored dir "access_token") (stored dir "refresh_token")]))
+        (is (= "AT1" (token/token! src)))
+        (is (= ["REFRESHSECRET"] @posts))))))
+
+(deftest refresh-that-outlives-its-only-caller-is-used-by-the-next ; C1, R81
+  (doseq [forced? [false true]]
+    (testing (if forced? "forced by a 401" "expired")
+      (let [{:keys [http posts arrived release]} (rotating-server)
+            dir   (profile-dir oauth-config (cond-> expired-creds forced? (assoc "expires_at" 99999999999)))
+            src   (default-source dir http)]
+        (when forced? (token/invalidate! src (token/token! src)))
+        (let [c (caller src)]
+          (deref arrived 20000 nil)
+          (is (= InterruptedException (interrupt! c))))
+        (when forced? (token/invalidate! src "OLDACCESSSECRET"))
+        (deliver release true)
+        (is (eventually #(= "RT1" (stored dir "refresh_token"))))
+        (is (= "AT1" (token/token! src)))
+        (is (= ["REFRESHSECRET"] @posts))
+        (testing "a later 401 refreshes again, with the new token"
+          (token/invalidate! src "AT1")
+          (is (= "AT2" (token/token! src)))
+          (is (= ["REFRESHSECRET" "RT1"] @posts)))))))
+
+(deftest refresh-that-fails-is-not-kept ; C1, R81
+  (doseq [waiting? [true false]]
+    (let [{:keys [http posts arrived release failing]} (rotating-server :failing 500)
+          dir    (profile-dir oauth-config expired-creds)
+          src    (default-source dir (fn [req] (let [r (http req)] (swap! posts #(if (= 500 (:status r)) [] %)) r)))
+          c      (caller src)
+          _      (deref arrived 20000 nil)
+          waiter (when waiting? (caller src))]
+      (when waiting? (Thread/sleep 100))
+      (is (= InterruptedException (interrupt! c)))
+      (when waiting? (Thread/sleep 100))
+      (deliver release true)
+      (when waiting?
+        (is (= :tools.agents.anthropic.error/token-exchange (err-type (result-of waiter)))))
+      (is (eventually #(nil? @failing)))
+      (is (= "AT1" (eventually #(try (token/token! src) (catch clojure.lang.ExceptionInfo _ nil)))))
+      (is (= "RT1" (stored dir "refresh_token"))))))
+
+(deftest refresh-is-not-begun-for-an-interrupted-caller ; C1, R81
+  (let [[http requests] (recorder (fn [_] (json-reply {})))
+        src (default-source (profile-dir oauth-config expired-creds) http)]
+    (.interrupt (Thread/currentThread))
+    (is (instance? InterruptedException (try (token/token! src) (catch Exception e e) (finally (Thread/interrupted)))))
+    (is (= [] @requests))))
+
 (deftest interruption-does-not-cost-the-login ; R24
-  (testing "between the refresh and the write-back: the rotated token is stored"
-    (doseq [config [oauth-config (oidc-config)]]
-      (let [dir   (profile-dir config expired-creds)
-            src   (default-source dir (fn [_]
-                                        (.interrupt (Thread/currentThread))
-                                        (json-reply {"access_token" "new" "refresh_token" "rotated" "expires_in" 600})))
-            token (try (token/token! src) (catch Exception e e))
-            flag  (Thread/interrupted)]
-        (is (= ["new" true] [token flag]) "the caller still learns that it was interrupted")
-        (is (= "new" (get (a/read-json (slurp (profile-file dir "credentials"))) "access_token"))))))
+  (testing "between the exchange and the write-back: the new token is stored"
+    (let [dir   (profile-dir (oidc-config) expired-creds)
+          src   (default-source dir (fn [_]
+                                      (.interrupt (Thread/currentThread))
+                                      (json-reply {"access_token" "new" "expires_in" 600})))
+          token (try (token/token! src) (catch Exception e e))
+          flag  (Thread/interrupted)]
+      (is (= ["new" true] [token flag]) "the caller still learns that it was interrupted")
+      (is (= "new" (stored dir "access_token")))))
   (testing "before the file is read"
     (let [src (default-source (profile-dir oauth-config (assoc expired-creds "expires_at" 99999999999)) (constantly nil))]
       (.interrupt (Thread/currentThread))
       (let [token (try (token/token! src) (catch Exception e e))]
         (is (= ["OLDACCESSSECRET" true] [token (Thread/interrupted)]))))))
+
+(deftest beta-header-may-be-a-vector ; C2, R82
+  (doseq [[value expected] {["a" "b"] "mine,a,b", ["a,mine" nil "b"] "mine,a,b", '("a") "mine,a", "a, b" "mine,a,b", [] "mine", nil "mine"}
+          [op call] {"request!" #(a/request! %1 "t" {:path "/v1/x" :headers %2})
+                     "vaults-list" #(ma/vaults-list %1 {} {:headers %2})}]
+    (let [{:keys [requests error]} (run [(json-reply {"data" []})] {:betas ["mine"]} #(call % {"Anthropic-Beta" value "x-other" ["1" "2"]}))
+          {:strs [anthropic-beta x-other]} (:headers (first requests))]
+      (is (nil? error))
+      (is (= expected (str/replace anthropic-beta #",managed-agents-[^,]*" "")) (str op " " (pr-str value)))
+      (is (= ["1" "2"] x-other) "another header keeps its vector"))))
+
+(deftest client-changed-by-assoc-is-checked-at-each-request ; C4, R83
+  (doseq [[change type option]
+          [[{:base-url "https://USR:PWSECRET@x.example"} :invalid-options :base-url]
+           [{:base-url "  "} :invalid-options :base-url]
+           [{:base-url nil} :invalid-options :base-url]
+           [{:max-retries -1} :invalid-max-retries nil]
+           [{:max-retries "3"} :invalid-max-retries nil]
+           [{:api-key "PWSECRET\n"} :invalid-credentials nil]
+           [{:api-key nil :auth-token " "} :invalid-credentials nil]
+           [{:api-key nil :credential-source "PWSECRET"} :invalid-credentials nil]]
+          [op call] (assoc message-calls
+                           "request!" #(a/request! % "t" {:path "/v1/x"})
+                           "sessions-events-stream" #(ma/sessions-events-stream % "s"))]
+    (let [{:keys [error requests]} (run [(json-reply {})] {} #(call (merge % change)))]
+      (is (= [(keyword "tools.agents.anthropic.error" (name type)) option []]
+             [(err-type error) (:option (ex-data error)) requests])
+          (str op " " (pr-str change)))
+      (is (not (leaks? error "PWSECRET"))))))
+
+(deftest token-is-taken-from-a-2xx-answer-only ; C8, R85
+  (doseq [status [nil 100 199 300 302 304 399]
+          config [(oidc-config) oauth-config]]
+    (let [src (default-source (profile-dir config expired-creds)
+                              (constantly (assoc (json-reply {"access_token" "NEWSECRET" "refresh_token" "r" "expires_in" 600}) :status status)))
+          e   (thrown #(token/token! src))]
+      (is (= [:tools.agents.anthropic.error/token-exchange status] ((juxt :type :status) (ex-data e))) (pr-str status))
+      (is (not (leaks? e "NEWSECRET"))))))
+
+(deftest blank-frame-of-a-stream-is-skipped ; C9, R87
+  (let [sse  (str "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"content\":[]}}\n\n"
+                  "data:  \n\nevent: ping\ndata:\ndata:\n\nevent: error\ndata:  \n\n"
+                  "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+        read (fn [open] (let [{:keys [value error]} (run [{:status 200 :headers {} :body sse}] {} #(into [] (open %)))]
+                          (or error (mapv #(get % "type") value))))]
+    (is (= ["message_start" "message_stop"] (read #(a/messages-stream % {}))))
+    (is (= ["message_start" "message_stop"] (read #(ma/sessions-events-stream % "s"))))))
 
 (deftest request-body-that-is-no-json-is-refused-before-any-request ; R67, and one spelling per field
   (doseq [body   [{:messages (java.io.ByteArrayInputStream. (byte-array 1))} (java.io.ByteArrayInputStream. (byte-array 1))

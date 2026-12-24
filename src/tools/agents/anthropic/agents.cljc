@@ -923,20 +923,25 @@
 
 (defn- retrieve-within
   "(sessions-retrieve client session-id), or nil when it has not answered
-   within (left) ms: each attempt's timeout is cut to what is left, and a
-   retry whose pause would go past the end is not made."
+   within (left) ms: each attempt's timeout is cut to what is left. A retry
+   whose pause would go past the end is not made, and the error it was for is
+   thrown. When nothing is left from the start, one attempt is made with the
+   client's own timeout."
   [client session-id left]
-  (let [send!     (or (:http client) http/request!)
-        sleep-fn  a/*sleep-fn*
-        cut       (fn [timeout-ms] (let [ms (max 1 (left))] (if timeout-ms (min timeout-ms ms) ms)))]
+  (let [send!    (or (:http client) http/request!)
+        sleep-fn a/*sleep-fn*
+        limited? (pos? (left))
+        cut?     (volatile! false) ; the limit, not the client, set the last attempt's timeout
+        cut      (fn [timeout-ms]
+                   (let [ms (max 1 (left))]
+                     (if (vreset! cut? (and limited? (or (nil? timeout-ms) (<= ms timeout-ms)))) ms timeout-ms)))]
     (try
       (binding [a/*sleep-fn* (fn [seconds]
-                               (when (>= (* 1000 seconds) (left)) (throw (ex-info "out of time" {::out-of-time true})))
+                               (when (>= (* 1000 seconds) (left)) (throw a/*retried-error*))
                                (sleep-fn seconds))]
         (sessions-retrieve (assoc client :http #(send! (update % :timeout-ms cut))) session-id))
       (catch clojure.lang.ExceptionInfo e
-        (when-not (or (::out-of-time (ex-data e))
-                      (and (:timeout? (ex-data e)) (not (pos? (left)))))
+        (when-not (and @cut? (:timeout? (ex-data e)))
           (throw e))))))
 
 (defn wait-for-idle-status
@@ -945,7 +950,9 @@
    cookbook's wait_for_idle_status. The limit is measured on a monotonic
    clock and bounds the whole call: a poll's own timeout and its retries are
    cut to what is left (a token exchange keeps its own timeout). At least one
-   poll is made. HTTP errors propagate.
+   poll is made; with a limit of 0 it is the only one and keeps the client's
+   own timeout. HTTP errors propagate whatever the limit, also one whose retry
+   the limit leaves no time for.
 
    The end_turn SSE event can precede the retrieve status becoming idle;
    this absorbs that race before an immediate sessions-archive."
@@ -1069,6 +1076,17 @@
   (let [t (when (map? ev) (get ev "type"))]
     (and (string? t) (str/starts-with? t "user.") (not= t "user.interrupt"))))
 
+(defn- queued-work?
+  "ev starts work the server had not come to when it sent idle: its
+   \"processed_at\" is there and null (events-and-streaming.md; without the field
+   nothing is known). A message behind a requires_action idle does not count: it
+   stays queued until the calls are answered."
+  [idle ev]
+  (and (starts-work? ev)
+       (contains? ev "processed_at")
+       (nil? (get ev "processed_at"))
+       (not (and (= "requires_action" (stop-reason idle)) (= "user.message" (get ev "type"))))))
+
 (defn resume-stream
   "Reconnect to a session without missing events — the docs' three steps:
    open a new stream, list the full event history to seed the seen ids,
@@ -1109,7 +1127,10 @@
    Settled: the history's last session status event is a
    `session.status_idle`, `session.status_terminated` or `session.deleted`,
    and no user event that starts work (a message, a tool result, a
-   confirmation; not an interrupt) follows an idle. The stream is closed and
+   confirmation; not an interrupt) follows an idle, or was sent before it and
+   is still queued (its \"processed_at\" is null; a message queued behind a
+   requires_action does not count, it waits for the answers). The stream is
+   closed and
    `await-idle` runs over that turn, the history from just after the
    previous idle or termination up to this one, so the event returns or
    throws exactly as it would have live (a retries_exhausted idle throws
@@ -1132,7 +1153,8 @@
          settled (and end-i
                       (not-any? status-event? after)
                       (not (and (= "session.status_idle" (get-in history [end-i "type"]))
-                                (some starts-work? after))))
+                                (or (some starts-work? after)
+                                    (some #(queued-work? (nth history end-i) %) history)))))
          close!  #(when (satisfies? stream/EventStream stream) (stream/close! stream))]
      (if settled
        (let [previous (last-index settled-event? (subvec history 0 end-i))]

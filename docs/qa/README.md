@@ -1,6 +1,6 @@
 # QA scenarios
 
-These files list what the library must do, one scenario per row, so that a change can be checked against the requirements and not only against the tests that happen to exist. The requirements are in [features](../features.md); a row says how to see whether one of them holds. 240 rows: [core](core.md) (shared code, Gemini, TypeSafe, fusion), [anthropic](anthropic.md), [openai](openai.md), [mcp](mcp.md).
+These files list what the library must do, one scenario per row, so that a change can be checked against the requirements and not only against the tests that happen to exist. The requirements are in [features](../features.md); a row says how to see whether one of them holds. 242 rows: [core](core.md) (shared code, Gemini, TypeSafe, fusion), [anthropic](anthropic.md), [openai](openai.md), [mcp](mcp.md).
 
 ## Columns
 
@@ -49,7 +49,7 @@ Decisions made where the documents, the code and the vendors' SDKs disagreed. Mi
 | R22, R59 | Accumulating a message: an index gap, a repeated start or a delta for a block never started throws; missing usage or stop reason keeps the earlier value; events after `message_stop` change nothing. |
 | R24 | An interruption cancels the exchange, reaches the caller as InterruptedException, and nothing is sent again. |
 | R25 | A request that cannot be built is a typed error without header values, never retried. What an injected `:http` throws is a connection error and retried. |
-| R26 | JSON is strict both ways: no text after the value, no number outside RFC 8259 or beyond a double, no NaN, no two equal keys; a lone surrogate is escaped; a keyword's namespace is dropped; nesting has a documented limit of at least 1,000. |
+| R26 | JSON is strict both ways: no text after the value, no number outside RFC 8259 or beyond a double, no NaN, no two equal keys; a lone surrogate is escaped; a keyword's namespace is dropped; nesting has a limit (R71). |
 | R27 | After `close!` no event reaches the reducer, and the outcome is `:cancelled`. |
 | R28 | `:timeout-ms` also bounds the body of a non-2xx answer to a stream request; only a 2xx stream is untimed. |
 | R29 | Token cache: a waiter does not see another thread's interruption; a source that asks itself gets a typed error; a clock behind the time of the fetch makes the token stale. |
@@ -85,10 +85,38 @@ Decisions made where the documents, the code and the vendors' SDKs disagreed. Mi
 | R64 | Responses accumulator: parts are kept by index and never padded; a negative or fractional index is `invalid-response`. |
 | R65 | Poll and wait deadlines run on a monotonic clock; an injected `:now-fn` keeps its meaning. |
 | R66 | A final answer that arrives after the deadline is returned. |
-| R67 | A request with an InputStream as its body or a part is sent once: no retry, no second attempt after a 401. |
+| R67, R72 | A request with an InputStream as its body or a part is sent once by every client: no retry, no second attempt after a 401. It is not refused, and the documents say so. |
 | R68 | At its limit `wait-for-idle-status` returns nil and `files-wait-for-processing` throws `wait-timeout`, as documented. |
 | R69 | MCP: a cancelled or closed `:send!` returns nil, a client function such as `call-tool!` ends with a typed error; a cursor for a list that is not paged is -32602; `.` and `..` are recognised percent-encoded too; a late answer to a cancelled request is skipped. |
 | R70 | MCP client: a tool with an invalid header annotation is left out of tool lists, and a call of it is `invalid-options`. |
+| R71 | JSON may be nested exactly 1,000 levels, reading and writing, on every thread of both runtimes. |
+| R73 | Every list-all function stops with `invalid-response` or its nearest type when a page token or cursor comes back that it has already followed. |
+| R74, R89 | A request that cannot be built is blamed on what is wrong, in every client: a credential header is `invalid-credentials`; a base URL unusable by itself, or Gemini's `:api-version`, `invalid-options`; anything else `invalid-request`. |
+| R75, R92 | One helper reads every error body, and never for longer than the time left, also when closing the body blocks. |
+| R76, R96 | `serve!` takes bodies up to `:max-body-bytes`, 4 MiB by default on both runtimes; a larger one gets 413 with a JSON-RPC error and reaches no handler. |
+| R77, R97 | `serve!` runs handlers in parallel on both runtimes, before JDK 24 on 200 platform threads at most; `:stop!` ends them and may be called twice. |
+| R78 | A notification over HTTP whose header contradicts its body gets 400 with -32020; a missing header is accepted. |
+| R79 | An Anthropic token lifetime of 0 or less is accepted: the token serves the request at hand and is not used again. |
+| R80 | A client `:base-url` with userinfo is `invalid-options` in every client; a URL of a credential source keeps that source's type. |
+| R81 | A `user_oauth` refresh that has begun runs to its end once, whoever is interrupted, and all callers share its result. |
+| R82, R98 | A caller's header replaces the client's own in any letter case; a vector gives one header per element. The MCP client refuses headers the protocol computes as `invalid-options`. |
+| R83 | What is checked when a client is built is checked again at each request, since `assoc` on a client is documented. |
+| R84 | OpenAI: a subject token goes only to https or loopback, and an exchanged token no header can carry is refused and never cached. |
+| R85 | A token endpoint's answer is a success only with a 2xx status. |
+| R86 | OpenAI functions whose document promises an object throw `invalid-response` for other JSON; `request!` returns what it decoded. |
+| R87 | A stream frame with blank data is skipped; an HTTP error leaves `wait-for-idle-status` whatever its limit. |
+| R88 | A fetched token no header can carry goes to the callers of that fetch, whose client refuses it, and is not kept. |
+| R90 | The `:path` of `request!` begins with `/`; anything else is `invalid-request` before a request. |
+| R91 | `fuse`: an interruption of the caller propagates; an InterruptedException a provider throws by itself is only that provider's error. |
+| R93 | Gate: main's version of `deps.edn` and `bb.edn` judges a commit too, so a change its checks refuse takes two moves of main. |
+| R94 | Gate: of all deletions of main only the git subcommand `pack-refs` passes; a spelling of main in other case is refused; replacement objects are ignored. |
+| R95 | Gate: main may go back to a red commit inside a merged branch. Accepted limit. |
+| R99 | stdio client: notifications are handled one at a time and in order, before the answers that follow them; a handler may call `:send!` or `:close!`. |
+| R100 | `:close!` and `:stop!` do their whole work for an interrupted caller and set its flag again; a second call repeats no old exception. |
+| R101 | An interrupted MCP `:send!` throws InterruptedException with the flag cleared; a cancel or close never clears an interruption of somebody else. |
+| R102 | stdio client: unread messages do not hold up a write, and a server that has exited ends the waiting requests soon, also when a child of it holds its stdout. |
+| R103 | MCP over HTTP: a `:send!` during or after `:close!` returns nil or throws `transport`; it never stays open. |
+| R104 | MCP over HTTP: a cancellation that fails on its connection is posted once more, then throws `transport`. |
 
 ## Open
 
@@ -97,6 +125,8 @@ Printing a client map shows its key. Whether it should is a design question for 
 ## Merged and dropped IDs
 
 The first review joined 176 rows into others and dropped 4.
+
+Added after the review: ANT-91, MCP-118.
 
 | Area | Merged (old → row that has it now) |
 |---|---|
