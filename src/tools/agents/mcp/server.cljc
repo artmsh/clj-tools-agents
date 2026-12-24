@@ -460,7 +460,9 @@
       (mcp/not-found! (str "Unknown tool: " (pr-str tool-name))))
     (->> (try
            ((:handler tool) ctx (get params "arguments" {}))
-           (catch Exception e
+           ;; Throwable: a failed :pre or an endless recursion is a failure of
+           ;; the tool too, and must not end the server.
+           (catch Throwable e
              ;; A tool that throws an MCP protocol error means it — that
              ;; propagates as a JSON-RPC error. Anything else is an execution
              ;; failure of the tool itself, which the spec says to report as
@@ -469,7 +471,7 @@
              (if (= :tools.agents.mcp.error/protocol (:type (ex-data e)))
                (throw e)
                (mcp/tool-error (str "Tool " (pr-str tool-name) " failed: "
-                                    (or (ex-message e) (str e)))))))
+                                    (mcp/throwable-text e))))))
          (normalize-tool-result)
          (check-input-request-capabilities! ctx))))
 
@@ -627,7 +629,10 @@
    `:emit!`, when given, is also called with each notification as it is
    produced, so a streaming transport can flush it before the final response
    instead of waiting for the return value. The returned vector is populated
-   either way."
+   either way.
+
+   Whatever a handler throws, an Error included, becomes an answer: `handle`
+   itself does not throw."
   ([srv message] (handle srv message nil))
   ([srv message {:keys [emit!]}]
    (let [collected (atom [])
@@ -681,7 +686,7 @@
                    (done (mcp/result-response id (with-server-info srv (f srv ctx params))))
                    (done (mcp/error-response id mcp/method-not-found
                                              (str "Method not found: " method)))))))
-           (catch Exception e
+           (catch Throwable e
              (let [d (ex-data e)]
                (done (if (= :tools.agents.mcp.error/protocol (:type d))
                        (mcp/error-response id (:code d)

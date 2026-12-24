@@ -466,12 +466,18 @@
                                 200)
                       :headers json-headers
                       :body (write response)}))
-                 (catch Exception e
+                 (catch Throwable e
                    (let [d (ex-data e)]
                      (if (= :tools.agents.mcp.error/protocol (:type d))
                        (error-http codec id (:code d) (or (:message d) (ex-message e)) (:data d))
-                       (error-http codec id mcp/internal-error
-                                   (str "Internal error: " (or (ex-message e) (str e))) nil))))))))))))) 
+                       ;; `handle` answers whatever a handler throws, so this is
+                       ;; a result JSON cannot hold. The message is not shown: it
+                       ;; may quote the value. The built-in codec writes it, as
+                       ;; the server's own may be what failed.
+                       {:status 500 :headers json-headers
+                        :body (mcp/write-json
+                               (mcp/error-response id mcp/internal-error
+                                                   "Internal error: the result cannot be encoded as JSON"))}))))))))))))
 
 (defn- response-to?
   "True when `m` is the JSON-RPC response to request `msg`."
@@ -667,9 +673,9 @@
   [srv method headers body opts]
   (try
     (handle-http srv {:request-method (str/lower-case method) :headers headers :body body} opts)
-    (catch Exception e
+    (catch Throwable e
       {:status 500 :headers {"Content-Type" "application/json"}
-       :body (mcp/write-json (mcp/error-response nil mcp/internal-error (str e)))})))
+       :body (mcp/write-json (mcp/error-response nil mcp/internal-error (mcp/throwable-text e)))})))
 
 (defn serve!
   "Bind an HTTP endpoint and host `handle-http` on it. Zero external

@@ -60,9 +60,13 @@
   "Write one framed message. Serialized against concurrent writers, because a
    `subscriptions/listen` stream is pushed from another thread while request
    handling writes from this one, and two interleaved half-lines are two
-   corrupt messages."
-  [lock s]
-  (locking lock (println s) (flush)))
+   corrupt messages. `out` is the stdout the connection was made with, since
+   `*out*` is stderr while a handler runs."
+  [lock out s]
+  (locking lock
+    (binding [*out* out]
+      (println s)
+      (flush))))
 
 ;; ---------------------------------------------------------------------------
 ;; Connection
@@ -72,11 +76,13 @@
   "A stdio connection. Holds no protocol state — the protocol is stateless —
    only the bookkeeping the TRANSPORT genuinely owns: which
    `subscriptions/listen` streams are currently open on this process's
-   stdout, and the lock that keeps concurrent writes from interleaving."
+   stdout, and the lock that keeps concurrent writes from interleaving.
+   Messages go to the `*out*` of the thread that makes the connection."
   ([srv] (connection srv nil))
   ([srv {:keys [write-fn]}]
    (let [lock (Object.)
-         write! (or write-fn (fn [s] (write-line! lock s)))]
+         out *out*
+         write! (or write-fn (fn [s] (write-line! lock out s)))]
      {:server srv
       :subscriptions (atom {})
       :write! write!
@@ -107,28 +113,48 @@
     ((:send! conn) (server/close-subscription id)))
   (reset! (:subscriptions conn) {}))
 
+(defn- send-response!
+  "Write a response. One that JSON cannot hold (a handler returned a Date, a
+   set, ...) goes out as -32603 with the same id, so every request is
+   answered; the details go to stderr, because they may quote the value.
+   Returns what was sent."
+  [conn response]
+  (let [encode (:write (mcp/codec-of (:server conn)))
+        [sent line] (try [response (encode response)]
+                         (catch Throwable t
+                           (log! "tools.agents.mcp.stdio: a response cannot be encoded: " (mcp/throwable-text t))
+                           ;; the built-in codec: the server's own may be what failed
+                           (let [e (mcp/error-response (get response "id") mcp/internal-error
+                                                       "Internal error: the result cannot be encoded as JSON")]
+                             [e (mcp/write-json e)])))]
+    ((:write! conn) line)
+    sent))
+
 (defn handle-message!
   "Dispatch one already-parsed message and write everything it produced.
    Returns the `handle` result map, so a caller can inspect it in a test
-   without going anywhere near a real process."
+   without going anywhere near a real process.
+
+   `*out*` is bound to `*err*` while the handler runs and its result is
+   encoded, so its `println` cannot land between the messages. A thread made
+   with `Thread.` does not see that binding: use `log!` there."
   [conn message]
-  (let [srv (:server conn)
-        send! (:send! conn)
-        ;; :emit! flushes each notification as it is produced rather than
-        ;; after the handler returns, which is what makes progress reporting
-        ;; on a long-running tool actually progressive.
-        res (server/handle srv message {:emit! send!})]
-    (when-let [sub (:subscription res)]
-      (swap! (:subscriptions conn) assoc (:id sub) sub))
-    (when-let [cancelled (:cancelled res)]
-      ;; On stdio, notifications/cancelled is also how a client closes a
-      ;; subscription stream: it references the listen request's id.
-      (let [rid (:request-id cancelled)]
-        (when (contains? @(:subscriptions conn) rid)
-          (swap! (:subscriptions conn) dissoc rid))))
-    (when-let [r (:response res)]
-      (send! r))
-    res))
+  (binding [*out* *err*]
+    (let [;; :emit! flushes each notification as it is produced rather than
+          ;; after the handler returns, which is what makes progress reporting
+          ;; on a long-running tool actually progressive.
+          res (server/handle (:server conn) message {:emit! (:send! conn)})]
+      (when-let [sub (:subscription res)]
+        (swap! (:subscriptions conn) assoc (:id sub) sub))
+      (when-let [cancelled (:cancelled res)]
+        ;; On stdio, notifications/cancelled is also how a client closes a
+        ;; subscription stream: it references the listen request's id.
+        (let [rid (:request-id cancelled)]
+          (when (contains? @(:subscriptions conn) rid)
+            (swap! (:subscriptions conn) dissoc rid))))
+      (if-let [r (:response res)]
+        (assoc res :response (send-response! conn r))
+        res))))
 
 (defn handle-line!
   "Parse one line of the framing and dispatch it. A line that is not valid
@@ -267,15 +293,18 @@
   ([srv {:keys [on-start on-stop conn legacy-handshake?]}]
    (let [conn (or conn (connection srv))
          handle-line! (if legacy-handshake? handle-line-legacy! handle-line!)]
-     (when on-start (on-start conn))
-     (loop []
-       (let [line (read-line)]
-         (cond
-           (nil? line) nil                       ;; EOF — exit promptly
-           (= "" (str/trim line)) (recur)
-           :else (do (handle-line! conn line) (recur)))))
-     (when on-stop (on-stop conn))
-     (close-subscriptions! conn)
+     ;; stdout belongs to the messages: whatever :on-start, :on-stop or a
+     ;; handler prints goes to stderr.
+     (binding [*out* *err*]
+       (when on-start (on-start conn))
+       (loop []
+         (let [line (read-line)]
+           (cond
+             (nil? line) nil                       ;; EOF — exit promptly
+             (= "" (str/trim line)) (recur)
+             :else (do (handle-line! conn line) (recur)))))
+       (when on-stop (on-stop conn))
+       (close-subscriptions! conn))
      conn)))
 
 ;; ---------------------------------------------------------------------------
