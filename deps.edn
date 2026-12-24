@@ -2,16 +2,16 @@
  :deps  {org.clojure/clojure {:mvn/version "1.12.0"}}
  :aliases
  {:test-core      {:extra-paths ["test" "."]
-                   :main-opts   ["-m" "tools.agents.core.test-runner"]}
+                   :main-opts   ["-m" "tools.agents.test-runner" "core"]}
   :test-anthropic {:extra-paths ["test" "."]
-                   :main-opts   ["-m" "tools.agents.anthropic.test-runner"]}
+                   :main-opts   ["-m" "tools.agents.test-runner" "anthropic"]}
   :test-openai    {:extra-paths ["test" "."]
-                   :main-opts   ["-m" "tools.agents.openai.test-runner"]}
+                   :main-opts   ["-m" "tools.agents.test-runner" "openai"]}
   :test-gemini    {:extra-paths ["test" "."]
-                   :main-opts   ["-m" "tools.agents.gemini.test-runner"]}
+                   :main-opts   ["-m" "tools.agents.test-runner" "gemini"]}
   :test-mcp       {:extra-paths ["test" "."]
-                   :main-opts   ["-m" "tools.agents.mcp.test-runner"]}
+                   :main-opts   ["-m" "tools.agents.test-runner" "mcp"]}
   :test-fusion    {:extra-paths ["test" "."]
-                   :main-opts   ["-m" "tools.agents.fusion.test-runner"]}
+                   :main-opts   ["-m" "tools.agents.test-runner" "fusion"]}
   :test-typesafe  {:extra-paths ["test" "."]
-                   :main-opts   ["-m" "tools.agents.typesafe.test-runner"]}}}
+                   :main-opts   ["-m" "tools.agents.test-runner" "typesafe"]}}}
