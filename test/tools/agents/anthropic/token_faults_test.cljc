@@ -157,3 +157,29 @@
       (is (= :tools.agents.anthropic.error/profile
              (err-type (thrown #(token/token! (default-source dir (constantly (json-reply good-reply))))))))
       (is (java.nio.file.Files/isSymbolicLink link) "left as it was"))))
+
+;; ---------------------------------------------------------------------------
+;; A 401 while the file is being read again
+;; ---------------------------------------------------------------------------
+
+(deftest invalidation-during-a-disk-re-read-still-forces-a-refresh
+  (let [now   (atom 0)
+        ;; Called by the clock: the second reading after it is set is the
+        ;; expiry check of the file that was just read.
+        hook  (atom nil)
+        calls (atom 0)
+        clock (fn []
+                (when-let [f @hook]
+                  (when (= 2 (swap! calls inc))
+                    (reset! hook nil)
+                    (f)))
+                @now)
+        dir   (profile-dir oauth-config {"access_token" "REVOKED" "refresh_token" "r" "expires_at" 1000})
+        [http requests] (recorder (constantly (json-reply good-reply)))
+        src   (default-source dir http {:now-ms clock})]
+    (is (= "REVOKED" (token/token! src)))
+    (reset! now 900000) ; inside the refresh window, so the file is read again
+    (reset! hook #(deref (future (token/invalidate! src "REVOKED")) 5000 nil))
+    (is (= "NEWACCESSSECRET" (token/token! src)))
+    (is (= "NEWACCESSSECRET" (token/token! src)))
+    (is (= 1 (count @requests)))))
