@@ -761,10 +761,11 @@
   (let [result (promise)
         _      (doto (Thread. (fn [] (deliver result (try {:value (f)} (catch Throwable e {:error e})))))
                  (.setDaemon true)
-                 (.start))]
-    (loop [interrupted (Thread/interrupted)]
+                 (.start))
+        before (Thread/interrupted)]
+    (loop [meanwhile false]
       (if-let [{:keys [value error]} (try @result (catch InterruptedException _ nil))]
-        (do (when interrupted (.interrupt (Thread/currentThread)))
+        (do (when (or before meanwhile) (.interrupt (Thread/currentThread)))
             (if error (throw error) value))
         (recur true)))))
 
