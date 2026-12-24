@@ -358,6 +358,12 @@
 
 (defn- non-blank-string? [x] (and (string? x) (not (str/blank? x))))
 
+(defn- non-blank
+  "s when it is a String with text in it, else nil: a blank environment
+   variable is unset."
+  [s]
+  (when (non-blank-string? s) s))
+
 (defn workload-identity-source
   "A tools.agents.token/token-cache TokenSource whose fetch! runs a
    jwt-bearer exchange (`exchange-token!`). Pass it to
@@ -431,14 +437,14 @@
    nil when WIF is not configured (_chain.py:29-73
    _build_federation_result).
 
-   Configured means ANTHROPIC_FEDERATION_RULE_ID and
-   ANTHROPIC_ORGANIZATION_ID are non-empty AND either
-   ANTHROPIC_IDENTITY_TOKEN_FILE is non-empty or ANTHROPIC_IDENTITY_TOKEN is
-   set (even empty). The file wins over the literal. The literal is read
-   through getenv on every exchange, so a rotated value is picked up.
-   Optional: ANTHROPIC_SERVICE_ACCOUNT_ID (sent when set, even empty, as in
-   the SDK), ANTHROPIC_WORKSPACE_ID (empty means unset), ANTHROPIC_SCOPE
-   (ignored, see workload-identity-source).
+   Configured means ANTHROPIC_FEDERATION_RULE_ID,
+   ANTHROPIC_ORGANIZATION_ID and either ANTHROPIC_IDENTITY_TOKEN_FILE or
+   ANTHROPIC_IDENTITY_TOKEN are set; a blank variable is unset (the SDK
+   takes an empty ANTHROPIC_IDENTITY_TOKEN as set). The file wins over the
+   literal. The literal is read through getenv on every exchange, so a
+   rotated value is picked up. Optional: ANTHROPIC_SERVICE_ACCOUNT_ID,
+   ANTHROPIC_WORKSPACE_ID, ANTHROPIC_SCOPE (ignored, see
+   workload-identity-source).
 
    opts (all optional):
      :getenv    (fn [name] value-or-nil), default System/getenv. Tests pass
@@ -453,25 +459,23 @@
    client's chain checks those first."
   ([] (workload-identity-from-env {}))
   ([{:keys [getenv base-url] :or {getenv #(System/getenv ^String %)} :as opts}]
-   (let [rule-id    (getenv env-federation-rule-id)
-         org-id     (getenv env-organization-id)
-         token-file (getenv env-identity-token-file)
-         token-file (when (seq token-file) token-file)
-         literal?   (some? (getenv env-identity-token))]
-     (when (and (seq rule-id) (seq org-id) (or token-file literal?))
+   (let [env        #(non-blank (getenv %))
+         rule-id    (env env-federation-rule-id)
+         org-id     (env env-organization-id)
+         token-file (env env-identity-token-file)]
+     (when (and rule-id org-id (or token-file (env env-identity-token)))
        (workload-identity-source
         (merge (select-keys opts [:http-fn :timeout-ms :refresh-skew-ms :now-ms])
                {:federation-rule-id rule-id
                 :organization-id    org-id
-                :service-account-id (getenv env-service-account-id)
-                :workspace-id       (let [w (getenv env-workspace-id)] (when (seq w) w))
-                :base-url           (or base-url (let [b (getenv env-base-url)] (when (seq b) b))
-                                        default-base-url)}
+                :service-account-id (env env-service-account-id)
+                :workspace-id       (env env-workspace-id)
+                :base-url           (or base-url (env env-base-url) default-base-url)}
                (if token-file
                  {:identity-token-file token-file}
                  {:identity-token-fn
                   (fn []
-                    (or (getenv env-identity-token)
+                    (or (env env-identity-token)
                         (identity-token-error!
                          (str env-identity-token " is not set; the workload-identity chain selected "
                               "this provider at construction time but the env var is no longer present.")
@@ -539,8 +543,6 @@
            (and (coll? v) (empty? v))
            (and (number? v) (zero? v)))))
 
-(defn- non-empty [s] (when (and (string? s) (seq s)) s))
-
 (defn- default-getenv [k] (System/getenv ^String k))
 (defn- default-home [] (System/getProperty "user.home"))
 (defn- default-now-ms [] (System/currentTimeMillis))
@@ -569,10 +571,10 @@
   ([] (config-dir {}))
   ([{:keys [getenv home] :or {getenv default-getenv}}]
    (let [home (str (or home (default-home)))]
-     (if-let [env (non-empty (getenv env-config-dir))]
+     (if-let [env (non-blank (getenv env-config-dir))]
        env
        (if (windows?)
-         (str (java.io.File. (str (or (non-empty (getenv "APPDATA"))
+         (str (java.io.File. (str (or (non-blank (getenv "APPDATA"))
                                       (java.io.File. (java.io.File. home "AppData") "Roaming")))
                              "Anthropic"))
          (str (java.io.File. (java.io.File. home ".config") "anthropic")))))))
@@ -599,7 +601,7 @@
   "Trimmed <config-dir>/active_config; nil when missing, unreadable or empty
    (_constants.py:88-95)."
   [dir]
-  (try (non-empty (str/trim (slurp (java.io.File. (str dir) "active_config") :encoding "UTF-8")))
+  (try (non-blank (str/trim (slurp (java.io.File. (str dir) "active_config") :encoding "UTF-8")))
        (catch Exception _ nil)))
 
 (defn active-profile
@@ -611,7 +613,7 @@
    directory."
   ([] (active-profile {}))
   ([{:keys [getenv] :or {getenv default-getenv} :as opts}]
-   (if-let [env (non-empty (getenv env-profile))]
+   (if-let [env (non-blank (getenv env-profile))]
      (validate-profile-name! env env-profile)
      (if-let [pointer (read-active-config-pointer (or (:config-dir opts) (config-dir opts)))]
        (validate-profile-name! pointer "active_config pointer file")
@@ -648,7 +650,7 @@
    credentials_path are never env-filled."
   [config getenv]
   (let [fill   (fn [m k env-var]
-                 (if-let [v (and (not (truthy? (get m k))) (non-empty (getenv env-var)))]
+                 (if-let [v (and (not (truthy? (get m k))) (non-blank (getenv env-var)))]
                    (assoc m k v)
                    m))
         config (-> config
@@ -662,7 +664,7 @@
                                 (fill "federation_rule_id" env-federation-rule-id)
                                 (fill "service_account_id" env-service-account-id)
                                 (fill "scope" env-scope))
-                       file (non-empty (getenv env-identity-token-file))]
+                       file (non-blank (getenv env-identity-token-file))]
                    (if (and (not (truthy? (get auth "identity_token"))) file)
                      (assoc auth "identity_token" {"source" "file" "path" file})
                      auth))
@@ -927,11 +929,11 @@
                      (profile-error! (str "identity_token source " (pr-str source)
                                           " is not supported; only 'file' is implemented")
                                      config-file))
-                   (or (non-empty (get it "path"))
+                   (or (non-blank (get it "path"))
                        (profile-error! (str "identity_token source 'file' requires a non-empty path; profile "
                                             (pr-str profile) " at " config-file ".")
                                        config-file)))
-                 (or (non-empty (getenv env-identity-token-file))
+                 (or (non-blank (getenv env-identity-token-file))
                      (profile-error! (str "No identity token file path given. Set authentication.identity_token "
                                           "in " config-file " or the " env-identity-token-file
                                           " environment variable.")
@@ -1131,8 +1133,8 @@
   ([{:keys [getenv] :or {getenv default-getenv} :as opts}]
    (let [opts (-> opts (dissoc :profile :config-dir) (assoc :getenv getenv))
          dir  (config-dir opts)]
-     (when (or (non-empty (getenv env-profile))
-               (non-empty (getenv env-config-dir))
+     (when (or (non-blank (getenv env-profile))
+               (non-blank (getenv env-config-dir))
                (read-active-config-pointer dir))
        (profile-source (assoc opts :config-dir dir))))))
 

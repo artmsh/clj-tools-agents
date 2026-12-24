@@ -332,7 +332,12 @@
                    {:type :tools.agents.anthropic.error/invalid-options}."
   ([] (client {}))
   ([opts]
-   (let [explicit    (or (:base-url opts) (getenv "ANTHROPIC_BASE_URL"))
+   (let [_           (when-not (or (nil? (:base-url opts))
+                                   (and (string? (:base-url opts)) (not (str/blank? (:base-url opts)))))
+                       (throw (ex-info "tools.agents.anthropic/client: :base-url must be a non-blank String"
+                                       {:type :tools.agents.anthropic.error/invalid-options :option :base-url})))
+         env-url     (getenv "ANTHROPIC_BASE_URL")
+         explicit    (or (:base-url opts) (when-not (str/blank? env-url) env-url))
          http-opt    (:http opts)
          _           (when (and (contains? opts :http) (not (http/request-fn? http-opt)))
                        (throw (ex-info (str "tools.agents.anthropic/client: :http must be a request fn "
