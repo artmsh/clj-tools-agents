@@ -6,6 +6,7 @@
             [clojure.test :refer [deftest is testing]]
             [tools.agents.anthropic :as a]
             [tools.agents.anthropic.agents :as ma]
+            [tools.agents.anthropic.credentials :as creds]
             [tools.agents.token :as token]))
 
 (defn- ch [n] (str (char n)))
@@ -113,3 +114,85 @@
     (is (= {:auth-token "t"} (a/resolve-credentials {} {"ANTHROPIC_API_KEY" " " "ANTHROPIC_AUTH_TOKEN" "t"})))
     (is (= :tools.agents.anthropic.error/missing-credentials
            (err-type (thrown #(a/resolve-credentials {} {"ANTHROPIC_API_KEY" "" "ANTHROPIC_AUTH_TOKEN" " "})))))))
+
+;; ---------------------------------------------------------------------------
+;; Hosts a credential may go to
+;; ---------------------------------------------------------------------------
+
+(def ^:private exchange-opts
+  {:assertion "ASSERTIONSECRET" :federation-rule-id "fdrl_1" :organization-id "org"})
+
+(def ^:private refused-urls
+  ["http://localhost.evil.example" "http://127.0.0.1.evil.example" "http://localhost@evil.example"
+   "http://localhostevil.example" "http://localhost:80@evil.example" "http://127.0.0.10x.example"
+   "http://[::1].evil.example" "https://USR:PWSECRET@x.example" "http://USR:PWSECRET@localhost"
+   "http://gateway.example" "" "https://"])
+
+(def ^:private accepted-urls
+  ["https://x.example" "http://localhost:1" "http://127.0.0.1:1" "http://127.1.2.3" "http://[::1]:1/base"])
+
+(defn- token-reply [_]
+  {:status 200 :headers {} :body "{\"access_token\":\"at-1\",\"token_type\":\"Bearer\",\"expires_in\":600}"})
+
+(defn- temp-dir ^java.io.File []
+  (.toFile (java.nio.file.Files/createTempDirectory "secrets" (make-array java.nio.file.attribute.FileAttribute 0))))
+
+(defn- profile-dir
+  "A config directory whose default profile is config, with credentials file
+   creds (a map, written 0600)."
+  [config credentials]
+  (let [dir (temp-dir)]
+    (doseq [[sub m] {"configs" config "credentials" credentials} :when m]
+      (let [f (java.io.File. (java.io.File. dir ^String sub) "default.json")]
+        (.mkdirs (.getParentFile f))
+        (spit f (a/write-json m))
+        (java.nio.file.Files/setPosixFilePermissions
+         (.toPath f) (java.nio.file.attribute.PosixFilePermissions/fromString "rw-------"))))
+    dir))
+
+(def ^:private oauth-config {"version" "1.0" "authentication" {"type" "user_oauth" "client_id" "c"}})
+
+(def ^:private expired-creds
+  {"type" "oauth_token" "access_token" "OLDACCESSSECRET" "refresh_token" "REFRESHSECRET" "expires_at" 1})
+
+(defn- profile-token
+  "One token from the default profile below dir."
+  [dir http]
+  (token/token! (:credential-source (creds/profile-source {:config-dir dir :home (str dir) :getenv {} :http-fn http}))))
+
+(deftest token-exchange-goes-to-https-or-real-loopback-only
+  (doseq [url refused-urls]
+    (testing url
+      (let [[http requests] (recorder token-reply)
+            e (thrown #(creds/exchange-token! (assoc exchange-opts :base-url url :http-fn http)))]
+        (is (= :tools.agents.anthropic.error/invalid-credentials (err-type e)))
+        (is (not (or (leaks? e "PWSECRET") (leaks? e "ASSERTIONSECRET"))))
+        (is (= [] @requests)))
+      (is (= :tools.agents.anthropic.error/invalid-credentials
+             (err-type (thrown #(creds/workload-identity-source
+                                 {:federation-rule-id "r" :organization-id "o" :identity-token-fn (constantly "x")
+                                  :base-url url})))))))
+  (doseq [url accepted-urls]
+    (let [[http requests] (recorder token-reply)]
+      (is (= "at-1" (:token (creds/exchange-token! (assoc exchange-opts :base-url url :http-fn http)))) url)
+      (is (= [(str url "/v1/oauth/token")] (mapv :url @requests))))))
+
+(deftest refresh-goes-to-https-or-real-loopback-only
+  (doseq [url (remove #{""} refused-urls)] ; an empty base_url in a config is absent
+    (testing url
+      (let [[http requests] (recorder token-reply)
+            e (thrown #(profile-token (profile-dir (assoc oauth-config "base_url" url) expired-creds) http))]
+        (is (= :tools.agents.anthropic.error/profile (err-type e)))
+        (is (not (or (leaks? e "PWSECRET") (leaks? e "REFRESHSECRET"))))
+        (is (= [] @requests)))))
+  (doseq [url accepted-urls]
+    (let [[http requests] (recorder token-reply)]
+      (is (= "at-1" (profile-token (profile-dir (assoc oauth-config "base_url" url) expired-creds) http)) url)
+      (is (= [(str url "/v1/oauth/token")] (mapv :url @requests))))))
+
+(deftest client-base-url-with-user-information-is-refused
+  (doseq [url  ["https://USR:PWSECRET@x.example" "http://USR:PWSECRET@localhost" "http://localhost@evil.example"]
+          opts [{:api-key "k"} {:auth-token "t"} {:credential-source (source "t")}]]
+    (let [e (thrown #(a/client (assoc opts :base-url url)))]
+      (is (= :tools.agents.anthropic.error/invalid-credentials (err-type e)) (pr-str url opts))
+      (is (not (leaks? e "PWSECRET"))))))
