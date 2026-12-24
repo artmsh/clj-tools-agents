@@ -61,12 +61,18 @@
    `subscriptions/listen` stream is pushed from another thread while request
    handling writes from this one, and two interleaved half-lines are two
    corrupt messages. `out` is the stdout the connection was made with, since
-   `*out*` is stderr while a handler runs."
+   `*out*` is stderr while a handler runs.
+
+   System/out keeps a write error to itself, so it is asked for one: a server
+   whose client no longer reads has to end. (A StringWriter, as from
+   with-out-str, is not the process's stdout.)"
   [lock out s]
   (locking lock
     (binding [*out* out]
       (println s)
-      (flush))))
+      (flush))
+    (when (and (not (instance? java.io.StringWriter out)) (.checkError System/out))
+      (throw (java.io.IOException. "stdout is closed")))))
 
 ;; ---------------------------------------------------------------------------
 ;; Connection
@@ -76,14 +82,16 @@
   "A stdio connection. Holds no protocol state — the protocol is stateless —
    only the bookkeeping the TRANSPORT genuinely owns: which
    `subscriptions/listen` streams are currently open on this process's
-   stdout, and the lock that keeps concurrent writes from interleaving.
-   Messages go to the `*out*` of the thread that makes the connection."
+   stdout, and the lock that keeps concurrent writes from interleaving and
+   a change notification from passing the acknowledgment or the cancellation
+   of its stream. Messages go to the `*out*` of the thread that makes the connection."
   ([srv] (connection srv nil))
   ([srv {:keys [write-fn]}]
    (let [lock (Object.)
          out *out*
          write! (or write-fn (fn [s] (write-line! lock out s)))]
      {:server srv
+      :lock lock
       :subscriptions (atom {})
       :write! write!
       :send! (let [write (:write (mcp/codec-of srv))]
@@ -97,21 +105,27 @@
    changes — a tool list edit, a resource update. It is deliberately the only
    way notifications reach a listen stream: `notifications/progress` and
    `notifications/message` are request-scoped and the spec forbids delivering
-   them here, so they never pass through this function."
+   them here, so they never pass through this function.
+
+   Safe from any thread. A stream gets every change notified after its
+   acknowledgment, once, and none after its cancellation was handled."
   [conn notification]
-  (let [subs (vals @(:subscriptions conn))
-        tagged (keep (fn [sub] (server/subscription-notification sub notification)) subs)]
-    (doseq [n tagged] ((:send! conn) n))
-    (count tagged)))
+  (locking (:lock conn)
+    (let [tagged (keep (fn [sub] (server/subscription-notification sub notification))
+                       (vals @(:subscriptions conn)))]
+      (doseq [n tagged] ((:send! conn) n))
+      (count tagged))))
 
 (defn close-subscriptions!
   "End every open subscription gracefully — the server SHOULD answer the
    original `subscriptions/listen` request before the stream goes away, so
    the client can tell a clean close from a dropped transport."
   [conn]
-  (doseq [[id _] @(:subscriptions conn)]
-    ((:send! conn) (server/close-subscription id)))
-  (reset! (:subscriptions conn) {}))
+  (locking (:lock conn)
+    (let [ids (keys @(:subscriptions conn))]
+      (reset! (:subscriptions conn) {})
+      (doseq [id ids]
+        ((:send! conn) (server/close-subscription id))))))
 
 (defn- send-response!
   "Write a response. One that JSON cannot hold (a handler returned a Date, a
@@ -130,6 +144,35 @@
     ((:write! conn) line)
     sent))
 
+(defn- dispatch! [conn message]
+  (let [;; :emit! flushes each notification as it is produced rather than
+        ;; after the handler returns, which is what makes progress reporting
+        ;; on a long-running tool actually progressive.
+        res (server/handle (:server conn) message {:emit! (:send! conn)})]
+    (when-let [sub (:subscription res)]
+      (swap! (:subscriptions conn) assoc (:id sub) sub))
+    (when-let [cancelled (:cancelled res)]
+      ;; On stdio, notifications/cancelled is also how a client closes a
+      ;; subscription stream: it references the listen request's id.
+      (locking (:lock conn)
+        (swap! (:subscriptions conn) dissoc (:request-id cancelled))))
+    (if-let [r (:response res)]
+      (assoc res :response (send-response! conn r))
+      res)))
+
+(defn- listen!
+  "Acknowledge a stream and register it under one lock, so that a change made
+   as soon as the client has the acknowledgment reaches it. The id of an open
+   stream cannot name a second one: the client could not tell them apart."
+  [conn message]
+  (locking (:lock conn)
+    (let [id (get message "id")]
+      (if (contains? @(:subscriptions conn) id)
+        {:response (send-response! conn (mcp/error-response id mcp/invalid-request
+                                                            "A subscriptions/listen stream with this id is open"))
+         :notifications []}
+        (dispatch! conn message)))))
+
 (defn handle-message!
   "Dispatch one already-parsed message and write everything it produced.
    Returns the `handle` result map, so a caller can inspect it in a test
@@ -140,21 +183,9 @@
    with `Thread.` does not see that binding: use `log!` there."
   [conn message]
   (binding [*out* *err*]
-    (let [;; :emit! flushes each notification as it is produced rather than
-          ;; after the handler returns, which is what makes progress reporting
-          ;; on a long-running tool actually progressive.
-          res (server/handle (:server conn) message {:emit! (:send! conn)})]
-      (when-let [sub (:subscription res)]
-        (swap! (:subscriptions conn) assoc (:id sub) sub))
-      (when-let [cancelled (:cancelled res)]
-        ;; On stdio, notifications/cancelled is also how a client closes a
-        ;; subscription stream: it references the listen request's id.
-        (let [rid (:request-id cancelled)]
-          (when (contains? @(:subscriptions conn) rid)
-            (swap! (:subscriptions conn) dissoc rid))))
-      (if-let [r (:response res)]
-        (assoc res :response (send-response! conn r))
-        res))))
+    (if (and (map? message) (= "subscriptions/listen" (get message "method")))
+      (listen! conn message)
+      (dispatch! conn message))))
 
 (defn- parse-line
   "[message nil], or [nil throwable] for a line the codec cannot read. Catches
@@ -183,21 +214,32 @@
 ;; Legacy-handshake compatibility (opt-in)
 ;; ---------------------------------------------------------------------------
 
+(def legacy-protocol-versions
+  "The revisions that begin with `initialize`, newest first."
+  ["2025-11-25" "2025-06-18" "2025-03-26" "2024-11-05"])
+
 (defn legacy-initialize-response
   "A classic (pre-2026-07-28) InitializeResult for `srv`, answering `parsed`
-   (an already-`mcp/read-json`'d `initialize` request). Echoes back whatever
-   `protocolVersion` the client asked for — a conforming legacy client
-   accepts whatever the server names here, and this function never actually
-   negotiates one, so echoing avoids a spurious version-mismatch on either
-   side. `serverInfo` comes straight from `(:info srv)`, the same map
-   `server/handle` itself advertises."
+   (an already-`mcp/read-json`'d `initialize` request).
+
+   `protocolVersion` is the one the client asked for when it is one of
+   `legacy-protocol-versions`, else the newest of them, which the client may
+   accept or not. `capabilities` names what is registered, without
+   `listChanged`, `subscribe` and `logging`: they need `subscriptions/listen`
+   or a per-request log level, which those revisions do not have.
+   `serverInfo` and `instructions` are the ones `server/handle` advertises."
   [srv id parsed]
-  {"jsonrpc" mcp/jsonrpc-version
-   "id" id
-   "result" {"protocolVersion" (or (get-in parsed ["params" "protocolVersion"])
-                                    mcp/latest-protocol-version)
-             "capabilities" {"tools" {}}
-             "serverInfo" (:info srv)}})
+  (let [requested (get-in parsed ["params" "protocolVersion"])]
+    {"jsonrpc" mcp/jsonrpc-version
+     "id" id
+     "result" (mcp/prune
+               {"protocolVersion" (or (some #{requested} legacy-protocol-versions)
+                                      (first legacy-protocol-versions))
+                "capabilities" (into {} (map (fn [k] [k {}]))
+                                     (keys (select-keys (server/capabilities srv)
+                                                        ["tools" "resources" "prompts" "completions"])))
+                "serverInfo" (:info srv)
+                "instructions" (:instructions srv)})}))
 
 (defn legacy-stamp-meta
   "Fill in the two `_meta` fields `server/handle` requires (mcp.cljc's
@@ -278,8 +320,13 @@
 
    `:on-start` is called once with the connection before the loop begins —
    that is where a server spawns whatever thread pushes `notify!` updates.
-   `:on-stop` is called after EOF, before the graceful close of any open
+   `:on-stop` is called once after EOF, or when a message cannot be written
+   because the client is gone, before the graceful close of any open
    subscription.
+
+   One message is handled at a time, in the order they arrive: a tool that
+   takes long keeps the next request waiting, and a cancellation is read only
+   after it.
 
    Blank lines are skipped rather than answered with a parse error: they are
    framing noise, not messages, and answering one would put a response on
@@ -303,14 +350,25 @@
      ;; handler prints goes to stderr.
      (binding [*out* *err*]
        (when on-start (on-start conn))
-       (loop []
-         (let [line (read-line)]
-           (cond
-             (nil? line) nil                       ;; EOF — exit promptly
-             (= "" (str/trim line)) (recur)
-             :else (do (handle-line! conn line) (recur)))))
-       (when on-stop (on-stop conn))
-       (close-subscriptions! conn))
+       (try
+         (try
+           (loop []
+             (let [line (read-line)]
+               (cond
+                 (nil? line) nil                       ;; EOF — exit promptly
+                 (= "" (str/trim line)) (recur)
+                 :else (do (handle-line! conn line) (recur)))))
+           ;; Whatever a message or a handler does wrong has been answered:
+           ;; what gets here is a write that failed.
+           (catch java.io.IOException e
+             (log! "tools.agents.mcp.stdio: the client is gone: " (mcp/throwable-text e))))
+         (finally
+           (try
+             (when on-stop (on-stop conn))
+             (finally
+               (try
+                 (close-subscriptions! conn)
+                 (catch java.io.IOException _ nil)))))))
      conn)))
 
 ;; ---------------------------------------------------------------------------
