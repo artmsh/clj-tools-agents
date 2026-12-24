@@ -153,3 +153,26 @@
       (.interrupt caller)
       (is (instance? InterruptedException (deref result 10000 :timeout)))
       (is (true? (deref stopped 10000 :timeout))))))
+
+(deftest a-built-in-provider-sends-the-documented-request
+  (let [sent (fn [spec]
+               (let [calls (atom [])]
+                 [(fusion/provider-call (assoc spec :model "m" :base-url "http://x" :http (fn [req] (swap! calls conj req) {:status 200 :headers {} :body "{\"output\":[]}"})) "p")
+                  (update (first @calls) :body #(tools.agents.json/read-json %))]))]
+    (testing "OpenAI"
+      (let [[result req] (sent {:provider :openai :api-key "k" :system "s"})]
+        (is (= [:openai :ok] ((juxt :id :status) result)) "the id falls back to the provider")
+        (is (= {"model" "m" "input" "s\n\np"} (:body req)))
+        (is (= "Bearer k" (get-in req [:headers "authorization"])))))
+    (testing "Anthropic"
+      (let [[result req] (sent {:provider :anthropic :api-key "k" :system "s"})]
+        (is (= :anthropic (:id result)))
+        (is (= {"model" "m" "max_tokens" 1024 "system" "s" "messages" [{"role" "user" "content" "p"}]} (:body req)))
+        (is (= "k" (get-in req [:headers "x-api-key"]))))
+      (let [[_ req] (sent {:provider :anthropic :auth-token "t" :max-tokens 7})]
+        (is (= {"model" "m" "max_tokens" 7 "messages" [{"role" "user" "content" "p"}]} (:body req)))
+        (is (= "Bearer t" (get-in req [:headers "authorization"]))))))
+  (testing "any other provider works through its :call"
+    (is (= [:mine :ok "m: p"]
+           ((juxt :id :status :text)
+            (fusion/provider-call {:provider :mine :model "m" :call (fn [spec prompt] {:text (str (:model spec) ": " prompt)})} "p"))))))

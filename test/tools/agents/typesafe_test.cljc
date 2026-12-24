@@ -356,3 +356,36 @@
                                        [t {"type" t "probabilities" {"a" 0.5}}]))}]
     (is (= {"noul" nil "box" nil "choice" {"a" 0.5} "score" {"a" 0.5} "other" nil}
            (into {} (map #(vector % (ts/probabilities response %))) (keys (get response "answers")))))))
+
+;; ---------------------------------------------------------------------------
+;; The rest of the TypeSafe table in docs/qa/core.md
+;; ---------------------------------------------------------------------------
+
+(deftest a-header-of-the-call-wins-whatever-its-case
+  (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body "{}"}))
+        c (ts/client {:api-key "k" :base-url "http://x" :http http :headers {"X-Trace" "client" "x-only" "client"}})]
+    (ts/decide c {} {:headers {"x-TRACE" "call"}})
+    (is (= {"x-trace" "call" "x-only" "client" "authorization" "Bearer k"}
+           (select-keys (:headers (first @calls)) ["x-trace" "X-Trace" "x-TRACE" "x-only" "authorization"])))))
+
+(deftest every-status-has-its-type-message-and-retry-rule
+  (doseq [[status type retried?]
+          [[302 "api-status-error"] [400 "bad-request-error"] [401 "authentication-error"] [403 "permission-denied-error"]
+           [404 "not-found-error"] [422 "unprocessable-entity-error"] [429 "rate-limit-error" true]
+           [500 "internal-server-error"] [503 "internal-server-error"] [529 "overloaded-error" true]]
+          [body message] [["{\"detail\":\"text\"}" "text"] ["{\"error\":{\"message\":\"gateway\"}}" "gateway"] ["" (str status)]]]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status status :headers {"retry-after" "30"} :body body}))
+          sleeps (atom [])
+          client (ts/client {:api-key "k" :base-url "http://x" :http http :max-retries 1})
+          e      (binding [ts/*sleep-fn* #(swap! sleeps conj %)]
+                   (try (ts/decide client {}) nil (catch Exception e e)))]
+      (is (= [(keyword "tools.agents.typesafe" type) status] ((juxt :type :status) (ex-data e))))
+      (is (str/includes? (ex-message e) message) (str status " " (pr-str body)))
+      (is (= (if retried? [2 1] [1 0]) [(count @calls) (count @sleeps)]) (str status))
+      (is (every? #(<= 374 % 500) @sleeps) "the computed delay, not the 30 s of the header"))))
+
+(deftest an-empty-2xx-is-nil
+  (doseq [body ["" nil]]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status 200 :headers {} :body body}))]
+      (is (nil? (ts/decide (ts/client {:api-key "k" :base-url "http://x" :http http}) {})))
+      (is (= 1 (count @calls))))))

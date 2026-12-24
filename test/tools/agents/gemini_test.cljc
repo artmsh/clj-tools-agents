@@ -516,3 +516,67 @@
 (deftest the-backoff-never-passes-its-maximum
   (doseq [n [6 7 53 54 63 64 1000 1000000000]]
     (is (= 60000 (g/retry-delay-ms n (constantly 0.0))) (str n))))
+
+;; ---------------------------------------------------------------------------
+;; The rest of the Gemini table in docs/qa/core.md
+;; ---------------------------------------------------------------------------
+
+(deftest every-status-has-its-type-and-retry-rule
+  (doseq [[status type retried?]
+          [[302 "api-status-error"] [400 "invalid-argument-error"] [401 "authentication-error"] [403 "permission-denied-error"]
+           [404 "not-found-error"] [408 "api-status-error" true] [409 "api-status-error"] [422 "api-status-error"]
+           [429 "resource-exhausted-error" true] [500 "internal-server-error" true] [502 "internal-server-error" true]
+           [503 "internal-server-error" true] [504 "internal-server-error" true] [529 "internal-server-error"]]
+          [body message] [["{\"error\":{\"message\":\"nested\"}}" "nested"] ["{\"message\":\"flat\"}" "flat"]
+                          ["{\"x\":1}" "{\"x\":1}"] ["plain" "plain"] ["" (str status)]]]
+    (let [{:keys [http calls]} (recording-http (fn [_] {:status status :headers {} :body body}))
+          e        (binding [g/*sleep-fn* (fn [_])]
+                     (thrown #(g/generate-content (g/client {:api-key "k" :base-url "http://x" :http http :max-retries 1}) "m" {})))
+          attempts (if retried? 2 1)]
+      (is (= {:type (keyword "tools.agents.gemini" type) :status status :body body :retries-taken (dec attempts)}
+             (select-keys (ex-data e) [:type :status :body :retries-taken])))
+      (is (str/includes? (ex-message e) message) (str status " " (pr-str body)))
+      (is (= attempts (count @calls)) (str status)))))
+
+(deftest output-text-never-throws
+  (let [parts (fn [ps] {"candidates" [{"content" {"parts" ps}}]})]
+    (doseq [x [nil 1 "x" [] {"candidates" {}} {"candidates" "x"} {"candidates" [nil]} {"candidates" [1]} {"candidates" ["x"]}
+               {"candidates" [[]]} {"candidates" [{"content" []}]} {"candidates" [{"content" "x"}]}
+               (parts {}) (parts [nil 1 "x" {"text" 5} {"text" nil}]) (parts [{"functionCall" {"name" "f"}}])
+               (parts [{"text" "t" "thought" true}]) {"promptFeedback" {"blockReason" "SAFETY"}}]]
+      (is (nil? (g/output-text x)) (pr-str x)))
+    (is (= "ab" (g/output-text (parts [{"text" "a"} {"text" "t" "thought" true} {"functionCall" {}} {"text" "b"}]))))))
+
+(deftest a-text-is-the-same-however-it-is-split-into-chunks
+  (doseq [seed (range 500)]
+    (let [r     (java.util.Random. seed)
+          part  #(case (.nextInt r 4)
+                   0 {"text" "th" "thought" true}
+                   1 {"functionCall" {"name" "f"}}
+                   {"text" (str (char (+ 97 (.nextInt r 26))))})
+          chunk (fn [] {"candidates" [{"index" 0 "content" {"role" "model" "parts" (vec (repeatedly (.nextInt r 3) part))}}]})
+          cs    (vec (repeatedly (.nextInt r 8) chunk))
+          k     (.nextInt r (inc (count cs)))
+          all   (g/accumulate-stream cs)]
+      (is (= (apply str (map g/output-text cs)) (str (g/output-text all))) (str "seed " seed))
+      (is (= all (g/accumulate-stream (remove nil? (map g/accumulate-stream [(subvec cs 0 k) (subvec cs k)])))) (str "seed " seed)))))
+
+(deftest many-calls-with-one-refused-token-refresh-it-once
+  (let [n       20
+        fetches (atom 0)
+        refused (java.util.concurrent.CountDownLatch. n)
+        source  (token/token-cache {:fetch! (fn [] {:token (str "tok-" (swap! fetches inc)) :expires-at nil})})
+        http    (fn [{:keys [headers]}]
+                  (if (= "Bearer tok-1" (get headers "authorization"))
+                    (do (.countDown refused)
+                        (.await refused 20 java.util.concurrent.TimeUnit/SECONDS)
+                        {:status 401 :headers {} :body ""})
+                    {:status 200 :headers {} :body "{}"}))
+        c       (g/client {:credential-source source :base-url "http://x" :http http :max-retries 0})
+        calls   (doall (repeatedly n #(future (g/generate-content c "m" {}))))]
+    (is (= (repeat n {}) (map #(deref % 30000 :timeout) calls)))
+    (is (= 2 @fetches))))
+
+(deftest a-credential-source-has-to-be-one
+  (doseq [x ["tok" {:token "tok"} (fn [] "tok") 42]]
+    (is (= :tools.agents.gemini/invalid-credentials (:type (ex-data (thrown #(g/client {:credential-source x}))))) (pr-str x))))
