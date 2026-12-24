@@ -46,8 +46,9 @@
    \"model\" key. A `model` already prefixed with \"models/\" or
    \"tunedModels/\" keeps its prefix; a bare model id gets \"models/\"
    prepended, matching the SDK's own path-building. What follows the prefix is
-   percent-encoded; an empty name, and one with \"..\", \"?\" or \"&\", throws
-   :tools.agents.gemini/invalid-request before any I/O.
+   percent-encoded, but for a `/`, which stays; an empty name or segment, and a
+   name with \"..\", \"?\" or \"&\", throws :tools.agents.gemini/invalid-request
+   before any I/O.
 
    RETRIES: on by default (:max-retries, default 4 — python-genai's
    `_RETRY_ATTEMPTS = 5` including the initial call, so 4 retries) on
@@ -407,12 +408,13 @@
 
 (defn- model-path
   "The path of a model name: \"models/\" + a bare id, or the \"models/\" or
-   \"tunedModels/\" prefix the name already has, then the id encoded by
-   tools.agents.http/encode-path-segment, so a `/`, `#` or `%` in it cannot
-   address anything else. Throws :tools.agents.gemini/invalid-request before
-   any I/O for what python-genai's t_model refuses (an empty name, \"..\", \"?\"
-   or \"&\" anywhere in it), a value that is no String, and a prefix or \".\"
-   alone."
+   \"tunedModels/\" prefix the name already has, then the id. A `/` in the id
+   stays, as in python-genai, for a gateway that routes on provider/model;
+   what is between slashes is encoded by tools.agents.http/encode-path-segment,
+   so a `#` or `%` in it cannot address anything else. Throws
+   :tools.agents.gemini/invalid-request before any I/O for what python-genai's
+   t_model refuses (an empty name, \"..\", \"?\" or \"&\" anywhere in it), a value
+   that is no String, a prefix alone, and an empty or \".\" segment."
   [fn-name model]
   (let [refuse! (fn [problem]
                   (throw (ex-info (str "tools.agents.gemini/" fn-name ": the model name " problem ", got: " (pr-str model))
@@ -420,9 +422,11 @@
     (when-not (string? model) (refuse! "is not a string"))
     (when (re-find #"\.\.|[?&]" model) (refuse! "contains \"..\", \"?\" or \"&\""))
     (let [prefix (or (some #(when (str/starts-with? model %) %) ["models/" "tunedModels/"]) "models/")
-          id     (if (str/starts-with? model prefix) (subs model (count prefix)) model)]
-      (some-> (validate/path-id-problem id) refuse!)
-      (str prefix (http/encode-path-segment id)))))
+          id     (if (str/starts-with? model prefix) (subs model (count prefix)) model)
+          parts  (str/split id #"/" -1)]
+      (when-let [problem (some validate/path-id-problem parts)]
+        (refuse! (if (next parts) (str "has a segment that " problem) problem)))
+      (str prefix (str/join "/" (map http/encode-path-segment parts))))))
 
 (defn- version-url
   "Join client's base-url + api-version + \"/\" + path, e.g.
