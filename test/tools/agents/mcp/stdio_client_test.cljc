@@ -47,6 +47,9 @@
     (doto (Thread. (fn [] (deliver p (outcome f)))) (.setDaemon true) (.start))
     p))
 
+(defn- wait-until [f]
+  (loop [n 0] (cond (f) true (= n 1000) false :else (do (Thread/sleep 10) (recur (inc n))))))
+
 (defn- ask [t id] ((:send! t) (mcp/request id "x/y")))
 
 (def ^:private transport-error :tools.agents.mcp.error/transport)
@@ -91,16 +94,20 @@
 ;; stderr
 ;; ---------------------------------------------------------------------------
 
+(def ^:private much-on-stderr
+  "3 MB, more than any pipe holds: 64 kB as a rule, but a program may ask Linux for 1 MB, and then its whole output
+   can wait there unread."
+  "yes 0123456789012345678901234567890123456789 | head -c 3000000 >&2\n")
+
 (deftest an-on-stderr-that-throws-does-not-stop-the-child
   (let [lines (atom 0)]
-    (with-child [t (sh (str "read l\nyes 0123456789012345678901234567890123456789 | head -c 1000000 >&2\n" (say (answer 1)) "\nread l")
+    (with-child [t (sh (str "read l\n" much-on-stderr (say (answer 1)) "\nread l")
                  {:on-stderr (fn [_] (swap! lines inc) (throw (ex-info "x" {})))})]
       (is (= 1 (get (deref (in-thread #(ask t 1)) 15000 {}) "id")))
-      (is (< 1000 @lines)))))
+      (is (true? (wait-until #(< 70000 @lines))) "all but the last few lines, which may still be on their way"))))
 
 (deftest a-child-that-says-much-on-stderr-is-not-held-up-when-nobody-listens
-  ;; far more than a pipe holds, before the answer
-  (with-child [t (sh (str "read l\nyes 0123456789012345678901234567890123456789 | head -c 1000000 >&2\n" (say (answer 1)) "\nread l") nil)]
+  (with-child [t (sh (str "read l\n" much-on-stderr (say (answer 1)) "\nread l") nil)]
     (is (= 1 (get (deref (in-thread #(ask t 1)) 15000 {}) "id")))))
 
 ;; ---------------------------------------------------------------------------
@@ -125,9 +132,6 @@
 ;; ---------------------------------------------------------------------------
 ;; cancel! and close!
 ;; ---------------------------------------------------------------------------
-
-(defn- wait-until [f]
-  (loop [n 0] (cond (f) true (= n 1000) false :else (do (Thread/sleep 10) (recur (inc n))))))
 
 (deftest a-cancelled-request-returns-nil-at-once-and-its-late-answer-is-skipped
   ;; The child answers request 1 only after it has read the cancellation and request 2.
@@ -211,14 +215,14 @@
 
 (deftest a-request-is-written-whatever-the-server-has-said-before
   ;; The server reads only when all it has to say is out: more than the client
-  ;; keeps and the pipe holds. The request is more than a pipe holds as well.
+  ;; keeps and the pipe holds, 3 MB (see much-on-stderr). The request is more than a pipe holds as well.
   (let [flood (mcp/write-json (mcp/notification "notifications/x" {"pad" (str/join (repeat 100 "x"))}))
         handled (atom 0)]
-    (with-child [t (sh (str "yes '" flood "' | head -n 5000\nread l\n" (say (answer 1)) "\nread l")
+    (with-child [t (sh (str "yes '" flood "' | head -n 20000\nread l\n" (say (answer 1)) "\nread l")
                      {:on-notification (fn [_] (swap! handled inc))})]
       (let [pending (in-thread #((:send! t) (mcp/request 1 "x/y" {"pad" (str/join (repeat 300000 "y"))})))]
         (is (= 1 (get (deref pending 10000 {}) "id")))
-        (is (= 5000 @handled))))))
+        (is (= 20000 @handled))))))
 
 (defn- end-process! [pid]
   (when pid
