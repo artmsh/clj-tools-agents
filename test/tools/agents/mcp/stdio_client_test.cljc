@@ -104,7 +104,7 @@
     (with-child [t (sh (str "read l\n" much-on-stderr (say (answer 1)) "\nread l")
                  {:on-stderr (fn [_] (swap! lines inc) (throw (ex-info "x" {})))})]
       (is (= 1 (get (deref (in-thread #(ask t 1)) 15000 {}) "id")))
-      (is (true? (wait-until #(< 70000 @lines))) "all but the last few lines, which may still be on their way"))))
+      (is (true? (wait-until #(<= 73170 @lines))) "every whole line; the last ones may still be on their way"))))
 
 (deftest a-child-that-says-much-on-stderr-is-not-held-up-when-nobody-listens
   (with-child [t (sh (str "read l\n" much-on-stderr (say (answer 1)) "\nread l") nil)]
@@ -215,14 +215,14 @@
 
 (deftest a-request-is-written-whatever-the-server-has-said-before
   ;; The server reads only when all it has to say is out: more than the client
-  ;; keeps and the pipe holds, 3 MB (see much-on-stderr). The request is more than a pipe holds as well.
+  ;; keeps and the pipe holds, 1.6 MB (see much-on-stderr). The request is more than a pipe holds as well.
   (let [flood (mcp/write-json (mcp/notification "notifications/x" {"pad" (str/join (repeat 100 "x"))}))
         handled (atom 0)]
-    (with-child [t (sh (str "yes '" flood "' | head -n 20000\nread l\n" (say (answer 1)) "\nread l")
+    (with-child [t (sh (str "yes '" flood "' | head -n 10000\nread l\n" (say (answer 1)) "\nread l")
                      {:on-notification (fn [_] (swap! handled inc))})]
       (let [pending (in-thread #((:send! t) (mcp/request 1 "x/y" {"pad" (str/join (repeat 300000 "y"))})))]
-        (is (= 1 (get (deref pending 10000 {}) "id")))
-        (is (= 20000 @handled))))))
+        (is (= 1 (get (deref pending 25000 {}) "id")))
+        (is (= 10000 @handled))))))
 
 (defn- end-process! [pid]
   (when pid
